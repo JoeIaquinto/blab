@@ -1,0 +1,155 @@
+/// Additional command groups: container-registry, packages, service-account,
+/// skills, stack, changelog, whatsnew, check-update and help.
+namespace blab
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+fn res4_parse(words: [str], specs: [FlagSpec], mut r: CmdResult) -> Option<Parsed> {
+    res1_parse(words, specs, mut r)
+}
+
+fn res4_out_check(p: Parsed, default_fmt: str, mut r: CmdResult) -> Option<(str, str)> {
+    res2_out_check(p, default_fmt, mut r)
+}
+
+fn res4_with_query(path: str, pairs: Vec<(str, str)>) -> str {
+    res1_with_query(path, pairs)
+}
+
+fn res4_req(t: Target, method: str, path: str, move body: Body, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    res2_req(t, method, path, move body, [], mut r)
+}
+
+fn res4_req_ok(t: Target, method: str, path: str, move body: Body, what: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    res2_req_ok(t, method, path, move body, [], what, mut r)
+}
+
+fn res4_get(t: Target, path: str, what: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    res4_req_ok(t, "GET", path, Body.None, what, mut r)
+}
+
+fn res4_delete(t: Target, path: str, what: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    res4_req_ok(t, "DELETE", path, Body.None, what, mut r)
+}
+
+fn res4_post(t: Target, path: str, json: str, what: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    res4_req_ok(t, "POST", path, Body.Json { data: json.clone() }, what, mut r)
+}
+
+fn res4_put(t: Target, path: str, json: str, what: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    res4_req_ok(t, "PUT", path, Body.Json { data: json.clone() }, what, mut r)
+}
+
+fn res4_emit_raw(reply: Reply, filter: str, mut r: CmdResult) {
+    res1_emit_json(reply, filter, mut r)
+}
+
+fn res4_emit_value(v: J, filter: str, mut r: CmdResult) {
+    res1_emit_json_value(v, filter, mut r)
+}
+
+fn res4_proj(cfg: Config, repo_flag: str, mut r: CmdResult) -> Option<(Target, str, str, str)> needs { std.sys.Env, std.sys.Fs } {
+    res1_proj_full(cfg, repo_flag, mut r)
+}
+
+
+fn res4_j_text(v: J, key: str) -> str {
+    res1_j_text(v, key)
+}
+
+fn res4_j_num_text(v: J, key: str) -> str {
+    res1_j_num_text(v, key)
+}
+
+
+
+fn res4_dash(s: str) -> str {
+    if s == "" { "-".clone() } else { s.clone() }
+}
+
+fn res4_json_array(v: J) -> Vec<J> {
+    res2_json_array(v)
+}
+
+fn res4_total_header(reply: Reply) -> u64 {
+    res1_total_header(reply)
+}
+
+fn res4_list_title(name: str, place: str, page: u64, count: u64, total: u64) -> str {
+    res1_list_title(name, place, page, count, total)
+}
+
+fn res4_table_str(rows: Vec<Vec<str>>) -> str {
+    res1_table_body(rows)
+}
+
+fn res4_json_obj(pairs: Vec<(str, J)>) -> J {
+    res2_obj(pairs)
+}
+
+fn res4_strip_v(s: str) -> str {
+    let t = s.trim().clone()
+    if t.starts_with("v") || t.starts_with("V") { t[1..t.len()].clone() } else { t }
+}
+
+fn res4_version_ok(s: str) -> bool {
+    let t = res4_strip_v(s)
+    if t.len() == 0 { return false }
+    let dash = t.find("-") ?? t.len()
+    let plus = t.find("+") ?? t.len()
+    let cut = if dash < plus { dash } else { plus }
+    let core = t[0..cut].clone()
+    if core.len() == 0 { return false }
+    for part in core.split(".") {
+        match parse_u64(part.trim().clone()) {
+            .Some(_) => (),
+            .None => return false,
+        }
+    }
+    true
+}
+
+fn res4_version_parts(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= s.len() {
+        if i == s.len() || s.byte(i) == '.' {
+            let part = s[start..i].trim().clone()
+            out.push(parse_u64(part) ?? 0)
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+fn res4_version_cmp(a: str, b: str) -> i64 {
+    let sa = res4_strip_v(a)
+    let sb = res4_strip_v(b)
+    let ad = sa.find("-") ?? sa.len()
+    let ap = sa.find("+") ?? sa.len()
+    let ac = if ad < ap { ad } else { ap }
+    let bd = sb.find("-") ?? sb.len()
+    let bp = sb.find("+") ?? sb.len()
+    let bc = if bd < bp { bd } else { bp }
+    let pa = res4_version_parts(sa[0..ac].clone())
+    let pb = res4_version_parts(sb[0..bc].clone())
+    let n = if pa.len() > pb.len() { pa.len() } else { pb.len() }
+    let i: u64 = 0
+    while i < n {
+        let x: u64 = if i < pa.len() { pa[i] } else { 0 }
+        let y: u64 = if i < pb.len() { pb[i] } else { 0 }
+        if x < y { return -1 }
+        if x > y { return 1 }
+        i += 1
+    }
+    let apre = ac < sa.len()
+    let bpre = bc < sb.len()
+    if apre && !bpre { return -1 }
+    if !apre && bpre { return 1 }
+    0
+}
+

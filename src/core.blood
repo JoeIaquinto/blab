@@ -35,17 +35,8 @@ pub fn api_get(t: Target, path: str) -> Reply needs { http.Client } fails { NetE
     api_call(t, "GET", path, Body.None, [])?
 }
 
-pub fn api_post_json(t: Target, path: str, json: str) -> Reply needs { http.Client } fails { NetErr } {
-    api_call(t, "POST", path, Body.Json { data: json.clone() }, [])?
-}
 
-pub fn api_put_json(t: Target, path: str, json: str) -> Reply needs { http.Client } fails { NetErr } {
-    api_call(t, "PUT", path, Body.Json { data: json.clone() }, [])?
-}
 
-pub fn api_delete(t: Target, path: str) -> Reply needs { http.Client } fails { NetErr } {
-    api_call(t, "DELETE", path, Body.None, [])?
-}
 
 pub fn reply_json(reply: Reply) -> Option<J> {
     try { .Some(parse_json(reply.body.view_of(), false)?) } catch { BadJson { .. } => .None }
@@ -74,13 +65,8 @@ fn pairs_json(pairs: Vec<(str, J)>) -> str {
 /// Joins query parameters with Go's url.Values.Encode ordering (keys sorted, values in order).
 fn query_from_pairs(pairs: Vec<(str, str)>) -> str {
     if pairs.len() == 0 { return "" }
-    let keys: Vec<str> = []
-    for (k, _) in pairs {
-        if !keys.contains(k.clone()) { keys.push(k.clone()) }
-    }
-    keys.sort_by({ (a: str, b: str) -> std.Ordering => std.bytes.cmp(a, b) })
     let out: str = ""
-    for k in keys {
+    for k in sorted_pair_keys(pairs) {
         for (pk, pv) in pairs {
             if pk == k {
                 if out.len() > 0 { out.push("&") }

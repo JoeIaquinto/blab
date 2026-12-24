@@ -1,0 +1,606 @@
+/// container-registry commands.
+namespace blab
+
+// ---------------------------------------------------------------------------
+// container-registry
+// ---------------------------------------------------------------------------
+
+fn res4_cr_parse_id(s: str, mut r: CmdResult) -> Option<i64> {
+    match parse_u64(s.clone()) {
+        .Some(n) => if n > 0 { .Some(n.to_i64()) } else {
+            r.fail("invalid repository ID: \"$s\"")
+            .None
+        },
+        .None => {
+            r.fail("invalid repository ID: \"$s\"")
+            .None
+        },
+    }
+}
+
+fn res4_page_query(p: Parsed) -> (u64, Vec<(str, str)>) {
+    let page = p.u64_of("page", 1)
+    let per = p.u64_of("per-page", 30)
+    let q: Vec<(str, str)> = []
+    q.push(("page", "$page"))
+    q.push(("per_page", "$per"))
+    (page, q)
+}
+
+fn res4_cr_page_parse(args: [str], extra: Vec<FlagSpec>, mut r: CmdResult) -> Option<Parsed> {
+    let specs: Vec<FlagSpec> = []
+    for s in extra { specs.push(s.clone()) }
+    specs.push(val("repo", 'R'))
+    specs.push(val("page", 'p'))
+    specs.push(val("per-page", 'P'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    res4_parse(args, specs, mut r)
+}
+
+fn res4_cr_yes_specs() -> Vec<FlagSpec> {
+    let specs: Vec<FlagSpec> = []
+    specs.push(sw("yes", 'y'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(val("repo", 'R'))
+    specs
+}
+
+fn res4_cr_one_id(p: Parsed, mut r: CmdResult) -> Option<(str, str, i64)> {
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return .None }
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return .None
+    }
+    let .Some(id) = res4_cr_parse_id(p.rest[0].clone(), mut r) else { return .None }
+    .Some((out, jq, id))
+}
+
+fn res4_cr_require_yes_proj(p: Parsed, cfg: Config, mut r: CmdResult) -> Option<(Target, str, str)> needs { std.sys.Env, std.sys.Fs } {
+    if !p.bool_of("yes") {
+        r.fail("--yes or -y flag is required when not running interactively")
+        return .None
+    }
+    let .Some((t, ppath, full, _)) = res4_proj(cfg, p.value("repo", ""), mut r) else { return .None }
+    .Some((t, ppath, full))
+}
+
+fn res4_emit_deleted_id(id: i64, jq: str, mut r: CmdResult) {
+    let pairs: Vec<(str, J)> = []
+    pairs.push(("id", .Int(id)))
+    pairs.push(("deleted", .Bool(true)))
+    res4_emit_value(res4_json_obj(pairs), jq, mut r)
+}
+
+fn res4_cr_opt_str(v: J, key: str) -> J {
+    match j_get(v, key) {
+        .Str(s) => .Str(s),
+        _ => .Null,
+    }
+}
+
+fn res4_cr_tag_json(tag: J, details: bool) -> J {
+    let ps: Vec<Pair> = []
+    ps.push(Pair { key: "name", val: .Str(res4_j_text(tag, "name")) })
+    ps.push(Pair { key: "path", val: .Str(res4_j_text(tag, "path")) })
+    ps.push(Pair { key: "location", val: .Str(res4_j_text(tag, "location")) })
+    if details {
+        let rev = res4_j_text(tag, "revision")
+        if rev != "" { ps.push(Pair { key: "revision", val: .Str(rev) }) }
+        let srev = res4_j_text(tag, "short_revision")
+        if srev != "" { ps.push(Pair { key: "short_revision", val: .Str(srev) }) }
+        let digest = res4_j_text(tag, "digest")
+        if digest != "" { ps.push(Pair { key: "digest", val: .Str(digest) }) }
+        match j_get(tag, "created_at") {
+            .Str(s) => if s != "" { ps.push(Pair { key: "created_at", val: .Str(s) }) },
+            _ => (),
+        }
+        ps.push(Pair { key: "total_size", val: .Int(j_int(tag, "total_size")) })
+    }
+    .Obj(ps)
+}
+
+fn res4_cr_repo_json(repo: J, tags: Vec<J>, include_details: bool, show_count: bool) -> J {
+    let ps: Vec<Pair> = []
+    ps.push(Pair { key: "id", val: .Int(j_int(repo, "id")) })
+    ps.push(Pair { key: "name", val: .Str(res4_j_text(repo, "name")) })
+    ps.push(Pair { key: "path", val: .Str(res4_j_text(repo, "path")) })
+    ps.push(Pair { key: "project_id", val: .Int(j_int(repo, "project_id")) })
+    ps.push(Pair { key: "location", val: .Str(res4_j_text(repo, "location")) })
+    ps.push(Pair { key: "created_at", val: res4_cr_opt_str(repo, "created_at") })
+    ps.push(Pair { key: "cleanup_policy_started_at", val: res4_cr_opt_str(repo, "cleanup_policy_started_at") })
+    ps.push(Pair { key: "status", val: res4_cr_opt_str(repo, "status") })
+    if show_count {
+        ps.push(Pair { key: "tags_count", val: .Int(j_int(repo, "tags_count")) })
+    }
+    if tags.len() > 0 {
+        let ts: Vec<J> = []
+        for i in 0..tags.len() {
+            ts.push(res4_cr_tag_json(tags[i].clone(), include_details))
+        }
+        ps.push(Pair { key: "tags", val: .Arr(ts) })
+    }
+    .Obj(ps)
+}
+
+fn res4_cr_repo_json_plain(repo: J) -> J {
+    let tags = j_arr(repo.clone(), "tags")
+    res4_cr_repo_json(repo, tags, false, false)
+}
+
+fn res4_cr_fetch_tag_details(t: Target, ppath: str, repo_id: i64, tags: Vec<J>, mut r: CmdResult) -> Option<Vec<J>> needs { http.Client } {
+    let out: Vec<J> = []
+    for tag in tags {
+        let name = res4_j_text(tag, "name")
+        let path = "$ppath/registry/repositories/$repo_id/tags/${pct_encode(name.clone())}"
+        let what = "failed to fetch container registry tag \"$name\" from repository $repo_id."
+        let .Some(reply) = res4_get(t, path, what, mut r) else { return .None }
+        match reply_json(reply) {
+            .Some(v) => out.push(v),
+            .None => {
+                r.fail("failed to fetch container registry tag \"$name\" from repository $repo_id: invalid JSON response")
+                return .None
+            },
+        }
+    }
+    .Some(out)
+}
+
+fn res4_cr_repo_list_emit(t: Target, base_path: str, items: Vec<J>, include_details: bool, include_count: bool, is_group: bool, jq: str, mut r: CmdResult) needs { http.Client } {
+    let out_items: Vec<J> = []
+    for item in items {
+        if is_group {
+            out_items.push(res4_cr_repo_json_plain(item))
+        } else {
+            let tags0 = j_arr(item.clone(), "tags")
+            let tags = if include_details && tags0.len() > 0 {
+                let repo_id = j_int(item.clone(), "id")
+                match res4_cr_fetch_tag_details(t, base_path.clone(), repo_id, tags0, mut r) {
+                    .Some(x) => x,
+                    .None => return,
+                }
+            } else { tags0 }
+            out_items.push(res4_cr_repo_json(item, tags, include_details, include_count))
+        }
+    }
+    res4_emit_value(.Arr(out_items), jq, mut r)
+}
+
+fn res4_cr_repo_list_text(reply: Reply, items: Vec<J>, repo_name: str, page: u64, include_count: bool, is_group: bool, mut r: CmdResult) {
+    let total = res4_total_header(reply)
+    let count = items.len()
+    if count == 0 {
+        r.writeln("No container registry repositories available on $repo_name.")
+        return
+    }
+    let title = res4_list_title("container registry repository", repo_name.clone(), page, count, total)
+    r.writeln(title)
+    let rows: Vec<Vec<str>> = []
+    if !is_group && include_count {
+        rows.push(["ID".clone(), "Name".clone(), "Path".clone(), "Tags".clone(), "Created".clone()])
+    } else {
+        rows.push(["ID".clone(), "Name".clone(), "Path".clone(), "Created".clone()])
+    }
+    for item in items {
+        let row: Vec<str> = []
+        row.push(res4_j_num_text(item.clone(), "id"))
+        row.push(res4_j_text(item.clone(), "name"))
+        row.push(res4_j_text(item.clone(), "path"))
+        if !is_group && include_count {
+            row.push(res4_j_num_text(item.clone(), "tags_count"))
+        }
+        row.push(res4_j_text(item, "created_at"))
+        rows.push(row)
+    }
+    r.writeln(res4_table_str(rows))
+}
+
+fn res4_cr_repo_list(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let extra: Vec<FlagSpec> = []
+    extra.push(val("group", 'g'))
+    extra.push(sw("include-tags", 0))
+    extra.push(sw("include-tag-details", 0))
+    extra.push(sw("include-tags-count", 0))
+    let .Some(p) = res4_cr_page_parse(args, extra, mut r) else { return }
+    if p.help() {
+        r.write(RES4_CR_REPO_LIST_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    let include_details = p.bool_of("include-tag-details")
+    let include_tags = p.bool_of("include-tags") || include_details
+    let include_count = if p.has("include-tags-count") { p.bool_of("include-tags-count") } else { true }
+    let group_flag = p.value("group", "")
+    let repo_flag = p.value("repo", "")
+    let group = if repo_flag != "" { "".clone() } else if group_flag != "" { group_flag.clone() } else { env_text("GITLAB_GROUP") }
+    if include_details && group != "" {
+        r.fail("--include-tag-details is only available for project repositories")
+        return
+    }
+    if include_details && out != "json" {
+        r.fail("--include-tag-details requires --output json")
+        return
+    }
+    let (page, q) = res4_page_query(p)
+    let t: Target = target_for(cfg, "", "")
+    let path = ""
+    let repo_name = ""
+    let what = ""
+    let is_group = false
+    let base_path = "".clone()
+    if group != "" {
+        is_group = true
+        repo_name = group.clone()
+        let gp = group_path(group)
+        path = res4_with_query("$gp/registry/repositories", q)
+        what = "failed to list container registry repositories from $group"
+    } else {
+        let .Some((pt, ppath, full, _)) = res4_proj(cfg, repo_flag, mut r) else { return }
+        t = pt
+        base_path = ppath.clone()
+        repo_name = full.clone()
+        if include_tags { q.push(("tags", "true")) }
+        if include_count { q.push(("tags_count", "true")) }
+        path = res4_with_query("$ppath/registry/repositories", q)
+        what = "failed to list container registry repositories from $full; ensure $full exists and has container registry enabled, or specify the owning project with -R <project>."
+    }
+    let .Some(reply) = res4_req(t, "GET", path, Body.None, mut r) else { return }
+    if !status_ok(reply) {
+        r.fail(api_error(reply, what) ?? what)
+        return
+    }
+    let .Some(v) = reply_json(reply) else {
+        r.fail(what)
+        return
+    }
+    let items = res4_json_array(v)
+    if out == "json" {
+        res4_cr_repo_list_emit(t, base_path, items, include_details, include_count, is_group, jq, mut r)
+        return
+    }
+    res4_cr_repo_list_text(reply, items, repo_name, page, include_count, is_group, mut r)
+}
+
+fn res4_cr_repo_view(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(sw("include-tags", 0))
+    specs.push(sw("include-tags-count", 0))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(val("repo", 'R'))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_CR_REPO_VIEW_HELP)
+        return
+    }
+    let .Some((out, jq, id)) = res4_cr_one_id(p, mut r) else { return }
+    let .Some((t, _, _, _)) = res4_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let q: Vec<(str, str)> = []
+    if p.bool_of("include-tags") { q.push(("tags", "true")) }
+    let include_count = if p.has("include-tags-count") { p.bool_of("include-tags-count") } else { true }
+    if include_count { q.push(("tags_count", "true")) }
+    let path = res4_with_query("registry/repositories/$id", q)
+    let .Some(reply) = res4_get(t, path, "failed to fetch container registry repository $id.", mut r) else { return }
+    let .Some(v) = reply_json(reply) else {
+        r.fail("failed to fetch container registry repository $id: invalid JSON response")
+        return
+    }
+    if out == "json" {
+        let tags = j_arr(v.clone(), "tags")
+        res4_emit_value(res4_cr_repo_json(v, tags, false, include_count), jq, mut r)
+        return
+    }
+    let rpath = res4_j_text(v, "path")
+    r.writeln(rpath)
+    let rows: Vec<Vec<str>> = []
+    rows.push(["ID".clone(), res4_j_num_text(v.clone(), "id")])
+    rows.push(["Name".clone(), res4_j_text(v.clone(), "name")])
+    rows.push(["Path".clone(), res4_j_text(v.clone(), "path")])
+    rows.push(["Project ID".clone(), res4_j_num_text(v.clone(), "project_id")])
+    rows.push(["Location".clone(), res4_j_text(v.clone(), "location")])
+    rows.push(["Tags".clone(), res4_j_num_text(v.clone(), "tags_count")])
+    rows.push(["Status".clone(), res4_j_text(v.clone(), "status")])
+    rows.push(["Created".clone(), res4_j_text(v.clone(), "created_at")])
+    rows.push(["Cleanup policy started".clone(), res4_j_text(v, "cleanup_policy_started_at")])
+    r.writeln(res4_table_str(rows))
+}
+
+fn res4_cr_repo_delete(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let .Some(p) = res4_parse(args, res4_cr_yes_specs(), mut r) else { return }
+    if p.help() {
+        r.write(RES4_CR_REPO_DELETE_HELP)
+        return
+    }
+    let .Some((out, jq, id)) = res4_cr_one_id(p, mut r) else { return }
+    let .Some((t, ppath, full)) = res4_cr_require_yes_proj(p, cfg, mut r) else { return }
+    let what = "failed to delete container registry repository $id on $full; ensure the container registry repository belongs to $full, or specify the owning project with -R <project>."
+    let .Some(reply) = res4_delete(t, "$ppath/registry/repositories/$id", what, mut r) else { return }
+    if out == "json" {
+        res4_emit_deleted_id(id, jq, mut r)
+        return
+    }
+    r.writeln("Deleting container registry repository repo=$full repository=$id")
+    r.writeln("Container registry repository $id deleted.")
+}
+
+fn res4_cr_tag_list(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let extra: Vec<FlagSpec> = []
+    extra.push(sw("details", 0))
+    let .Some(p) = res4_cr_page_parse(args, extra, mut r) else { return }
+    if p.help() {
+        r.write(RES4_CR_TAG_LIST_HELP)
+        return
+    }
+    let .Some((out, jq, id)) = res4_cr_one_id(p, mut r) else { return }
+    let .Some((t, ppath, full, _)) = res4_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let (page, q) = res4_page_query(p)
+    let details = p.bool_of("details")
+    let path = res4_with_query("$ppath/registry/repositories/$id/tags", q)
+    let what = "failed to fetch container registry tags from repository $id on $full; ensure the container registry repository belongs to $full, or specify the owning project with -R <project>."
+    let .Some(reply) = res4_get(t, path, what, mut r) else { return }
+    let .Some(v) = reply_json(reply) else {
+        r.fail(what)
+        return
+    }
+    let tags0 = res4_json_array(v)
+    let tags: Vec<J> = if details && tags0.len() > 0 {
+        match res4_cr_fetch_tag_details(t, ppath, id, tags0, mut r) {
+            .Some(x) => x,
+            .None => return,
+        }
+    } else { tags0 }
+    if out == "json" {
+        let arr: Vec<J> = []
+        for i in 0..tags.len() { arr.push(res4_cr_tag_json(tags[i].clone(), details)) }
+        res4_emit_value(.Arr(arr), jq, mut r)
+        return
+    }
+    let total = res4_total_header(reply)
+    let count = tags.len()
+    if count == 0 {
+        r.writeln("No container registry tags available on $full.")
+        return
+    }
+    r.writeln(res4_list_title("container registry tag", full, page, count, total))
+    let rows: Vec<Vec<str>> = []
+    if details {
+        rows.push(["Name".clone(), "Path".clone(), "Digest".clone(), "Size".clone(), "Created".clone()])
+        for tag in tags {
+            let row: Vec<str> = []
+            row.push(res4_j_text(tag, "name"))
+            row.push(res4_j_text(tag, "path"))
+            row.push(res4_j_text(tag, "digest"))
+            row.push(res4_j_num_text(tag, "total_size"))
+            row.push(res4_j_text(tag, "created_at"))
+            rows.push(row)
+        }
+    } else {
+        rows.push(["Name".clone(), "Path".clone(), "Location".clone()])
+        for tag in tags {
+            let row: Vec<str> = []
+            row.push(res4_j_text(tag, "name"))
+            row.push(res4_j_text(tag, "path"))
+            row.push(res4_j_text(tag, "location"))
+            rows.push(row)
+        }
+    }
+    r.writeln(res4_table_str(rows))
+}
+
+fn res4_cr_tag_view(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(val("repo", 'R'))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_CR_TAG_VIEW_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() != 2 {
+        r.fail("accepts 2 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let .Some(id) = res4_cr_parse_id(p.rest[0].clone(), mut r) else { return }
+    let tag_name = p.rest[1].clone()
+    let .Some((t, ppath, full, _)) = res4_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let path = "$ppath/registry/repositories/$id/tags/${pct_encode(tag_name.clone())}"
+    let what = "failed to fetch container registry tag details for tag \"$tag_name\" from repository $id on $full."
+    let .Some(reply) = res4_get(t, path, what, mut r) else { return }
+    let .Some(v) = reply_json(reply) else {
+        r.fail("$what: invalid JSON response")
+        return
+    }
+    if out == "json" {
+        res4_emit_value(res4_cr_tag_json(v, true), jq, mut r)
+        return
+    }
+    r.writeln(res4_j_text(v, "name"))
+    let rows: Vec<Vec<str>> = []
+    rows.push(["Name".clone(), res4_j_text(v, "name")])
+    rows.push(["Path".clone(), res4_j_text(v, "path")])
+    rows.push(["Location".clone(), res4_j_text(v, "location")])
+    rows.push(["Revision".clone(), res4_j_text(v, "revision")])
+    rows.push(["Short revision".clone(), res4_j_text(v, "short_revision")])
+    rows.push(["Digest".clone(), res4_j_text(v, "digest")])
+    rows.push(["Size".clone(), res4_j_num_text(v, "total_size")])
+    rows.push(["Created".clone(), res4_j_text(v, "created_at")])
+    r.writeln(res4_table_str(rows))
+}
+
+fn res4_cr_tag_delete_one(t: Target, ppath: str, full: str, id: i64, tag_name: str, out: str, jq: str, mut r: CmdResult) needs { http.Client } {
+    let path = "$ppath/registry/repositories/$id/tags/${pct_encode(tag_name.clone())}"
+    let what = "failed to delete container registry tag \"$tag_name\" from repository $id on $full; ensure the container registry repository belongs to $full, or specify the owning project with -R <project>."
+    let .Some(reply) = res4_delete(t, path, what, mut r) else { return }
+    if out == "json" {
+        let pairs: Vec<(str, J)> = []
+        pairs.push(("repository_id", .Int(id)))
+        pairs.push(("tag", .Str(tag_name.clone())))
+        pairs.push(("deleted", .Bool(true)))
+        res4_emit_value(res4_json_obj(pairs), jq, mut r)
+        return
+    }
+    r.writeln("Deleting container registry tag $full:$tag_name")
+    r.writeln("Container registry tag \"$tag_name\" deleted.")
+}
+
+fn res4_cr_tag_delete_bulk(t: Target, ppath: str, full: str, id: i64, regd: str, regk: str, keep_set: bool, keep_n: u64, older: str, out: str, jq: str, mut r: CmdResult) needs { http.Client } {
+    let q: Vec<(str, str)> = []
+    if regd != "" { q.push(("name_regex_delete", regd.clone())) }
+    if regk != "" { q.push(("name_regex_keep", regk.clone())) }
+    if keep_set { q.push(("keep_n", "$keep_n")) }
+    if older != "" { q.push(("older_than", older.clone())) }
+    let path = res4_with_query("$ppath/registry/repositories/$id/tags", q)
+    let what = "failed to delete container registry tags from repository $id on $full; ensure the container registry repository belongs to $full, or specify the owning project with -R <project>."
+    let .Some(reply) = res4_delete(t, path, what, mut r) else { return }
+    if out == "json" {
+        let pairs: Vec<(str, J)> = []
+        pairs.push(("repository_id", .Int(id)))
+        pairs.push(("scheduled", .Bool(true)))
+        res4_emit_value(res4_json_obj(pairs), jq, mut r)
+        return
+    }
+    r.writeln("Scheduling container registry tags for deletion repo=$full repository=$id")
+    r.writeln("Container registry tags scheduled for deletion. They may remain visible until GitLab finishes the background deletion job.")
+}
+
+fn res4_cr_tag_delete(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("name-regex-delete", 0))
+    specs.push(val("name-regex-keep", 0))
+    specs.push(val("keep-n", 0))
+    specs.push(val("older-than", 0))
+    specs.push(sw("yes", 'y'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(val("repo", 'R'))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_CR_TAG_DELETE_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() < 1 || p.rest.len() > 2 {
+        r.fail("accepts between 1 and 2 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let .Some(id) = res4_cr_parse_id(p.rest[0].clone(), mut r) else { return }
+    let tag_name = if p.rest.len() == 2 { p.rest[1].clone() } else { "".clone() }
+    let regd = p.value("name-regex-delete", "")
+    let regk = p.value("name-regex-keep", "")
+    let keep_set = p.has("keep-n")
+    let keep_raw = p.value("keep-n", "0")
+    let older = p.value("older-than", "")
+    let bulk = p.has("name-regex-delete") || p.has("name-regex-keep") || keep_set || p.has("older-than")
+    if tag_name == "" && !bulk {
+        r.fail("either a tag name or at least one bulk deletion flag is required")
+        return
+    }
+    if tag_name != "" && bulk {
+        r.fail("either a tag name or bulk deletion flags must be passed, but not both")
+        return
+    }
+    let keep_n: u64 = 0
+    if bulk {
+        if regd == "" && regk == "" && !keep_set && older == "" {
+            r.fail("at least one bulk deletion flag must be non-empty")
+            return
+        }
+        if keep_set {
+            match parse_u64(keep_raw.clone()) {
+                .Some(n) => keep_n = n,
+                .None => {
+                    r.fail("--keep-n must be zero or a positive integer")
+                    return
+                },
+            }
+        }
+    }
+    let .Some((t, ppath, full)) = res4_cr_require_yes_proj(p, cfg, mut r) else { return }
+    if !bulk {
+        res4_cr_tag_delete_one(t, ppath, full, id, tag_name, out, jq, mut r)
+        return
+    }
+    res4_cr_tag_delete_bulk(t, ppath, full, id, regd, regk, keep_set, keep_n, older, out, jq, mut r)
+}
+
+fn res4_cr_run_repo(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs } {
+    if args.len() == 0 {
+        r.write(RES4_CR_REPO_HELP)
+        return r.clone()
+    }
+    let c = args[0].clone()
+    let rest: Vec<str> = []
+    for i in 1..args.len() { rest.push(args[i].clone()) }
+    if c == "-h" || c == "--help" {
+        r.write(RES4_CR_REPO_HELP)
+        return r.clone()
+    }
+    if c == "list" || c == "ls" {
+        res4_cr_repo_list(rest, cfg, mut r)
+        return r.clone()
+    }
+    if c == "view" || c == "show" {
+        res4_cr_repo_view(rest, cfg, mut r)
+        return r.clone()
+    }
+    if c == "delete" || c == "del" {
+        res4_cr_repo_delete(rest, cfg, mut r)
+        return r.clone()
+    }
+    r.fail("unknown command \"$c\" for \"glab container-registry repository\"")
+    r.clone()
+}
+
+fn res4_cr_run_tag(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs } {
+    if args.len() == 0 {
+        r.write(RES4_CR_TAG_HELP)
+        return r.clone()
+    }
+    let c = args[0].clone()
+    let rest: Vec<str> = []
+    for i in 1..args.len() { rest.push(args[i].clone()) }
+    if c == "-h" || c == "--help" {
+        r.write(RES4_CR_TAG_HELP)
+        return r.clone()
+    }
+    if c == "list" || c == "ls" {
+        res4_cr_tag_list(rest, cfg, mut r)
+        return r.clone()
+    }
+    if c == "view" || c == "show" {
+        res4_cr_tag_view(rest, cfg, mut r)
+        return r.clone()
+    }
+    if c == "delete" || c == "del" {
+        res4_cr_tag_delete(rest, cfg, mut r)
+        return r.clone()
+    }
+    r.fail("unknown command \"$c\" for \"glab container-registry tag\"")
+    r.clone()
+}
+
+pub fn run_container_registry(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 {
+        r.write(RES4_CR_HELP)
+        return r.clone()
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    if sub == "-h" || sub == "--help" {
+        r.write(RES4_CR_HELP)
+        return r.clone()
+    }
+    if sub == "repository" {
+        return res4_cr_run_repo(args, cfg, mut r)
+    }
+    if sub == "tag" || sub == "tags" {
+        return res4_cr_run_tag(args, cfg, mut r)
+    }
+    r.fail("unknown command \"$sub\" for \"glab container-registry\"")
+    r.clone()
+}
+

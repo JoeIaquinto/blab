@@ -41,28 +41,34 @@ fn need_of(e: E, then: Need) -> Need {
             let n = both(need_of(cond, .All), need_of(yes, then))
             both(n, if no is .Some(x) { need_of(x, then) } else { then.clone() })
         }
-        .Call { name, args } => {
-            if name == "select" { return both(need_of(args[0], .All), then) }
-            if name == "empty" { return nothing() }
-            // Counting looks at no element, but at how many there are.
-            if name == "length" { return .Some { keys: [], each: .Some(nothing()) } }
-            if name == "map" { return .Some { keys: [], each: .Some(need_of(args[0], element(then))) } }
-            if args.len() == 1 && (name == "any" || name == "all") { return .Some { keys: [], each: .Some(need_of(args[0], .All)) } }
-            if name == "sort_by" || name == "unique_by" || name == "group_by" {
-                let kept = if name == "group_by" { element(element(then)) } else { element(then) }
-                return .Some { keys: [], each: .Some(both(need_of(args[0], .All), kept)) }
-            }
-            .All
-        }
+        .Call { name, args } => need_call(name, args, then)
         // Without a handler nobody sees what the error said.
         .Try { body, handler } => if handler is .Some(_) { .All } else { need_of(body, then) }
         .As { from, name: _, body } => both(need_of(from, .All), need_of(body, then))
-        .Index { of, at } => match at {
-            .Lit(.Str(k)) => need_of(of, .Some { keys: [Wanted { key: k.clone(), need: then.clone() }], each: .None })
-            .Lit(.Int(_)) => need_of(of, .Some { keys: [], each: .Some(then.clone()) })
-            _ => both(need_of(of, .All), need_of(at, .All))
-        }
+        .Index { of, at } => need_index(of, at, then)
         _ => .All
+    }
+}
+
+fn need_call(name: str, args: [E], then: Need) -> Need {
+    if name == "select" { return both(need_of(args[0], .All), then) }
+    if name == "empty" { return nothing() }
+    // Counting looks at no element, but at how many there are.
+    if name == "length" { return .Some { keys: [], each: .Some(nothing()) } }
+    if name == "map" { return .Some { keys: [], each: .Some(need_of(args[0], element(then))) } }
+    if args.len() == 1 && (name == "any" || name == "all") { return .Some { keys: [], each: .Some(need_of(args[0], .All)) } }
+    if name == "sort_by" || name == "unique_by" || name == "group_by" {
+        let kept = if name == "group_by" { element(element(then)) } else { element(then) }
+        return .Some { keys: [], each: .Some(both(need_of(args[0], .All), kept)) }
+    }
+    .All
+}
+
+fn need_index(of: E, at: E, then: Need) -> Need {
+    match at {
+        .Lit(.Str(k)) => need_of(of, .Some { keys: [Wanted { key: k.clone(), need: then.clone() }], each: .None })
+        .Lit(.Int(_)) => need_of(of, .Some { keys: [], each: .Some(then.clone()) })
+        _ => both(need_of(of, .All), need_of(at, .All))
     }
 }
 
@@ -116,49 +122,84 @@ fn Reader.wanted(mut r: Reader, d: [u8], depth: u64, need: Need) -> J fails { Ba
     if !list && d[r.at] != '{' { return r.value(d, depth)? }
     r.at += 1
     let end: u8 = if list { ']' } else { '}' }
-    let xs: Vec<J> = []
-    let ps: Vec<Pair> = []
     r.space(d)
     if r.at < d.len() && d[r.at] == end {
         r.at += 1
-        return if list { .Arr(xs) } else { .Obj(ps) }
+        return if list { .Arr([]) } else { .Obj([]) }
     }
+    if list {
+        let xs = r.wanted_list(d, depth, end, each)?
+        return .Arr(xs)
+    }
+    let ps = r.wanted_object(d, depth, end, keys, each)?
+    .Obj(sort_pairs(move ps))
+}
+
+fn Reader.wanted_list(mut r: Reader, d: [u8], depth: u64, end: u8, each: Option<Need>) -> Vec<J> fails { BadJson } {
+    let xs: Vec<J> = []
     loop {
-        if list {
-            if each is .Some(n) { xs.push(r.wanted(d, depth + 1, n)?) } else { r.skip(d, depth + 1)? }
-        } else {
-            r.space(d)
-            if r.at >= d.len() || d[r.at] != '"' { fail BadJson { at: r.at } }
-            let from = r.at + 1
-            r.skip_text(d)?
-            let raw = d[from..r.at - 1]
-            // An escape in a key is rare enough to read the key again.
-            let key: str = ""
-            let mine: u64 = keys.len()
-            if raw.find_byte(0, raw.len(), '\\') < raw.len() || each is .Some(_) {
-                r.at = from - 1
-                key = r.text(d)?
-                for i in 0..keys.len() { if keys[i].key == key { mine = i } }
-            } else {
-                for i in 0..keys.len() { if raw.len() == keys[i].key.len() && raw.starts_with(keys[i].key) { mine = i } }
-                if mine < keys.len() { key = keys[mine].key.clone() }
-            }
-            r.space(d)
-            if r.at >= d.len() || d[r.at] != ':' { fail BadJson { at: r.at } }
-            r.at += 1
-            if each is .Some(n) {
-                let both_: Need = if mine < keys.len() { both(n, keys[mine].need) } else { n.clone() }
-                ps.push(Pair { key, val: r.wanted(d, depth + 1, both_)? })
-            } else if mine < keys.len() { ps.push(Pair { key, val: r.wanted(d, depth + 1, keys[mine].need)? }) } else { r.skip(d, depth + 1)? }
-        }
-        r.space(d)
-        if r.at >= d.len() { fail BadJson { at: r.at } }
-        let c = d[r.at]
-        r.at += 1
-        if c == end { break }
-        if c != ',' { fail BadJson { at: r.at - 1 } }
+        if each is .Some(n) { xs.push(r.wanted(d, depth + 1, n)?) } else { r.skip(d, depth + 1)? }
+        if r.wanted_sep(d, end)? { break }
     }
-    if list { .Arr(xs) } else { .Obj(sort_pairs(move ps)) }
+    xs
+}
+
+/// The separator after a member, or whether `end` closed the container.
+fn Reader.wanted_sep(mut r: Reader, d: [u8], end: u8) -> bool fails { BadJson } {
+    r.space(d)
+    if r.at >= d.len() { fail BadJson { at: r.at } }
+    let c = d[r.at]
+    r.at += 1
+    if c == end { return true }
+    if c != ',' { fail BadJson { at: r.at - 1 } }
+    false
+}
+
+fn Reader.wanted_object(mut r: Reader, d: [u8], depth: u64, end: u8, keys: [Wanted], each: Option<Need>) -> Vec<Pair> fails { BadJson } {
+    let ps: Vec<Pair> = []
+    loop {
+        let (key, mine) = r.member_key(d, keys, each is .Some(_))?
+        if r.at >= d.len() || d[r.at] != ':' { fail BadJson { at: r.at } }
+        r.at += 1
+        r.wanted_member(d, depth + 1, keys, each, mine, move key, mut ps)?
+        if r.wanted_sep(d, end)? { break }
+    }
+    ps
+}
+
+/// The key of one object member, and which wanted key it is, if any.
+fn Reader.member_key(mut r: Reader, d: [u8], keys: [Wanted], each_key: bool) -> (str, u64) fails { BadJson } {
+    r.space(d)
+    if r.at >= d.len() || d[r.at] != '"' { fail BadJson { at: r.at } }
+    let from = r.at + 1
+    r.skip_text(d)?
+    let raw = d[from..r.at - 1]
+    let key: str = ""
+    let mine: u64 = keys.len()
+    // An escape in a key is rare enough to read the key again.
+    if raw.find_byte(0, raw.len(), '\\') < raw.len() || each_key {
+        r.at = from - 1
+        key = r.text(d)?
+        for i in 0..keys.len() { if keys[i].key == key { mine = i } }
+    } else {
+        for i in 0..keys.len() { if raw.len() == keys[i].key.len() && raw.starts_with(keys[i].key) { mine = i } }
+        if mine < keys.len() { key = keys[mine].key.clone() }
+    }
+    r.space(d)
+    (key, mine)
+}
+
+fn Reader.wanted_member(mut r: Reader, d: [u8], depth: u64, keys: [Wanted], each: Option<Need>, mine: u64, move key: str, mut ps: Vec<Pair>) fails { BadJson } {
+    if each is .Some(n) {
+        let both_: Need = if mine < keys.len() { both(n, keys[mine].need) } else { n.clone() }
+        ps.push(Pair { key, val: r.wanted(d, depth, both_)? })
+        return
+    }
+    if mine < keys.len() {
+        ps.push(Pair { key, val: r.wanted(d, depth, keys[mine].need)? })
+        return
+    }
+    r.skip(d, depth)?
 }
 
 /// Passes over one value, checking it as `value` would.
@@ -167,36 +208,35 @@ fn Reader.skip(mut r: Reader, d: [u8], depth: u64) fails { BadJson } {
     if depth > MAX_DEPTH || r.at >= d.len() { fail BadJson { at: r.at } }
     let c = d[r.at]
     if c == '"' { return r.skip_text(d)? }
-    if c == '{' || c == '[' {
-        let end: u8 = if c == '{' { '}' } else { ']' }
-        r.at += 1
-        r.space(d)
-        if r.at < d.len() && d[r.at] == end {
-            r.at += 1
-            return
-        }
-        loop {
-            if c == '{' {
-                r.space(d)
-                if r.at >= d.len() || d[r.at] != '"' { fail BadJson { at: r.at } }
-                r.skip_text(d)?
-                r.space(d)
-                if r.at >= d.len() || d[r.at] != ':' { fail BadJson { at: r.at } }
-                r.at += 1
-            }
-            r.skip(d, depth + 1)?
-            r.space(d)
-            if r.at >= d.len() { fail BadJson { at: r.at } }
-            let e = d[r.at]
-            r.at += 1
-            if e == end { return }
-            if e != ',' { fail BadJson { at: r.at - 1 } }
-        }
-    }
+    if c == '{' || c == '[' { return r.skip_container(d, depth, c)? }
     if c == 't' { return r.word(d, "true")? }
     if c == 'f' { return r.word(d, "false")? }
     if c == 'n' { return r.word(d, "null")? }
     let _ = r.number(d)?
+}
+
+fn Reader.skip_container(mut r: Reader, d: [u8], depth: u64, c: u8) fails { BadJson } {
+    let end: u8 = if c == '{' { '}' } else { ']' }
+    r.at += 1
+    r.space(d)
+    if r.at < d.len() && d[r.at] == end {
+        r.at += 1
+        return
+    }
+    loop {
+        if c == '{' { r.skip_member_name(d)? }
+        r.skip(d, depth + 1)?
+        if r.wanted_sep(d, end)? { return }
+    }
+}
+
+fn Reader.skip_member_name(mut r: Reader, d: [u8]) fails { BadJson } {
+    r.space(d)
+    if r.at >= d.len() || d[r.at] != '"' { fail BadJson { at: r.at } }
+    r.skip_text(d)?
+    r.space(d)
+    if r.at >= d.len() || d[r.at] != ':' { fail BadJson { at: r.at } }
+    r.at += 1
 }
 
 fn Reader.skip_text(mut r: Reader, d: [u8]) fails { BadJson } {

@@ -1,0 +1,187 @@
+/// todo commands.
+namespace blab
+
+// ---------- todo ----------
+
+const RES3_TODO_HELP: str = "Manage your to-do list.\n\nUSAGE\n  glab todo <command> [flags]\n\nEXAMPLES\n  glab todo list\n  glab todo done 123\n  glab todo done --all\n\nCOMMANDS\n  done [<id>] [--flags]  Mark a to-do item as done.\n  list [--flags]         List your to-do items.\n\nFLAGS\n  -h --help              Show help for this command.\n"
+
+const RES3_TODO_LIST_HELP: str = "List your to-do items.\n\nUSAGE\n  glab todo list [flags]\n\nFLAGS\n  -a --action    Filter by action: assigned, mentioned, build_failed, marked, approval_required, directly_addressed.\n  -h --help      Show help for this command.\n  --jq           Filter JSON output with a jq expression.\n  -F --output    Format output as: text, json. (text)\n  -p --page      Page number. (1)\n  -P --per-page  Number of items to list per page. (30)\n  -s --state     Filter by state: pending, done, all. (pending)\n  -t --type      Filter by target type: Issue, MergeRequest.\n"
+
+const RES3_TODO_DONE_HELP: str = "Mark a to-do item as done.\n\nUSAGE\n  glab todo done [<id>] [flags]\n\nFLAGS\n  --all      Mark all pending to-do items as done.\n  -h --help  Show help for this command.\n"
+
+fn res3_valid_todo_state(s: str) -> bool { s == "pending" || s == "done" || s == "all" }
+
+fn res3_valid_todo_action(s: str) -> bool {
+    if s == "assigned" || s == "mentioned" || s == "build_failed" { return true }
+    if s == "marked" || s == "approval_required" || s == "directly_addressed" { return true }
+    false
+}
+
+fn res3_go_time_text(s: str) -> str {
+    if s.len() >= 19 && s.byte(10) == 'T' {
+        let date = s[0..10].clone()
+        let tm = s[11..19].clone()
+        let mut_frac = ""
+        if s.len() > 20 && s.byte(19) == '.' {
+            let frac_all = s[20..s.len() - 1].clone()
+            let end = frac_all.len()
+            while end > 0 && frac_all.byte(end - 1) == '0' { end -= 1 }
+            if end > 0 {
+                let f = frac_all[0..end].clone()
+                mut_frac = ".$f"
+            }
+        }
+        if s.ends_with("Z") { return "$date $tm$mut_frac +0000 UTC" }
+        return "$date $tm$mut_frac +0000 UTC"
+    }
+    s.clone()
+}
+
+fn res3_todo_list(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("state", 's'))
+    specs.push(val("action", 'a'))
+    specs.push(val("type", 't'))
+    specs.push(val("page", 'p'))
+    specs.push(val("per-page", 'P'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let p = match res3_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(RES3_TODO_LIST_HELP)
+        return
+    }
+    let .Some((out, jq)) = res3_json_flag_check(p, mut r) else { return }
+    let state = p.value("state", "pending")
+    if !res3_valid_todo_state(state.clone()) {
+        r.fail("invalid --state \"$state\": must be one of: pending, done, all")
+        return
+    }
+    let action = p.value("action", "")
+    if action != "" && !res3_valid_todo_action(action.clone()) {
+        r.fail("invalid --action \"$action\": must be one of: assigned, mentioned, build_failed, marked, approval_required, directly_addressed")
+        return
+    }
+    let page_raw = p.value("page", "1")
+    let .Some(page) = parse_u64(page_raw.clone()) else {
+        r.fail("invalid argument \"$page_raw\" for \"--page\" flag")
+        return
+    }
+    if page < 1 {
+        r.fail("--page must be >= 1")
+        return
+    }
+    let pp_raw = p.value("per-page", "30")
+    let .Some(per_page) = parse_u64(pp_raw.clone()) else {
+        r.fail("invalid argument \"$pp_raw\" for \"--per-page\" flag")
+        return
+    }
+    if per_page < 1 || per_page > 100 {
+        r.fail("--per-page must be between 1 and 100")
+        return
+    }
+    let t = target_for(cfg, "", "")
+    let q: Vec<(str, str)> = []
+    q.push(("page", "$page"))
+    q.push(("per_page", "$per_page"))
+    if state != "all" { q.push(("state", state)) }
+    if action != "" { q.push(("action", action)) }
+    let typ = p.value("type", "")
+    if typ != "" { q.push(("type", typ)) }
+    let path = res3_with_query("todos", q)
+    let .Some(reply) = res3_get(t, path, mut r) else { return }
+    let .Some(j) = res3_json_reply(reply, mut r) else { return }
+    let items = match j { .Arr(xs) => xs, _ => [] }
+    if out == "json" {
+        let norm: Vec<J> = []
+        for item in items { norm.push(res3_norm_todo(item.clone())) }
+        res3_emit_value(.Arr(norm), jq, mut r)
+        return
+    }
+    if items.len() == 0 {
+        r.writeln("")
+        return
+    }
+    r.writeln("ID\tAction\tType\tTitle\tProject\tCreated")
+    for item in items {
+        let id = res3_j_num_text(item, "id")
+        let aname = j_str(item, "action_name")
+        let ttype = j_str(item, "target_type")
+        let title = res3_j_nested_text(item, "target", "title")
+        let proj = res3_j_nested_text(item, "project", "path_with_namespace")
+        let proj2 = if proj != "" { proj } else { res3_j_nested_text(item, "group", "full_path") }
+        let created = res3_go_time_text(j_str(item, "created_at"))
+        r.writeln("$id\t$aname\t$ttype\t$title\t$proj2\t$created")
+    }
+    r.writeln("")
+}
+
+fn res3_todo_done(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(sw("all", 0))
+    let p = match res3_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(RES3_TODO_DONE_HELP)
+        return
+    }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let all = p.bool_of("all")
+    if all && p.rest.len() > 0 {
+        r.fail("--all cannot be used with a to-do ID")
+        return
+    }
+    if !all && p.rest.len() == 0 {
+        r.fail("either a to-do ID or --all is required")
+        return
+    }
+    let t = target_for(cfg, "", "")
+    if all {
+        let .Some(_reply) = res3_call(t, "POST", "todos/mark_as_done", Body.None, mut r) else { return }
+        r.writeln("✓ All to-do items marked as done.")
+        return
+    }
+    let id_raw = p.rest[0].clone()
+    let .Some(id) = parse_i64(id_raw.clone()) else {
+        r.fail("invalid to-do ID: \"$id_raw\"")
+        return
+    }
+    if id == 0 {
+        r.fail("either a to-do ID or --all is required")
+        return
+    }
+    let .Some(_reply) = res3_call(t, "POST", "todos/$id/mark_as_done", Body.None, mut r) else { return }
+    r.writeln("✓ To-do item $id marked as done.")
+}
+
+pub fn run_todo(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    res3_do_todo(words, cfg, mut r)
+    r.clone()
+}
+
+fn res3_do_todo(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 || words[0] == "-h" || words[0] == "--help" {
+        r.write(RES3_TODO_HELP)
+    } else {
+        let sub = words[0].clone()
+        let args: Vec<str> = []
+        for i in 1..words.len() { args.push(words[i].clone()) }
+        if sub == "list" || sub == "ls" {
+            res3_todo_list(args, cfg, mut r)
+        } else if sub == "done" || sub == "close" || sub == "done-all" {
+            if sub == "done-all" {
+                let a2: Vec<str> = []
+                a2.push("--all".clone())
+                for a in args { a2.push(a.clone()) }
+                res3_todo_done(a2, cfg, mut r)
+            } else {
+                res3_todo_done(args, cfg, mut r)
+            }
+        } else {
+            r.fail("unknown command \"$sub\" for \"glab todo\"")
+        }
+    }
+}
+

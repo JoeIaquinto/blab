@@ -1,0 +1,306 @@
+/// Help commands.
+namespace blab
+
+// ---------------------------------------------------------------------------
+// Help
+// ---------------------------------------------------------------------------
+
+const RES4_ROOT_HELP: str = "GLab is an open source GitLab CLI tool that brings GitLab to your command line.\n\nUSAGE\n  glab <command> <subcommand> [command] [--flags]\n\nCOMMANDS\n  alias [command]                        Create, list, and delete aliases.\n  analytics <command>                    View GitLab analytics and metrics. (EXPERIMENTAL)\n  api <endpoint>                         Make an authenticated request to the GitLab API.\n  artifact-central <command>             Authenticate with and publish to GitLab Artifact Central. (EXPERIMENTAL)\n  attestation <command>                  Manage software attestations. (EXPERIMENTAL)\n  auth <command>                         Manage authentication for glab.\n  changelog <command>                    Generate changelogs from your project's commit history.\n  check-update                           Check for the latest glab version.\n  ci <command>                           Work with GitLab CI/CD pipelines and jobs.\n  cluster <command>                      Manage GitLab Agents for Kubernetes and their clusters.\n  completion                             Generate shell completion scripts.\n  config                                 Manage glab settings.\n  container-registry <command>           Work with GitLab container registries.\n  deploy-key <command>                   Manage deploy keys.\n  deploy-token <command>                 Manage deploy tokens.\n  duo <command>                          Work with GitLab Duo.\n  gpg-key <command>                      Manage GPG keys registered with your GitLab account.\n  help [command]                         Help about any command\n  incident <command>                     Work with GitLab incidents.\n  issue <command>                        Work with GitLab issues.\n  job <command>                          Work with GitLab CI/CD jobs.\n  label <command>                        Manage project and group labels.\n  milestone <command>                    Manage group or project milestones.\n  mr <command>                           Create, view, and manage merge requests.\n  opentofu <command>                     Work with the OpenTofu or Terraform integration.\n  orbit <command>                        Query the GitLab Orbit context graph. (EXPERIMENTAL)\n  packages <command>                     Manage packages in the GitLab package registry.\n  release <command>                      Manage GitLab releases.\n  repo <command>                         Work with GitLab repositories and projects.\n  runner <command>                       Manage GitLab CI/CD runners.\n  schedule <command>                     Work with GitLab CI/CD schedules.\n  search <command>                       Search for code and resources in a GitLab project. (BETA)\n  securefile <command>                   Manage secure files for a project.\n  service-account <command>              Manage service accounts.\n  skills <command>                       Manage glab agent skills. (EXPERIMENTAL)\n  snippet <command>                      Create snippets.\n  ssh-key <command>                      Manage SSH keys registered with your GitLab account.\n  stack <command>                        Create, manage, and work with stacked diffs. (EXPERIMENTAL)\n  timelog <command>                      Report on time logged on issues and merge requests.\n  todo <command>                         Manage your to-do list.\n  token <command>                        Manage personal, project, or group tokens.\n  user <command>                         Interact with a GitLab user account.\n  variable <command>                     Manage variables for a GitLab project or group.\n  version                                Show version information for glab.\n  whatsnew [version]                     Show release notes for new versions of glab.\n  work-items <command>                   Manage work items. (EXPERIMENTAL)\n\nFLAGS\n  -h --help      Show help for this command.\n  -v --version   Show glab version information.\n"
+
+const RES4_CR_HELP: str = "List and manage GitLab container registry repositories and tags.\n\nUSAGE\n  glab container-registry <command> [command] [--flags]\n\nEXAMPLES\n  # List container registry repositories for the current project\n  glab container-registry repository list\n\n  # List tags for a container registry repository\n  glab container-registry tag list 123\n\n  # Delete a container registry tag\n  glab container-registry tag delete 123 latest\n\nCOMMANDS\n  repository <command>   Manage container registry repositories.\n  tag <command>          Manage container registry tags.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+const RES4_CR_REPO_HELP: str = "List, view, and delete GitLab container registry repositories.\n\nUSAGE\n  glab container-registry repository <command> [command] [--flags]\n\nCOMMANDS\n  delete <repository-id>   Delete a container registry repository.\n  list                     List container registry repositories.\n  view <repository-id>     View a container registry repository.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+const RES4_CR_REPO_LIST_HELP: str = "List container registry repositories.\n\nUSAGE\n  glab container-registry repository list [--flags]\n\nFLAGS\n  -g --group               List container registry repositories for a group.\n  -h --help                Show help for this command.\n  --include-tag-details    Fetch digest, size, and creation time for included tags. Project JSON output only. Implies --include-tags.\n  --include-tags           Include tags in the response. Project repositories only.\n  --include-tags-count     Include the number of tags in the response. Project repositories only. (true)\n  --jq                     Filter JSON output with a jq expression.\n  -F --output              Format output as: text, json. (text)\n  -p --page                Page number. (1)\n  -P --per-page            Number of items to list per page. (30)\n  -R --repo                Select another repository.\n"
+
+const RES4_CR_REPO_VIEW_HELP: str = "View a container registry repository.\n\nUSAGE\n  glab container-registry repository view <repository-id> [--flags]\n\nFLAGS\n  -h --help                Show help for this command.\n  --include-tags           Include tags in the response.\n  --include-tags-count     Include the number of tags in the response. (true)\n  --jq                     Filter JSON output with a jq expression.\n  -F --output              Format output as: text, json. (text)\n  -R --repo                Select another repository.\n"
+
+const RES4_CR_REPO_DELETE_HELP: str = "Delete a container registry repository.\n\nUSAGE\n  glab container-registry repository delete <repository-id> [--flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n  -R --repo    Select another repository.\n  -y --yes     Skip the confirmation prompt.\n"
+
+const RES4_CR_TAG_HELP: str = "List, view, and delete GitLab container registry tags.\n\nUSAGE\n  glab container-registry tag <command> [command] [--flags]\n\nCOMMANDS\n  delete <repository-id> [<tag-name>]   Delete container registry tags.\n  list <repository-id>                  List container registry repository tags.\n  view <repository-id> <tag-name>       View a container registry tag.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+const RES4_CR_TAG_LIST_HELP: str = "List container registry repository tags.\n\nUSAGE\n  glab container-registry tag list <repository-id> [--flags]\n\nFLAGS\n  --details      Fetch digest, size, and creation time for each tag. Makes one API call per tag.\n  -h --help      Show help for this command.\n  --jq           Filter JSON output with a jq expression.\n  -F --output    Format output as: text, json. (text)\n  -p --page      Page number. (1)\n  -P --per-page  Number of items to list per page. (30)\n  -R --repo      Select another repository.\n"
+
+const RES4_CR_TAG_VIEW_HELP: str = "View a container registry tag.\n\nUSAGE\n  glab container-registry tag view <repository-id> <tag-name> [--flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  -F --output  Format output as: text, json. (text)\n  -R --repo    Select another repository.\n"
+
+const RES4_CR_TAG_DELETE_HELP: str = "Delete container registry tags.\n\nUSAGE\n  glab container-registry tag delete <repository-id> [<tag-name>] [--flags]\n\nFLAGS\n  -h --help            Show help for this command.\n  --keep-n             Keep the latest N matching tags. Bulk deletion only.\n  --name-regex-delete  Regular expression for tag names to delete. Bulk deletion only.\n  --name-regex-keep    Regular expression for tag names to keep. Bulk deletion only.\n  --older-than         Delete tags older than the given duration. Bulk deletion only.\n  -R --repo            Select another repository.\n  -y --yes             Skip the confirmation prompt.\n"
+
+const RES4_PACKAGES_HELP: str = "Upload, download, list, and delete packages in a project's package registry.\n\nUSAGE\n  glab packages <command> [command] [--flags]\n\nCOMMANDS\n  delete [<id> | --id <id> | --name <name>]   Delete a package from a project's package registry.\n  download --name <package> --version <version> --filename <file>   Download a file from a project's package registry.\n  list                                        List packages in a project's package registry.\n  upload <file> --name <package> --version <version>   Upload a file to a project's package registry.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+const RES4_PACKAGES_LIST_HELP: str = "List packages in a project's package registry.\n\nUSAGE\n  glab packages list [--flags]\n\nFLAGS\n  -h --help        Show help for this command.\n  --jq             Filter JSON output with a jq expression.\n  -n --name        Filter packages by name (substring match).\n  --package-type   Filter packages by type.\n  -p --page        Page number. (1)\n  -P --per-page    Number of items to list per page. (30)\n  -R --repo        Select another repository.\n"
+
+const RES4_PACKAGES_DELETE_HELP: str = "Delete a package from a project's package registry.\n\nUSAGE\n  glab packages delete [<id> | --id <id> | --name <name>] [--flags]\n\nFLAGS\n  -h --help        Show help for this command.\n  --id             Id of the package to remove.\n  --name           Name of the package to remove.\n  --package-type   Type of the package to remove, used with --name. (generic)\n  -R --repo        Select another repository.\n  --version        Version of the package.\n  -y --yes         Skip the confirmation prompt.\n"
+
+const RES4_PACKAGES_UPLOAD_HELP: str = "Upload a file to a project's package registry.\n\nUSAGE\n  glab packages upload <file> --name <package> --version <version> [--flags]\n\nFLAGS\n  --filename    Name to store the file under. Defaults to the local file name.\n  -h --help     Show help for this command.\n  -n --name     Name of the package.\n  -R --repo     Select another repository.\n  -v --version  Version of the package.\n"
+
+const RES4_PACKAGES_DOWNLOAD_HELP: str = "Download a file from a project's package registry.\n\nUSAGE\n  glab packages download --name <package> --version <version> --filename <file> [--flags]\n\nFLAGS\n  --filename   Name of the file within the package to download.\n  --force      Overwrite the target file if it already exists.\n  -h --help    Show help for this command.\n  -n --name    Name of the package.\n  --no-verify  Do not verify the checksum of the downloaded file.\n  -p --path    Directory to save the file in or a full file path to rename it.\n  -R --repo    Select another repository.\n  --version    Version of the package.\n"
+
+const RES4_SA_HELP: str = "Manage the service accounts of a project or a group.\n\nUSAGE\n  glab service-account <command> [command] [--flags]\n\nCOMMANDS\n  create [--flags]                  Create a service account.\n  delete <id | username> [--flags]  Delete a service account.\n  get <id | username> [--flags]     Get a service account.\n  list [--flags]                    List service accounts.\n  token <command>                   Manage the tokens of a service account.\n  update <id | username> [--flags]  Update a service account.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+const RES4_SA_LIST_HELP: str = "List the service accounts of a project or a group.\n\nUSAGE\n  glab service-account list [--flags]\n\nFLAGS\n  -g --group   List the service accounts of a group instead of a project.\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  -F --output  Format output as: text, json. (text)\n  -R --repo    Select another repository.\n"
+
+const RES4_SA_GET_HELP: str = "Get a service account of a project or a group, by its ID or username.\n\nUSAGE\n  glab service-account get <id | username> [--flags]\n\nFLAGS\n  -g --group   Get a service account of a group instead of a project.\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  -F --output  Format output as: text, json. (text)\n  -R --repo    Select another repository.\n"
+
+const RES4_SA_CREATE_HELP: str = "Create a service account for a project or a group.\n\nUSAGE\n  glab service-account create [--flags]\n\nFLAGS\n  --email      Email address of the service account.\n  -g --group   Create a service account for a group instead of a project.\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  --name       Name of the service account.\n  -F --output  Format output as: text, json. (text)\n  -R --repo    Select another repository.\n  --username   The service account's username.\n"
+
+const RES4_SA_DELETE_HELP: str = "Delete a service account of a project or a group, by its ID or username.\n\nUSAGE\n  glab service-account delete <id | username> [--flags]\n\nFLAGS\n  -g --group   Delete a service account of a group instead of a project.\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n  -R --repo    Select another repository.\n  -y --yes     Skip the confirmation prompt.\n"
+
+const RES4_SA_UPDATE_HELP: str = "Update the name, username, or email address of a service account.\n\nUSAGE\n  glab service-account update <id | username> [--flags]\n\nFLAGS\n  --email      New email address of the service account.\n  -g --group   Update a service account of a group instead of a project.\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  --name       New name of the service account.\n  -F --output  Format output as: text, json. (text)\n  -R --repo    Select another repository.\n  --username   New username of the service account.\n"
+
+const RES4_SA_TOKEN_HELP: str = "Manage the personal access tokens of a service account of a project or a group.\n\nUSAGE\n  glab service-account token <command> [command] [--flags]\n\nCOMMANDS\n  create <account-id | username> <name>             Create a token for a service account.\n  list <account-id | username>                      List the tokens of a service account.\n  revoke <account-id | username> <token-id | name>  Revoke a token of a service account.\n  rotate <account-id | username> <token-id | name>  Rotate a token of a service account.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+const RES4_SA_TOKEN_LIST_HELP: str = "List the personal access tokens of a service account.\n\nUSAGE\n  glab service-account token list <account-id | username> [--flags]\n\nFLAGS\n  -a --active  List only the active tokens.\n  -g --group   List the tokens of a service account of a group instead of a project.\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  -F --output  Format output as: text, json. (text)\n  -R --repo    Select another repository.\n"
+
+const RES4_SA_TOKEN_CREATE_HELP: str = "Create a personal access token for a service account.\n\nUSAGE\n  glab service-account token create <account-id | username> <name> [--flags]\n\nFLAGS\n  --description    Description of the token.\n  -D --duration    Token lifetime: days (30d), weeks (4w), or hours (24h).\n  -E --expires-at  Expiry date of the token, as YYYY-MM-DD.\n  -g --group       Create a token for a group service account.\n  -h --help        Show help for this command.\n  --jq             Filter JSON output with a jq expression.\n  -F --output      Format output as: text, json. (text)\n  -R --repo        Select another repository.\n  -S --scope       Scope to grant the token. Repeat or comma-separate.\n"
+
+const RES4_SA_TOKEN_REVOKE_HELP: str = "Revoke a personal access token of a service account.\n\nUSAGE\n  glab service-account token revoke <account-id | username> <token-id | name> [--flags]\n\nFLAGS\n  -g --group   Revoke a token of a group service account.\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n  -R --repo    Select another repository.\n"
+
+const RES4_SA_TOKEN_ROTATE_HELP: str = "Rotate a personal access token of a service account.\n\nUSAGE\n  glab service-account token rotate <account-id | username> <token-id | name> [--flags]\n\nFLAGS\n  -D --duration    Token lifetime: days (30d), weeks (4w), or hours (24h).\n  -E --expires-at  Expiry date of the new token, as YYYY-MM-DD.\n  -g --group       Rotate a token of a group service account.\n  -h --help        Show help for this command.\n  --jq             Filter JSON output with a jq expression.\n  -F --output      Format output as: text, json. (text)\n  -R --repo        Select another repository.\n"
+
+const RES4_SKILLS_HELP: str = "Install the bundled glab agent skills so that AI agents can discover and use glab effectively. (EXPERIMENTAL)\n\nUSAGE\n  glab skills <command> [command] [--flags]\n\nCOMMANDS\n  get <name> [<path>] [--flags]  Print a bundled agent skill file. (EXPERIMENTAL)\n  install [name] [--flags]       Install glab's bundled agent skills. (EXPERIMENTAL)\n  list [--flags]                 List the available bundled agent skills. (EXPERIMENTAL)\n  update [name] [--flags]        Update installed agent skills to the current shipped version. (EXPERIMENTAL)\n\nFLAGS\n  -h --help   Show help for this command.\n"
+
+const RES4_SKILLS_LIST_HELP: str = "List the agent skills bundled with glab. (EXPERIMENTAL)\n\nUSAGE\n  glab skills list [--flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n"
+
+const RES4_SKILLS_GET_HELP: str = "Print a file from an agent skill bundled with this glab binary without installing it. (EXPERIMENTAL)\n\nUSAGE\n  glab skills get <name> [<path>] [--flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n"
+
+const RES4_SKILLS_INSTALL_HELP: str = "Install bundled SKILL.md files to .agents/skills/. (EXPERIMENTAL)\n\nUSAGE\n  glab skills install [name] [--flags]\n\nFLAGS\n  -f --force   Overwrite existing skill files.\n  -g --global  Install skills at user scope (~/.agents/skills/).\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json. (text)\n  --path       Install skills to the directory at <path>.\n  --jq         Filter JSON output with a jq expression.\n"
+
+const RES4_SKILLS_UPDATE_HELP: str = "Update installed agent skills to the current shipped version. (EXPERIMENTAL)\n\nUSAGE\n  glab skills update [name] [--flags]\n\nFLAGS\n  --all        Update every installed skill.\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n"
+
+const RES4_STACK_HELP: str = "Create, manage, and work with stacked diffs. (EXPERIMENTAL)\n\nUSAGE\n  glab stack <command> [command] [--flags]\n\nCOMMANDS\n  amend        Save your changes to an existing diff. (EXPERIMENTAL)\n  create       Create a new stack. (EXPERIMENTAL)\n  delete       Delete a stack. (EXPERIMENTAL)\n  first        Move to the first diff in the stack. (EXPERIMENTAL)\n  infer        Add diffs to a stack based on a range of commits. (EXPERIMENTAL)\n  last         Move to the last diff in the stack. (EXPERIMENTAL)\n  list         List all diffs in the stack. (EXPERIMENTAL)\n  move         Move to a specific diff in the stack. (EXPERIMENTAL)\n  next         Move to the next diff in the stack. (EXPERIMENTAL)\n  prev         Move to the previous diff in the stack. (EXPERIMENTAL)\n  reorder      Reorder a stack of diffs. (EXPERIMENTAL)\n  save         Save your changes as a new diff. (EXPERIMENTAL)\n  switch       Switch between stacks. (EXPERIMENTAL)\n  sync         Push the stack to GitLab, and create or update its merge requests. (EXPERIMENTAL)\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+const RES4_STACK_LIST_HELP: str = "List all diffs in the stack. (EXPERIMENTAL)\n\nUSAGE\n  glab stack list [--flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  -R --repo    Select another repository.\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n"
+
+const RES4_STACK_CREATE_HELP: str = "Create a new stack. (EXPERIMENTAL)\n\nUSAGE\n  glab stack create [<title>] [--flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n"
+
+const RES4_STACK_SWITCH_HELP: str = "Switch between stacks. (EXPERIMENTAL)\n\nUSAGE\n  glab stack switch [stack-name] [--flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n"
+
+const RES4_CHANGELOG_HELP: str = "Generate changelogs from commits in your project's Git repository.\n\nUSAGE\n  glab changelog <command> [command] [--flags]\n\nCOMMANDS\n  generate [--flags]   Generate a changelog for the current project.\n\nFLAGS\n  -h --help   Show help for this command.\n"
+
+const RES4_CHANGELOG_GENERATE_HELP: str = "Generate a changelog for the current project.\n\nUSAGE\n  glab changelog generate [--flags]\n\nFLAGS\n  --config-file  Path to the changelog configuration file in the project's Git repository.\n  --date         Date and time of the release, in ISO 8601 format.\n  --from         Start of the range of commits to use when generating the changelog, as a SHA.\n  -h --help      Show help for this command.\n  -F --output    Format output as: text, json. (text)\n  --jq           Filter JSON output with a jq expression.\n  --to           End of the range of commits to use when generating the changelog, as a SHA.\n  --trailer      The Git trailer to use to include commits. Defaults to 'Changelog'.\n  -v --version   Version to generate the changelog for.\n  -R --repo      Select another repository.\n"
+
+const RES4_WHATSNEW_HELP: str = "Show release notes for new versions of glab.\n\nUSAGE\n  glab whatsnew [version] [--flags]\n\nFLAGS\n  -h --help   Show help for this command.\n  -F --output Format output as: text, json. (text)\n  --jq        Filter JSON output with a jq expression.\n  --latest    Show release notes for the latest published release only.\n  --since     Show release notes for every release newer than this version.\n"
+
+const RES4_CHECK_UPDATE_HELP: str = "Check for the latest glab version.\n\nUSAGE\n  glab check-update [--flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n"
+
+const RES4_HELP_HELP: str = "Help provides help for any command in the application.\nSimply type glab help [path to command] for full details.\n\nUSAGE\n  glab help [command] [--flags]\n\nFLAGS\n  -h --help   Show help for this command.\n"
+
+fn res4_help_root(mut r: CmdResult) {
+    r.write(RES4_ROOT_HELP)
+}
+
+
+fn res4_help_cr(b: str, c: str, mut r: CmdResult) {
+    if b == "repository" {
+        if c == "list" || c == "ls" {
+            r.write(RES4_CR_REPO_LIST_HELP)
+            return
+        }
+        if c == "view" || c == "show" {
+            r.write(RES4_CR_REPO_VIEW_HELP)
+            return
+        }
+        if c == "delete" || c == "del" {
+            r.write(RES4_CR_REPO_DELETE_HELP)
+            return
+        }
+        r.write(RES4_CR_REPO_HELP)
+        return
+    }
+    if b == "tag" || b == "tags" {
+        if c == "list" || c == "ls" {
+            r.write(RES4_CR_TAG_LIST_HELP)
+            return
+        }
+        if c == "view" || c == "show" {
+            r.write(RES4_CR_TAG_VIEW_HELP)
+            return
+        }
+        if c == "delete" || c == "del" {
+            r.write(RES4_CR_TAG_DELETE_HELP)
+            return
+        }
+        r.write(RES4_CR_TAG_HELP)
+        return
+    }
+    r.write(RES4_CR_HELP)
+}
+
+fn res4_help_packages(b: str, mut r: CmdResult) {
+    if b == "list" || b == "ls" {
+        r.write(RES4_PACKAGES_LIST_HELP)
+        return
+    }
+    if b == "delete" || b == "del" || b == "rm" {
+        r.write(RES4_PACKAGES_DELETE_HELP)
+        return
+    }
+    if b == "upload" || b == "ul" {
+        r.write(RES4_PACKAGES_UPLOAD_HELP)
+        return
+    }
+    if b == "download" || b == "dl" {
+        r.write(RES4_PACKAGES_DOWNLOAD_HELP)
+        return
+    }
+    r.write(RES4_PACKAGES_HELP)
+}
+
+fn res4_help_sa_token(c: str, mut r: CmdResult) {
+    if c == "list" || c == "ls" {
+        r.write(RES4_SA_TOKEN_LIST_HELP)
+        return
+    }
+    if c == "create" {
+        r.write(RES4_SA_TOKEN_CREATE_HELP)
+        return
+    }
+    if c == "revoke" {
+        r.write(RES4_SA_TOKEN_REVOKE_HELP)
+        return
+    }
+    if c == "rotate" {
+        r.write(RES4_SA_TOKEN_ROTATE_HELP)
+        return
+    }
+    r.write(RES4_SA_TOKEN_HELP)
+}
+
+fn res4_help_sa(b: str, c: str, mut r: CmdResult) {
+    if b == "list" || b == "ls" {
+        r.write(RES4_SA_LIST_HELP)
+        return
+    }
+    if b == "get" {
+        r.write(RES4_SA_GET_HELP)
+        return
+    }
+    if b == "create" {
+        r.write(RES4_SA_CREATE_HELP)
+        return
+    }
+    if b == "delete" || b == "del" {
+        r.write(RES4_SA_DELETE_HELP)
+        return
+    }
+    if b == "update" {
+        r.write(RES4_SA_UPDATE_HELP)
+        return
+    }
+    if b == "token" {
+        res4_help_sa_token(c, mut r)
+        return
+    }
+    r.write(RES4_SA_HELP)
+}
+
+fn res4_help_skills(b: str, mut r: CmdResult) {
+    if b == "list" {
+        r.write(RES4_SKILLS_LIST_HELP)
+        return
+    }
+    if b == "get" {
+        r.write(RES4_SKILLS_GET_HELP)
+        return
+    }
+    if b == "install" {
+        r.write(RES4_SKILLS_INSTALL_HELP)
+        return
+    }
+    if b == "update" {
+        r.write(RES4_SKILLS_UPDATE_HELP)
+        return
+    }
+    r.write(RES4_SKILLS_HELP)
+}
+
+fn res4_help_stack(b: str, mut r: CmdResult) {
+    if b == "list" || b == "ls" {
+        r.write(RES4_STACK_LIST_HELP)
+        return
+    }
+    if b == "create" || b == "new" {
+        r.write(RES4_STACK_CREATE_HELP)
+        return
+    }
+    if b == "switch" {
+        r.write(RES4_STACK_SWITCH_HELP)
+        return
+    }
+    r.write(RES4_STACK_HELP)
+}
+
+fn res4_help_changelog(b: str, mut r: CmdResult) {
+    if b == "generate" {
+        r.write(RES4_CHANGELOG_GENERATE_HELP)
+        return
+    }
+    r.write(RES4_CHANGELOG_HELP)
+}
+
+fn res4_help_topic(path: Vec<str>, mut r: CmdResult) {
+    if path.len() == 0 {
+        res4_help_root(mut r)
+        return
+    }
+    let a = path[0].clone()
+    let b = if path.len() > 1 { path[1].clone() } else { "".clone() }
+    let c = if path.len() > 2 { path[2].clone() } else { "".clone() }
+    if a == "container-registry" || a == "cr" {
+        res4_help_cr(b, c, mut r)
+        return
+    }
+    if a == "packages" {
+        res4_help_packages(b, mut r)
+        return
+    }
+    if a == "service-account" {
+        res4_help_sa(b, c, mut r)
+        return
+    }
+    if a == "skills" {
+        res4_help_skills(b, mut r)
+        return
+    }
+    if a == "stack" || a == "stacks" {
+        res4_help_stack(b, mut r)
+        return
+    }
+    if a == "changelog" {
+        res4_help_changelog(b, mut r)
+        return
+    }
+    if a == "whatsnew" {
+        r.write(RES4_WHATSNEW_HELP)
+        return
+    }
+    if a == "check-update" || a == "update" {
+        r.write(RES4_CHECK_UPDATE_HELP)
+        return
+    }
+    if a == "help" {
+        r.write(RES4_HELP_HELP)
+        return
+    }
+    r.errln("Unknown help topic [`$a`]")
+    res4_help_root(mut r)
+}
+
+pub fn run_help(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let path: Vec<str> = []
+    let started = false
+    for i in 0..words.len() {
+        let w = words[i].clone()
+        if !started && (w == "help" || w == "--help" || w == "-h") { started = true; continue }
+        if w == "-h" || w == "--help" { continue }
+        path.push(w)
+        started = true
+    }
+    if path.len() == 0 {
+        res4_help_root(mut r)
+        return r.clone()
+    }
+    res4_help_topic(path, mut r)
+    r.clone()
+}
+

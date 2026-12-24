@@ -1,0 +1,126 @@
+/// gpg-key commands.
+namespace blab
+
+// ---------- gpg-key ----------
+
+const RES2_GPG_KEY_HELP: str = "Add, list, get, and delete the GPG keys associated with your account.\n\nUSAGE\n  glab gpg-key <command> [flags]\n\nCOMMANDS\n  add [key-file] [--flags]   Add a GPG key to your GitLab account.\n  delete <key-id> [--flags]  Deletes a single GPG key specified by the ID.\n  get <key-id> [--flags]     Returns a single GPG key specified by the ID.\n  list [--flags]             Get a list of GPG keys for the currently authenticated user.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+fn res2_gpg_list(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = [val("output", 'F'), val("jq", 0), val("repo", 'R'), sw("show-id", 0)]
+    let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write("USAGE\n  glab gpg-key list [flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  -F --output  Format output as: text, json. (text)\n  -R --repo    Select another repository.\n  --show-id    Shows IDs of GPG keys.\n")
+        return
+    }
+    let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+    if p.rest.len() != 0 {
+        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let t = target_for(cfg, p.value("repo", ""), "")
+    let .Some(reply) = res2_get(t, "/user/gpg_keys", "failed to list GPG keys.", mut r) else { return }
+    if out == "json" {
+        res2_emit_raw(reply, jq, mut r)
+        return
+    }
+    let .Some(doc) = reply_json(reply) else { r.fail("failed to list GPG keys.: invalid JSON response"); return }
+    let items = res2_json_array(doc)
+    let rows: Vec<Vec<str>> = []
+    if items.len() > 0 {
+        let header: Vec<str> = []
+        if p.bool_of("show-id") { header.push("ID".clone()) }
+        header.push("Key".clone())
+        header.push("Created At".clone())
+        rows.push(header)
+        for item in items {
+            let row: Vec<str> = []
+            if p.bool_of("show-id") { row.push(res2_j_num_text(item.clone(), "id")) }
+            let k = replace_all(res2_j_text(item.clone(), "key"), "\n", " ")
+            row.push(k)
+            row.push(res2_go_time(res2_j_text(item, "created_at")))
+            rows.push(row)
+        }
+    }
+    res2_print_loginfo(rows, mut r)
+}
+
+fn res2_gpg_get(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = [val("output", 'F'), val("jq", 0), val("repo", 'R')]
+    let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write("USAGE\n  glab gpg-key get <key-id> [flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  -F --output  Format output as: text, json. (text)\n  -R --repo    Select another repository.\n")
+        return
+    }
+    let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+    if !res2_need_args_exact(p, 1, mut r) { return }
+    let key_id = parse_u64(p.rest[0].clone()) ?? 0
+    let t = target_for(cfg, p.value("repo", ""), "")
+    let .Some(reply) = res2_get(t, "/user/gpg_keys/$key_id", "failed to get GPG key.", mut r) else { return }
+    if out == "json" {
+        res2_emit_raw(reply, jq, mut r)
+        return
+    }
+    let .Some(doc) = reply_json(reply) else { r.fail("failed to get GPG key.: invalid JSON response"); return }
+    let rid = res2_j_num_text(doc.clone(), "id")
+    r.writeln("Showing GPG key with ID $rid")
+    if j_int(doc.clone(), "id") != 0 {
+        let rows: Vec<Vec<str>> = []
+        rows.push(res2_row(["ID".clone(), rid]))
+        rows.push(res2_row(["Key".clone(), res2_j_text(doc.clone(), "key")]))
+        rows.push(res2_row(["Created At".clone(), res2_go_time(res2_j_text(doc, "created_at"))]))
+        res2_print_loginfo(rows, mut r)
+    } else {
+        r.writeln("GPG key does not exist.")
+    }
+}
+
+fn res2_gpg_add(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = [val("repo", 'R')]
+    let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write("USAGE\n  glab gpg-key add [key-file] [flags]\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n")
+        return
+    }
+    if !res2_need_args_max(p, 1, mut r) { return }
+    let .Some(key) = res2_key_arg_or_stdin(p, mut r) else { return }
+    let t = target_for(cfg, p.value("repo", ""), "")
+    let pairs: Vec<(str, J)> = [("key", .Str(key))]
+    let .Some(reply) = res2_post(t, "/user/gpg_keys", pairs_json(pairs), "failed to add new GPG key.", mut r) else { return }
+    let _ = reply
+    r.write("✓ New GPG key added to your account.")
+}
+
+fn res2_gpg_delete(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = [val("repo", 'R')]
+    let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write("USAGE\n  glab gpg-key delete <key-id> [flags]\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n")
+        return
+    }
+    if !res2_need_args_exact(p, 1, mut r) { return }
+    let key_id = parse_u64(p.rest[0].clone()) ?? 0
+    let t = target_for(cfg, p.value("repo", ""), "")
+    let .Some(reply) = res2_delete(t, "/user/gpg_keys/$key_id", "failed to delete GPG key.", mut r) else { return }
+    let _ = reply
+    r.write("✓ GPG key deleted.")
+}
+
+fn res2_run_gpg_key(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 || words[0] == "--help" || words[0] == "-h" || words[0] == "help" {
+        r.write(RES2_GPG_KEY_HELP)
+        return
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    if sub == "list" || sub == "ls" { res2_gpg_list(args, cfg, mut r); return }
+    if sub == "get" || sub == "view" { res2_gpg_get(args, cfg, mut r); return }
+    if sub == "add" || sub == "create" || sub == "new" { res2_gpg_add(args, cfg, mut r); return }
+    if sub == "delete" || sub == "rm" || sub == "del" { res2_gpg_delete(args, cfg, mut r); return }
+    r.fail("unknown command \"$sub\" for \"glab gpg-key\"")
+}
+
+pub fn run_gpg_key(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    res2_run_gpg_key(words, cfg, mut r)
+    r.clone()
+}

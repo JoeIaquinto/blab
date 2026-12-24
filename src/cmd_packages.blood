@@ -1,0 +1,369 @@
+/// packages commands.
+namespace blab
+
+// ---------------------------------------------------------------------------
+// packages
+// ---------------------------------------------------------------------------
+
+fn res4_pkg_type_ok(t: str) -> bool {
+    for x in ["cargo", "composer", "conan", "debian", "generic", "golang", "helm", "maven", "ml_model", "npm", "nuget", "pypi", "rpm", "rubygems", "terraform_module"] {
+        if x == t { return true }
+    }
+    false
+}
+
+fn res4_pkg_check_type(pt: str, mut r: CmdResult) -> bool {
+    if res4_pkg_type_ok(pt.clone()) { return true }
+    r.fail("invalid argument \"$pt\" for \"--package-type\" flag: must be one of [cargo, composer, conan, debian, generic, golang, helm, maven, ml_model, npm, nuget, pypi, rpm, rubygems, terraform_module]")
+    false
+}
+
+fn res4_basename(p: str) -> str {
+    let cut = p.rfind("/") ?? p.len()
+    let bs = p.rfind("\\") ?? p.len()
+    if bs < p.len() && bs > cut { cut = bs }
+    if cut < p.len() { p[cut + 1..p.len()].clone() } else { p.clone() }
+}
+
+fn res4_pkg_id_from(raw: str, flag_mode: bool, mut r: CmdResult) -> Option<i64> {
+    let msg = if flag_mode { "invalid package ID: \"$raw\"" } else { "package ID must be an integer: $raw" }
+    match parse_u64(raw.clone()) {
+        .Some(n) => if n > 0 { .Some(n.to_i64()) } else {
+            r.fail(msg)
+            .None
+        },
+        .None => {
+            r.fail(msg)
+            .None
+        },
+    }
+}
+
+fn res4_pkg_delete_target(p: Parsed, pos: str, mut r: CmdResult) -> Option<(str, str, str, i64)> {
+    let name = p.value("name", "")
+    let version = p.value("version", "")
+    let id_flag = p.value("id", "")
+    let ptype = p.value("package-type", "generic")
+    let package_id: i64 = 0
+    if name != "" {
+        if version == "" {
+            r.fail("if any flags in the group [name version] are set none of the others can be; [name] were set but [version] were not")
+            return .None
+        }
+        if !res4_pkg_check_type(ptype.clone(), mut r) { return .None }
+    } else {
+        if p.has("package-type") {
+            r.fail("--package-type can only be used with --name")
+            return .None
+        }
+        if p.has("id") {
+            let .Some(x) = res4_pkg_id_from(id_flag.clone(), true, mut r) else { return .None }
+            package_id = x
+        } else if pos != "" {
+            let .Some(x) = res4_pkg_id_from(pos.clone(), false, mut r) else { return .None }
+            package_id = x
+        } else {
+            r.fail("provide a package ID argument, or the --id or --name flag")
+            return .None
+        }
+    }
+    .Some((name, version, ptype, package_id))
+}
+
+fn res4_pkg_find_by_name(t: Target, ppath: str, name: str, ptype: str, version: str, mut r: CmdResult) -> Option<i64> needs { http.Client } {
+    let q: Vec<(str, str)> = []
+    q.push(("per_page", "100"))
+    q.push(("package_name", name.clone()))
+    q.push(("package_type", ptype.clone()))
+    q.push(("package_version", version.clone()))
+    let path = res4_with_query("$ppath/packages", q)
+    let .Some(reply) = res4_get(t, path, "error fetching packages", mut r) else { return .None }
+    let .Some(v) = reply_json(reply) else {
+        r.fail("error fetching packages: invalid JSON response")
+        return .None
+    }
+    let items = res4_json_array(v)
+    let matches: Vec<J> = []
+    for item in items {
+        if res4_j_text(item.clone(), "name") == name && res4_j_text(item.clone(), "package_type") == ptype && res4_j_text(item.clone(), "version") == version {
+            matches.push(item.clone())
+        }
+    }
+    if matches.len() == 0 {
+        r.fail("couldn't locate package \"$name\" with package-type \"$ptype\" and version \"$version\"")
+        return .None
+    }
+    if matches.len() > 1 {
+        let ids: Vec<str> = []
+        for m in matches.clone() {
+            ids.push(res4_j_num_text(m, "id"))
+        }
+        let joined = std.text.join(ids, ", ")
+        r.fail("found ${matches.len()} packages named \"$name\" with package-type \"$ptype\" and version \"$version\" (IDs: $joined)")
+        return .None
+    }
+    .Some(j_int(matches[0].clone(), "id"))
+}
+
+fn res4_pkg_list(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let extra: Vec<FlagSpec> = []
+    extra.push(val("name", 'n'))
+    extra.push(val("package-type", 0))
+    let .Some(p) = res4_cr_page_parse(args, extra, mut r) else { return }
+    if p.help() {
+        r.write(RES4_PACKAGES_LIST_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "json", mut r) else { return }
+    let .Some((t, ppath, full, _)) = res4_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let name = p.value("name", "")
+    let pt = p.value("package-type", "")
+    if pt != "" && !res4_pkg_check_type(pt.clone(), mut r) { return }
+    let (page, q) = res4_page_query(p)
+    if name != "" { q.push(("package_name", name.clone())) }
+    if pt != "" { q.push(("package_type", pt.clone())) }
+    let path = res4_with_query("$ppath/packages", q)
+    let .Some(reply) = res4_get(t, path, "failed to list packages", mut r) else { return }
+    if out == "json" {
+        res4_emit_raw(reply, jq, mut r)
+        return
+    }
+    let .Some(v) = reply_json(reply) else {
+        r.fail("failed to list packages: invalid JSON response")
+        return
+    }
+    let items = res4_json_array(v)
+    let count = items.len()
+    if count == 0 {
+        r.writeln("No packages available on $full.")
+        return
+    }
+    r.writeln(res4_list_title("package", full, page, count, res4_total_header(reply)))
+    let rows: Vec<Vec<str>> = []
+    rows.push(["ID".clone(), "Name".clone(), "Version".clone(), "Type".clone()])
+    for item in items {
+        let row: Vec<str> = []
+        row.push(res4_j_num_text(item.clone(), "id"))
+        row.push(res4_j_text(item.clone(), "name"))
+        row.push(res4_j_text(item.clone(), "version"))
+        row.push(res4_j_text(item, "package_type"))
+        rows.push(row)
+    }
+    r.writeln(res4_table_str(rows))
+}
+
+fn res4_pkg_delete(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(sw("yes", 'y'))
+    specs.push(val("id", 0))
+    specs.push(val("name", 0))
+    specs.push(val("version", 0))
+    specs.push(val("package-type", 0))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(val("repo", 'R'))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_PACKAGES_DELETE_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let pos = if p.rest.len() == 1 { p.rest[0].clone() } else { "".clone() }
+    if pos != "" && (p.has("id") || p.has("name")) {
+        r.fail("the package ID argument \"$pos\" cannot be combined with --id or --name")
+        return
+    }
+    if p.has("id") && p.has("name") {
+        r.fail("if any flags in the group [id name] are set none of the others can be; [id name] were all set")
+        return
+    }
+    let .Some((name, version, ptype, target_id)) = res4_pkg_delete_target(p, pos, mut r) else { return }
+    let package_id = target_id
+    let .Some((t, ppath, full)) = res4_cr_require_yes_proj(p, cfg, mut r) else { return }
+    if name != "" {
+        let .Some(resolved) = res4_pkg_find_by_name(t, ppath.clone(), name.clone(), ptype.clone(), version.clone(), mut r) else { return }
+        package_id = resolved
+    }
+    if out != "json" {
+        r.writeln("Deleting package repo=$full packageID=$package_id")
+    }
+    let .Some(_) = res4_delete(t, "$ppath/packages/$package_id", "failed to delete package", mut r) else { return }
+    if out == "json" {
+        res4_emit_deleted_id(package_id, jq, mut r)
+        return
+    }
+    r.writeln("Package $package_id deleted.")
+}
+
+fn res4_pkg_upload(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("name", 'n'))
+    specs.push(val("version", 'v'))
+    specs.push(val("filename", 0))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(val("repo", 'R'))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_PACKAGES_UPLOAD_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    let name = p.value("name", "")
+    let version = p.value("version", "")
+    if name == "" {
+        r.fail("required flag(s) \"name\" not set")
+        return
+    }
+    if version == "" {
+        r.fail("required flag(s) \"version\" not set")
+        return
+    }
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let file_path = p.rest[0].clone()
+    let data = try { std.sys.Fs.read(file_path.clone())? } catch { err => {
+        r.fail("unable to read file at $file_path: ${std.text.show(err)}")
+        return
+    } }
+    let filename = p.value("filename", "")
+    let stored = if filename == "" { res4_basename(file_path.clone()) } else { filename.clone() }
+    let .Some((t, ppath, full, _)) = res4_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let rel = "$ppath/packages/generic/${pct_encode(name.clone())}/${pct_encode(version.clone())}/${pct_encode(stored.clone())}"
+    if out != "json" {
+        r.writeln("Uploading package file repo=$full package=$name version=$version file=$stored")
+    }
+    let .Some(reply) = res4_req(t, "PUT", rel, Body.Bytes { data: data }, mut r) else { return }
+    if !status_ok(reply) {
+        let msg = api_error(reply, "failed to upload package file") ?? "failed to upload package file"
+        r.fail(msg)
+        return
+    }
+    if out == "json" {
+        res4_emit_raw(reply, jq, mut r)
+        return
+    }
+    let sha = match reply_json(reply) {
+        .Some(v) => res4_j_text(v, "file_sha256"),
+        .None => "".clone(),
+    }
+    let url = api_url(t, rel)
+    r.writeln("Package file $stored uploaded.")
+    r.writeln("  url $url")
+    if sha != "" { r.writeln("  sha256 $sha") }
+}
+
+fn res4_pkg_download(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("name", 'n'))
+    specs.push(val("version", 0))
+    specs.push(val("filename", 0))
+    specs.push(val("path", 'p'))
+    specs.push(sw("force", 0))
+    specs.push(sw("no-verify", 0))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(val("repo", 'R'))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_PACKAGES_DOWNLOAD_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    let name = p.value("name", "")
+    let version = p.value("version", "")
+    let filename = p.value("filename", "")
+    if name == "" {
+        r.fail("required flag(s) \"name\" not set")
+        return
+    }
+    if version == "" {
+        r.fail("required flag(s) \"version\" not set")
+        return
+    }
+    if filename == "" {
+        r.fail("required flag(s) \"filename\" not set")
+        return
+    }
+    let raw_dest = p.value("path", "")
+    let dest = if raw_dest == "" {
+        filename.clone()
+    } else if raw_dest.ends_with("/") || raw_dest.ends_with("\\") || res4_is_dir(raw_dest.clone()) {
+        std.path.join(raw_dest.clone(), filename.clone())
+    } else {
+        raw_dest.clone()
+    }
+    if file_exists(dest.clone()) && !p.bool_of("force") {
+        r.fail("file $dest already exists; use --force to overwrite current file")
+        return
+    }
+    let .Some((t, ppath, _, _)) = res4_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let rel = "$ppath/packages/generic/${pct_encode(name.clone())}/${pct_encode(version.clone())}/${pct_encode(filename.clone())}"
+    let .Some(reply) = res4_get(t, rel, "failed to download package file", mut r) else { return }
+    let size = reply.body.len()
+    let parent = std.path.parent(dest.clone()) ?? ""
+    if parent != "" && parent != "." {
+        try { std.sys.Fs.make_dir_all(parent.clone())? } catch { err => {
+            r.fail("creating directory for $dest: ${std.text.show(err)}")
+            return
+        } }
+    }
+    let data = reply.body.clone()
+    try { std.sys.Fs.write_atomic(dest.clone(), data)? } catch { err => {
+        r.fail("writing package file to $dest: ${std.text.show(err)}")
+        return
+    } }
+    if out == "json" {
+        let pairs: Vec<(str, J)> = []
+        pairs.push(("path", .Str(dest.clone())))
+        pairs.push(("name", .Str(name.clone())))
+        pairs.push(("version", .Str(version.clone())))
+        pairs.push(("filename", .Str(filename.clone())))
+        pairs.push(("size", .Int(size.to_i64())))
+        res4_emit_value(res4_json_obj(pairs), jq, mut r)
+        return
+    }
+    r.writeln("Downloaded package file to '$dest'")
+}
+
+pub fn run_packages(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 {
+        r.write(RES4_PACKAGES_HELP)
+        return r.clone()
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    if sub == "-h" || sub == "--help" {
+        r.write(RES4_PACKAGES_HELP)
+        return r.clone()
+    }
+    if sub == "list" || sub == "ls" {
+        res4_pkg_list(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "delete" || sub == "del" || sub == "rm" {
+        if sub == "rm" {
+            r.errln("Command \"rm\" is deprecated, use `glab packages del` instead.")
+        }
+        res4_pkg_delete(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "upload" || sub == "ul" {
+        res4_pkg_upload(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "download" || sub == "dl" {
+        res4_pkg_download(args, cfg, mut r)
+        return r.clone()
+    }
+    r.fail("unknown command \"$sub\" for \"glab packages\"")
+    r.clone()
+}
+

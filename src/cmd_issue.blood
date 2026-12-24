@@ -60,6 +60,15 @@ fn issue_common_specs() -> Vec<FlagSpec> {
     specs
 }
 
+fn issue_edit_specs() -> Vec<FlagSpec> {
+    let specs = issue_common_specs()
+    specs.push(val("title", 't'))
+    specs.push(val("description", 'd'))
+    specs.push(val("description-file", 0))
+    specs.push(val("label", 'l'))
+    specs
+}
+
 fn issue_parse(words: [str], specs: [FlagSpec], mut r: CmdResult) -> Option<Parsed> {
     let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return .None } }
     .Some(p)
@@ -68,12 +77,22 @@ fn issue_parse(words: [str], specs: [FlagSpec], mut r: CmdResult) -> Option<Pars
 fn issue_output_flags(p: Parsed, mut r: CmdResult) -> Option<(str, str)> {
     let out = p.value("output", "text").clone()
     let jq = p.value("jq", "").clone()
-    if out != "text" && out != "json" {
+    let out_ok = out == "text" || out == "json"
+    if !out_ok {
         r.fail("invalid argument \"$out\" for \"-F, --output\" flag: must be one of [text json]")
         return .None
     }
     if p.has("jq") && out != "json" {
         r.fail("using --jq requires --output=json (got \"$out\")")
+        return .None
+    }
+    .Some((out, jq))
+}
+
+fn issue_single_arg_flags(p: Parsed, mut r: CmdResult) -> Option<(str, str)> {
+    let .Some((out, jq)) = issue_output_flags(p, mut r) else { return .None }
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
         return .None
     }
     .Some((out, jq))
@@ -150,39 +169,50 @@ fn issue_days_in_month(y: i64, m: i64) -> i64 {
     }
 }
 
-fn issue_parse_rfc3339_parts(s: str) -> Option<(i64, i64)> {
-    let t = s.trim().clone()
+fn issue_parse_ymd_parts(t: str) -> Option<(i64, i64, i64)> {
     if t.len() < 10 { return .None }
     if t.byte(4) != '-' || t.byte(7) != '-' { return .None }
     let .Some(y) = issue_sub_uint(t, 0, 4) else { return .None }
     let .Some(mo) = issue_sub_uint(t, 5, 2) else { return .None }
     let .Some(da) = issue_sub_uint(t, 8, 2) else { return .None }
     if mo < 1 || mo > 12 || da < 1 || da > issue_days_in_month(y, mo) { return .None }
+    .Some((y, mo, da))
+}
+
+fn issue_has_time(t: str) -> bool {
+    t.len() >= 19 && (t.byte(10) == 'T' || t.byte(10) == 't' || t.byte(10) == ' ')
+}
+
+fn issue_parse_tz_offset(t: str) -> Option<i64> {
+    let pos = 19
+    if pos >= t.len() { return .Some(0) }
+    let c = t.byte(pos)
+    if c != '+' && c != '-' { return .Some(0) }
+    if pos + 5 >= t.len() { return .Some(0) }
+    let .Some(oh) = issue_sub_uint(t, pos + 1, 2) else { return .None }
+    let .Some(om) = issue_sub_uint(t, pos + 4, 2) else { return .None }
+    let off = oh * 3600 + om * 60
+    .Some(if c == '+' { off } else { 0 - off })
+}
+
+fn issue_parse_rfc3339_parts(s: str) -> Option<(i64, i64)> {
+    let t = s.trim().clone()
+    let .Some((y, mo, da)) = issue_parse_ymd_parts(t.clone()) else { return .None }
     let h: i64 = 0
     let mi: i64 = 0
     let sec: i64 = 0
     let tz_off: i64 = 0
-    if t.len() >= 19 && (t.byte(10) == 'T' || t.byte(10) == 't' || t.byte(10) == ' ') {
+    if issue_has_time(t.clone()) {
         if t.byte(13) != ':' || t.byte(16) != ':' { return .None }
-        let .Some(hh) = issue_sub_uint(t, 11, 2) else { return .None }
-        let .Some(mm) = issue_sub_uint(t, 14, 2) else { return .None }
-        let .Some(ss) = issue_sub_uint(t, 17, 2) else { return .None }
+        let .Some(hh) = issue_sub_uint(t.clone(), 11, 2) else { return .None }
+        let .Some(mm) = issue_sub_uint(t.clone(), 14, 2) else { return .None }
+        let .Some(ss) = issue_sub_uint(t.clone(), 17, 2) else { return .None }
         if hh > 23 || mm > 59 || ss > 60 { return .None }
         h = hh
         mi = mm
         sec = ss
-        let pos = 19
-        if pos < t.len() {
-            let c = t.byte(pos)
-            if c == '+' || c == '-' {
-                if pos + 5 < t.len() {
-                    let .Some(oh) = issue_sub_uint(t, pos + 1, 2) else { return .None }
-                    let .Some(om) = issue_sub_uint(t, pos + 4, 2) else { return .None }
-                    let off = oh * 3600 + om * 60
-                    if c == '+' { tz_off = off } else { tz_off = 0 - off }
-                }
-            }
-        }
+        let .Some(off) = issue_parse_tz_offset(t.clone()) else { return .None }
+        tz_off = off
     }
     let days = issue_days_from_civil(y, mo, da)
     let epoch = days * 86400 + h * 3600 + mi * 60 + sec - tz_off
@@ -220,62 +250,41 @@ fn issue_zone_u32(d: [u8], at: u64) -> i64 {
     v
 }
 
-/// Local UTC offset in seconds for `epoch`, read from the system TZif file.
-fn issue_local_offset(epoch: i64) -> i64 needs { std.sys.Fs, std.sys.Env } {
+fn issue_tz_magic(d: [u8], at: u64) -> bool {
+    issue_zone_byte(d, at) == 84 && issue_zone_byte(d, at + 1) == 90 && issue_zone_byte(d, at + 2) == 105 && issue_zone_byte(d, at + 3) == 102
+}
+
+fn issue_tz_file_path() -> Option<str> needs { std.sys.Env } {
     let tz = env_text("TZ")
-    let path = if tz == "" {
-        "/etc/localtime".clone()
-    } else if tz == "UTC" || tz == "GMT" || tz == "Z" || tz == "Etc/UTC" {
-        return 0
-    } else {
-        let z = if tz.starts_with(":") { tz[1..tz.len()].clone() } else { tz.clone() }
-        if z.starts_with("/") {
-            z
-        } else {
-            "/usr/share/zoneinfo/${z}"
-        }
-    }
-    let bytes = try {
-        std.sys.Fs.read(path)?
-    } catch {
-        std.sys.IoError { .. } => return 0,
-    }
-    let d: [u8] = bytes.view_of()
-    if d.len() < 44 { return 0 }
-    if issue_zone_byte(d, 0) != 84 || issue_zone_byte(d, 1) != 90 || issue_zone_byte(d, 2) != 105 || issue_zone_byte(d, 3) != 102 { return 0 }
+    if tz == "" { return .Some("/etc/localtime".clone()) }
+    if tz == "UTC" || tz == "GMT" || tz == "Z" || tz == "Etc/UTC" { return .None }
+    let z = if tz.starts_with(":") { tz[1..tz.len()].clone() } else { tz.clone() }
+    if z.starts_with("/") { .Some(z) } else { .Some("/usr/share/zoneinfo/${z}") }
+}
+
+fn issue_tz_layout(d: [u8]) -> Option<(i64, i64, u64, u64)> {
+    if d.len() < 44 { return .None }
+    if !issue_tz_magic(d, 0) { return .None }
     let ver = issue_zone_byte(d, 4)
-    let timecnt: i64 = 0
-    let typecnt: i64 = 0
     let cnt_isut = issue_zone_u32(d, 20)
     let cnt_isstd = issue_zone_u32(d, 24)
     let cnt_leap = issue_zone_u32(d, 28)
     let cnt_time = issue_zone_u32(d, 32)
     let cnt_type = issue_zone_u32(d, 36)
     let cnt_char = issue_zone_u32(d, 40)
-    let data_off: u64 = 0
-    let tsize: u64 = 4
     if ver == '2' || ver == '3' || ver == '4' {
         let v1len = cnt_time * 4 + cnt_time + cnt_type * 6 + cnt_char + cnt_leap * 8 + cnt_isstd + cnt_isut
         let h2 = 44 + v1len.to_u64()
-        if h2 + 44 > d.len() { return 0 }
-        if issue_zone_byte(d, h2) != 84 || issue_zone_byte(d, h2 + 1) != 90 || issue_zone_byte(d, h2 + 2) != 105 || issue_zone_byte(d, h2 + 3) != 102 { return 0 }
-        timecnt = issue_zone_u32(d, h2 + 32)
-        typecnt = issue_zone_u32(d, h2 + 36)
-        data_off = h2 + 44
-        tsize = 8
-    } else {
-        timecnt = cnt_time
-        typecnt = cnt_type
-        data_off = 44
-        tsize = 4
+        if h2 + 44 > d.len() { return .None }
+        if !issue_tz_magic(d, h2) { return .None }
+        let timecnt = issue_zone_u32(d, h2 + 32)
+        let typecnt = issue_zone_u32(d, h2 + 36)
+        return .Some((timecnt, typecnt, h2 + 44, 8))
     }
-    if typecnt <= 0 { return 0 }
-    if data_off > d.len() { return 0 }
-    if timecnt < 0 { timecnt = 0 }
-    let trans_off = data_off
-    let idx_off = trans_off + timecnt.to_u64() * tsize
-    let info_off = idx_off + timecnt.to_u64()
-    if info_off + typecnt.to_u64() * 6 > d.len() { return 0 }
+    .Some((cnt_time, cnt_type, 44, 4))
+}
+
+fn issue_tz_active_type(d: [u8], timecnt: i64, trans_off: u64, tsize: u64, idx_off: u64, epoch: i64) -> i64 {
     let type_idx: i64 = 0
     let i: i64 = 0
     while i < timecnt {
@@ -288,11 +297,30 @@ fn issue_local_offset(epoch: i64) -> i64 needs { std.sys.Fs, std.sys.Env } {
         }
         i += 1
     }
+    type_idx
+}
+
+/// Local UTC offset in seconds for `epoch`, read from the system TZif file.
+fn issue_local_offset(epoch: i64) -> i64 needs { std.sys.Fs, std.sys.Env } {
+    let .Some(path) = issue_tz_file_path() else { return 0 }
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return 0,
+    }
+    let d: [u8] = bytes.view_of()
+    let .Some((timecnt, typecnt, data_off, tsize)) = issue_tz_layout(d) else { return 0 }
+    if typecnt <= 0 { return 0 }
+    if data_off > d.len() { return 0 }
+    if timecnt < 0 { timecnt = 0 }
+    let idx_off = data_off + timecnt.to_u64() * tsize
+    let info_off = idx_off + timecnt.to_u64()
+    if info_off + typecnt.to_u64() * 6 > d.len() { return 0 }
+    let type_idx = issue_tz_active_type(d, timecnt, data_off, tsize, idx_off, epoch)
     let ti = if type_idx >= 0 && type_idx < typecnt { type_idx } else { 0 }
     let tinfo = info_off + ti.to_u64() * 6
     let mut_off = issue_zone_u32(d, tinfo)
-    let off = if mut_off >= 2147483648 { mut_off - 4294967296 } else { mut_off }
-    off
+    if mut_off >= 2147483648 { mut_off - 4294967296 } else { mut_off }
 }
 
 fn issue_pad2(n: i64) -> str {
@@ -311,15 +339,6 @@ fn issue_pad4(n: i64) -> str {
     }
 }
 
-fn issue_format_utc(epoch: i64) -> str {
-    let days = issue_floor_div(epoch, 86400)
-    let rem = epoch - days * 86400
-    let (y, m, d) = issue_civil_from_days(days)
-    let h = rem / 3600
-    let mi = (rem % 3600) / 60
-    let sec = rem % 60
-    "${issue_pad4(y)}-${issue_pad2(m)}-${issue_pad2(d)}T${issue_pad2(h)}:${issue_pad2(mi)}:${issue_pad2(sec)}Z"
-}
 
 fn issue_format_with_offset(epoch: i64, off: i64) -> str {
     let local = epoch + off
@@ -380,57 +399,50 @@ fn issue_add_months(y: i64, m: i64, d: i64, add: i64) -> (i64, i64, i64) {
     (ny, nm, nd)
 }
 
+fn issue_parse_relative_date(s: str, unit: u8, now: i64) -> Option<(i64, i64)> needs { std.sys.Fs, std.sys.Env } {
+    let body = s[0..s.len() - 1].clone()
+    if body.len() == 0 { return .None }
+    let neg = body.byte(0) == '-'
+    let pos = body.byte(0) == '+'
+    let digits = if neg || pos { body[1..body.len()].clone() } else { body.clone() }
+    if digits.len() == 0 { return .None }
+    let ok = true
+    for c in std.bytes.of_str(digits.clone()) {
+        if !issue_digit(c) { ok = false }
+    }
+    if !ok { return .None }
+    let .Some(amt) = parse_i64(digits) else { return .None }
+    let amount = if neg { 0 - amt } else { amt }
+    if amount < -9999 || amount > 9999 { return .None }
+    let off_now = issue_local_offset(now)
+    let now_local = now + off_now
+    let now_day = issue_floor_div(now_local, 86400)
+    let (y, m, d) = issue_civil_from_days(now_day)
+    let target: (i64, i64, i64) = if unit == 'd' {
+        issue_civil_from_days(now_day + amount)
+    } else if unit == 'w' {
+        issue_civil_from_days(now_day + 7 * amount)
+    } else if unit == 'm' {
+        issue_add_months(y, m, d, amount)
+    } else {
+        issue_add_months(y, m, d, 12 * amount)
+    }
+    let (ty, tm, td) = target
+    let days = issue_days_from_civil(ty, tm, td)
+    let approx = days * 86400
+    let off = issue_local_offset(approx)
+    .Some((approx - off, off))
+}
+
 fn issue_parse_date_value(raw: str, now: i64) -> Option<(i64, i64)> needs { std.sys.Fs, std.sys.Env } {
     let s = raw.trim().clone()
     if s.len() == 0 { return .None }
-    // Relative date: [sign]digits unit.
     let last = s.byte(s.len() - 1)
     if last == 'd' || last == 'w' || last == 'm' || last == 'y' {
-        let body = s[0..s.len() - 1].clone()
-        if body.len() > 0 {
-            let neg = body.byte(0) == '-'
-            let pos = body.byte(0) == '+'
-            let digits = if neg || pos { body[1..body.len()].clone() } else { body.clone() }
-            if digits.len() > 0 {
-                let ok = true
-                for c in std.bytes.of_str(digits.clone()) {
-                    if !issue_digit(c) { ok = false }
-                }
-                if ok {
-                    let .Some(amt) = parse_i64(digits) else { return .None }
-                    let amount = if neg { 0 - amt } else { amt }
-                    if amount < -9999 || amount > 9999 { return .None }
-                    let off_now = issue_local_offset(now)
-                    let now_local = now + off_now
-                    let now_day = issue_floor_div(now_local, 86400)
-                    let (y, m, d) = issue_civil_from_days(now_day)
-                    let target: (i64, i64, i64) = if last == 'd' {
-                        let (ty, tm, td) = issue_civil_from_days(now_day + amount)
-                        (ty, tm, td)
-                    } else if last == 'w' {
-                        let (ty, tm, td) = issue_civil_from_days(now_day + 7 * amount)
-                        (ty, tm, td)
-                    } else if last == 'm' {
-                        issue_add_months(y, m, d, amount)
-                    } else {
-                        issue_add_months(y, m, d, 12 * amount)
-                    }
-                    let (ty, tm, td) = target
-                    let days = issue_days_from_civil(ty, tm, td)
-                    let approx = days * 86400
-                    let off = issue_local_offset(approx)
-                    return .Some((approx - off, off))
-                }
-            }
-        }
-        return .None
+        return issue_parse_relative_date(s, last, now)
     }
-    // Absolute date YYYY-MM-DD.
     if s.len() == 10 && s.byte(4) == '-' && s.byte(7) == '-' {
-        let .Some(y) = issue_sub_uint(s, 0, 4) else { return .None }
-        let .Some(mo) = issue_sub_uint(s, 5, 2) else { return .None }
-        let .Some(da) = issue_sub_uint(s, 8, 2) else { return .None }
-        if mo < 1 || mo > 12 || da < 1 || da > issue_days_in_month(y, mo) { return .None }
+        let .Some((y, mo, da)) = issue_parse_ymd_parts(s) else { return .None }
         let days = issue_days_from_civil(y, mo, da)
         let approx = days * 86400
         let off = issue_local_offset(approx)
@@ -476,6 +488,11 @@ fn issue_plural_name(name: str, n: i64) -> str {
     if n == 1 { t } else { "${t}s" }
 }
 
+fn issue_u64_eff(p: Parsed, flag: str, def: u64, zero_def: u64) -> u64 {
+    let n = p.u64_of(flag, def)
+    if n == 0 { zero_def } else { n }
+}
+
 // ---------- HTTP ----------
 
 fn issue_call(t: Target, method: str, path: str, move body: Body, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
@@ -503,6 +520,19 @@ fn issue_delete_call(t: Target, path: str, mut r: CmdResult) -> Option<Reply> ne
     issue_call(t, "DELETE", path, Body.None, mut r)
 }
 
+fn issue_get_json_out(t: Target, path: str, out: str, jq: str, mut r: CmdResult) -> Option<(Reply, J)> needs { http.Client } {
+    let .Some(reply) = issue_get(t, path, mut r) else { return .None }
+    if out == "json" {
+        issue_emit_raw(reply, jq, mut r)
+        return .None
+    }
+    let .Some(j) = reply_json(reply) else {
+        r.fail("invalid JSON response")
+        return .None
+    }
+    .Some((reply, j))
+}
+
 fn issue_trim_ts(s: str) -> str {
     if !s.ends_with("Z") { return s.clone() }
     let dot = s.find(".") ?? s.len()
@@ -510,19 +540,41 @@ fn issue_trim_ts(s: str) -> str {
     if s.byte(dot + 1) < '0' || s.byte(dot + 1) > '9' { return s.clone() }
     let head = s[0..dot].clone()
     let frac = s[dot + 1..s.len() - 1].clone()
-    let done = false
-    while !done && frac.len() > 0 {
-        if frac.byte(frac.len() - 1) == '0' {
-            frac = frac[0..frac.len() - 1].clone()
-        } else {
-            done = true
-        }
-    }
-    if frac.len() == 0 { "${head}Z" } else { "$head.${frac}Z" }
+    let n = frac.len()
+    while n > 0 && frac.byte(n - 1) == '0' { n -= 1 }
+    if n == 0 { return "${head}Z" }
+    let kept = frac[0..n].clone()
+    "${head}.${kept}Z"
 }
 
 fn issue_time_key(k: str) -> bool {
     k.ends_with("_at") || k == "authored_date" || k == "committed_date" || k == "last_activity_on"
+}
+
+fn issue_norm_pair(k: str, nv: J) -> Pair {
+    match nv {
+        .Str(s) => {
+            if issue_time_key(k.clone()) {
+                Pair { key: k.clone(), val: J.Str(issue_trim_ts(s.clone())) }
+            } else {
+                Pair { key: k.clone(), val: J.Str(s.clone()) }
+            }
+        },
+        other => Pair { key: k.clone(), val: other.clone() },
+    }
+}
+
+fn issue_norm_skip(k: str, nv: J) -> bool {
+    if k == "locked" { return nv is .Bool(false) }
+    if k == "commands_changes" { return issue_norm_empty_obj(nv) }
+    false
+}
+
+fn issue_norm_empty_obj(v: J) -> bool {
+    match v {
+        .Obj(ps) => ps.len() == 0,
+        _ => false,
+    }
 }
 
 fn issue_norm_generic(v: J) -> J {
@@ -537,25 +589,8 @@ fn issue_norm_generic(v: J) -> J {
             for p in ps {
                 let k = p.key.clone()
                 let nv = issue_norm_generic(p.val)
-                let skip = false
-                if k == "locked" {
-                    if nv is .Bool(false) { skip = true }
-                } else if k == "commands_changes" {
-                    if nv is .Obj(zs) {
-                        if zs.len() == 0 { skip = true }
-                    }
-                }
-                if !skip {
-                    match nv {
-                        .Str(s) => {
-                            if issue_time_key(k.clone()) {
-                                out.push(Pair { key: k, val: J.Str(issue_trim_ts(s)) })
-                            } else {
-                                out.push(Pair { key: k, val: J.Str(s) })
-                            }
-                        },
-                        other => out.push(Pair { key: k, val: other }),
-                    }
+                if !issue_norm_skip(k.clone(), nv.clone()) {
+                    out.push(issue_norm_pair(k, nv))
                 }
             }
             .Obj(out)
@@ -613,34 +648,29 @@ fn issue_norm_note(v: J) -> J {
             for p in ps {
                 let k = p.key.clone()
                 let nv = issue_norm_generic(p.val)
-                let skip = false
-                if k == "commands_changes" {
-                    if nv is .Obj(zs) {
-                        if zs.len() == 0 { skip = true }
-                    }
-                }
                 if k == "resolved_by" {
                     has_rb = true
                     out.push(Pair { key: k, val: issue_resolved_by(nv) })
                     continue
                 }
-                if !skip {
-                    match nv {
-                        .Str(s) => {
-                            if issue_time_key(k.clone()) {
-                                out.push(Pair { key: k, val: J.Str(issue_trim_ts(s)) })
-                            } else {
-                                out.push(Pair { key: k, val: J.Str(s) })
-                            }
-                        },
-                        other => out.push(Pair { key: k, val: other }),
-                    }
-                }
+                if k == "commands_changes" && issue_norm_empty_obj(nv.clone()) { continue }
+                out.push(issue_norm_pair(k, nv))
             }
             if !has_rb {
                 out.push(Pair { key: "resolved_by".clone(), val: issue_resolved_by(J.Null) })
             }
             .Obj(out)
+        },
+        other => issue_norm_generic(other),
+    }
+}
+
+fn issue_norm_notes_value(val: J) -> J {
+    match val {
+        .Arr(xs) => {
+            let ns: Vec<J> = []
+            for x in xs { ns.push(issue_norm_note(x)) }
+            .Arr(ns)
         },
         other => issue_norm_generic(other),
     }
@@ -659,27 +689,11 @@ fn issue_norm_issue(v: J) -> J {
                 let k = p.key.clone()
                 if k == "type" { continue }
                 if k == "Notes" {
-                    match p.val {
-                        .Arr(xs) => {
-                            let ns: Vec<J> = []
-                            for x in xs { ns.push(issue_norm_note(x)) }
-                            out.push(Pair { key: k, val: .Arr(ns) })
-                        },
-                        other => out.push(Pair { key: k, val: issue_norm_generic(other) }),
-                    }
+                    out.push(Pair { key: k, val: issue_norm_notes_value(p.val) })
                     continue
                 }
                 let nv = issue_norm_generic(p.val)
-                match nv {
-                    .Str(s) => {
-                        if issue_time_key(k.clone()) {
-                            out.push(Pair { key: k, val: J.Str(issue_trim_ts(s)) })
-                        } else {
-                            out.push(Pair { key: k, val: J.Str(s) })
-                        }
-                    },
-                    other => out.push(Pair { key: k, val: other }),
-                }
+                out.push(issue_norm_pair(k, nv))
             }
             .Obj(out)
         },
@@ -687,17 +701,20 @@ fn issue_norm_issue(v: J) -> J {
     }
 }
 
+fn issue_emit_raw_bytes(raw: [u8], jq: str, mut r: CmdResult) {
+    match emit_json_raw(raw, jq, mut r.out) {
+        .None => (),
+        .Some(msg) => r.fail(msg),
+    }
+}
+
 fn issue_emit_raw(reply: Reply, jq: str, mut r: CmdResult) {
     let raw = reply.body.view_of()
-    if raw.len() == 0 {
-        let nul: [u8] = [110, 117, 108, 108]
-        match emit_json_raw(nul, jq, mut r.out) {
-            .None => (),
-            .Some(msg) => r.fail(msg),
-        }
-        return
+    let parsed: Option<J> = if raw.len() == 0 {
+        .None
+    } else {
+        try { .Some(parse_json(raw, false)?) } catch { BadJson { .. } => .None }
     }
-    let parsed: Option<J> = try { .Some(parse_json(raw, false)?) } catch { BadJson { .. } => .None }
     match parsed {
         .Some(j) => {
             match emit_json_value(issue_norm_issue(j), jq, mut r.out) {
@@ -706,9 +723,11 @@ fn issue_emit_raw(reply: Reply, jq: str, mut r: CmdResult) {
             }
         },
         .None => {
-            match emit_json_raw(raw, jq, mut r.out) {
-                .None => (),
-                .Some(msg) => r.fail(msg),
+            if raw.len() == 0 {
+                let nul: [u8] = [110, 117, 108, 108]
+                issue_emit_raw_bytes(nul, jq, mut r)
+            } else {
+                issue_emit_raw_bytes(raw, jq, mut r)
             }
         },
     }
@@ -844,6 +863,34 @@ fn issue_resolve_arg(cfg: Config, repo_flag: str, arg: str, mut r: CmdResult) ->
     }
     let t = target_for(cfg, repo_flag, "")
     .Some(issue_ref { target: t, full: repo.full.clone(), iid })
+}
+
+fn issue_repo_target(cfg: Config, p: Parsed, mut r: CmdResult) -> Option<(Target, RepoRef)> needs { std.sys.Env, std.sys.Fs } {
+    let repo_flag = p.value("repo", "").clone()
+    let repo_opt = resolve_repo(cfg, repo_flag.clone())
+    let .Some(repo) = repo_opt else {
+        r.fail("could not determine base repository")
+        return .None
+    }
+    let t = target_for(cfg, repo_flag, "")
+    .Some((t, repo))
+}
+
+fn issue_ref_get_json(iref: issue_ref, mut r: CmdResult) -> Option<(str, str, J)> needs { http.Client } {
+    let proj = "projects/${pct_encode(iref.full)}"
+    let ipath = "${proj}/issues/${iref.iid}"
+    let .Some(ireply) = issue_get(iref.target, ipath.clone(), mut r) else { return .None }
+    let .Some(ij) = reply_json(ireply) else {
+        r.fail("invalid JSON response")
+        return .None
+    }
+    .Some((proj, ipath, ij))
+}
+
+fn issue_fetch_issue(cfg: Config, repo_flag: str, arg: str, mut r: CmdResult) -> Option<(issue_ref, str, J)> needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let .Some(iref) = issue_resolve_arg(cfg, repo_flag, arg, mut r) else { return .None }
+    let .Some((proj, _ipath, issue_j)) = issue_ref_get_json(iref, mut r) else { return .None }
+    .Some((iref, proj, issue_j))
 }
 
 fn issue_resolve_arg_list(cfg: Config, repo_flag: str, rest: [str], mut r: CmdResult) -> Option<Vec<issue_ref>> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -992,42 +1039,51 @@ fn issue_write_table_row(mut r: CmdResult, row: Vec<str>, widths: Vec<u64>) {
     }
 }
 
-fn issue_write_table(mut r: CmdResult, header: Vec<str>, rows: Vec<Vec<str>>) {
+fn issue_text_max_width(s: str) -> u64 {
+    let m: u64 = 0
+    for ln in s.split("\n") {
+        let w = issue_disp_width(ln)
+        if w > m { m = w }
+    }
+    m
+}
+
+fn issue_table_widths(header: Vec<str>, rows: Vec<Vec<str>>) -> Vec<u64> {
     let widths: Vec<u64> = []
-    for _ in 0..header.len() { widths.push(0) }
-    for c in 0..header.len() {
-        for ln in header[c].split("\n") {
-            let w = issue_disp_width(ln)
+    for c in 0..header.len() { widths.push(issue_text_max_width(header[c].clone())) }
+    for row in rows {
+        for c in 0..row.len() {
+            let w = issue_text_max_width(row[c].clone())
             if w > widths[c] { widths[c] = w }
         }
     }
-    for row in rows {
-        for c in 0..row.len() {
-            for ln in row[c].split("\n") {
-                let w = issue_disp_width(ln)
-                if w > widths[c] { widths[c] = w }
-            }
-        }
-    }
-    // tableprinter caps columns 1.. to fit the 80-column terminal when the table is wider.
+    widths
+}
+
+fn issue_fit_widths(widths_in: Vec<u64>) -> Vec<u64> {
+    let widths = widths_in.clone()
     let num_cols = widths.len()
-    if num_cols > 1 {
-        let sep: u64 = num_cols - 1
-        let total: u64 = sep
-        for w in widths { total += w }
-        if total > 80 && widths[0] + sep < 80 {
-            let avail = 80 - widths[0] - sep
-            for col in 1..num_cols {
-                let ac = avail / (num_cols - 1)
-                if ac > widths[col] { avail += ac - widths[col] }
-            }
-            for col in 1..num_cols {
-                let ac = avail / (num_cols - 1)
-                if widths[col] > ac { widths[col] = ac }
-            }
-        }
+    if num_cols <= 1 { return widths }
+    let sep: u64 = num_cols - 1
+    let total: u64 = sep
+    for w in widths { total += w }
+    if total <= 80 || widths[0] + sep >= 80 { return widths }
+    // tableprinter caps columns 1.. to fit the 80-column terminal when the table is wider.
+    let avail = 80 - widths[0] - sep
+    for col in 1..num_cols {
+        let ac = avail / (num_cols - 1)
+        if ac > widths[col] { avail += ac - widths[col] }
     }
-    issue_write_table_row(mut r, header.clone(), widths.clone())
+    for col in 1..num_cols {
+        let ac = avail / (num_cols - 1)
+        if widths[col] > ac { widths[col] = ac }
+    }
+    widths
+}
+
+fn issue_write_table(mut r: CmdResult, header: Vec<str>, rows: Vec<Vec<str>>) {
+    let widths = issue_fit_widths(issue_table_widths(header.clone(), rows.clone()))
+    issue_write_table_row(mut r, header, widths.clone())
     for row in rows {
         issue_write_table_row(mut r, row.clone(), widths.clone())
     }
@@ -1035,7 +1091,7 @@ fn issue_write_table(mut r: CmdResult, header: Vec<str>, rows: Vec<Vec<str>>) {
 
 // ---------- list ----------
 
-fn issue_run_list(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+fn issue_list_specs() -> Vec<FlagSpec> {
     let specs: Vec<FlagSpec> = []
     specs.push(val("repo", 'R'))
     specs.push(val("output", 'O'))
@@ -1073,166 +1129,150 @@ fn issue_run_list(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult need
     specs.push(val("epic", 'e'))
     specs.push(val("iteration", 'i'))
     specs.push(sw("mine", 'M'))
-    let .Some(p) = issue_parse(words, specs, mut r) else { return r.clone() }
-    if issue_show_help(p, ISSUE_LIST_HELP, mut r) { return r.clone() }
-    let .Some((out, jq)) = issue_output_flags(p, mut r) else { return r.clone() }
+    specs
+}
 
+fn issue_list_scope(p: Parsed, cfg: Config, mut r: CmdResult) -> Option<(Target, str, bool, str)> needs { std.sys.Env, std.sys.Fs } {
     let repo_flag = p.value("repo", "").clone()
     let group_flag = p.value("group", "").clone()
-    let group_name = ""
-    if repo_flag == "" {
-        if group_flag != "" {
-            group_name = group_flag.clone()
-        } else {
-            group_name = env_text("GITLAB_GROUP")
-        }
+    let group_name = if repo_flag != "" {
+        "".clone()
+    } else if group_flag != "" {
+        group_flag.clone()
+    } else {
+        env_text("GITLAB_GROUP")
     }
     let use_group = group_name != ""
     let repo_full = "".clone()
     if !use_group {
-        let repo_opt = resolve_repo(cfg, repo_flag)
-        match repo_opt {
-            .Some(repo) => repo_full = repo.full.clone(),
-            .None => {
-                r.fail("could not determine base repository")
-                return r.clone()
-            },
+        let repo_opt = resolve_repo(cfg, repo_flag.clone())
+        let .Some(repo) = repo_opt else {
+            r.fail("could not determine base repository")
+            return .None
         }
+        repo_full = repo.full.clone()
     }
     let t = target_for(cfg, repo_flag, "")
     let repo_title = if use_group { group_name.clone() } else { repo_full.clone() }
+    .Some((t, group_name, use_group, repo_title))
+}
 
-    let all = p.bool_of("all")
-    let closed = p.bool_of("closed")
-    let state = if all { "all".clone() } else if closed { "closed".clone() } else { "opened".clone() }
-    let qualifier = if all { "".clone() } else if closed { "closed".clone() } else { "open".clone() }
+fn issue_list_state(p: Parsed) -> (str, str) {
+    if p.bool_of("all") { ("all".clone(), "".clone()) }
+    else if p.bool_of("closed") { ("closed".clone(), "closed".clone()) }
+    else { ("opened".clone(), "open".clone()) }
+}
 
+fn issue_list_base_query(p: Parsed, state: str, page_eff: u64, per_eff: u64) -> Vec<(str, str)> {
+    let q: Vec<(str, str)> = [
+        ("state".clone(), state.clone()),
+        ("in".clone(), p.value("in", "title,description").clone()),
+        ("order_by".clone(), p.value("order", "created_at").clone()),
+        ("sort".clone(), p.value("sort", "desc").clone()),
+        ("page".clone(), "${page_eff}"),
+        ("per_page".clone(), "${per_eff}"),
+    ]
+    let labels = p.sliced("label")
+    if labels.len() > 0 {
+        q.push(("labels".clone(), std.text.join(labels, ",")))
+    }
+    let not_labels = p.sliced("not-label")
+    if not_labels.len() > 0 {
+        q.push(("not[labels]".clone(), std.text.join(not_labels, ",")))
+    }
+    q
+}
+
+fn issue_list_user_filters(p: Parsed, t: Target, q_in: Vec<(str, str)>, mut r: CmdResult) -> Option<Vec<(str, str)>> needs { http.Client } {
     let assignee = p.value("assignee", "").clone()
     let not_assignee = p.value("not-assignee", "").clone()
     if assignee != "" && not_assignee != "" {
         r.fail("flags --assignee and --not-assignee are mutually exclusive")
-        return r.clone()
+        return .None
     }
     let author = p.value("author", "").clone()
     let not_author = p.value("not-author", "").clone()
     if author != "" && not_author != "" {
         r.fail("flags --author and --not-author are mutually exclusive")
-        return r.clone()
+        return .None
     }
+    let q = q_in.clone()
     let asg = if assignee == "" && p.bool_of("mine") { "@me".clone() } else { assignee.clone() }
-
-    let page = p.u64_of("page", 1)
-    let page_eff = if page == 0 { 1 } else { page }
-    let per_page = p.u64_of("per-page", 30)
-    let per_eff = if per_page == 0 { 30 } else { per_page }
-
-    let qpairs: Vec<(str, str)> = []
-    qpairs.push(("state".clone(), state.clone()))
-    qpairs.push(("in".clone(), p.value("in", "title,description").clone()))
-    qpairs.push(("order_by".clone(), p.value("order", "created_at").clone()))
-    qpairs.push(("sort".clone(), p.value("sort", "desc").clone()))
-    qpairs.push(("page".clone(), "${page_eff}"))
-    qpairs.push(("per_page".clone(), "${per_eff}"))
-
-    let labels = p.sliced("label")
-    if labels.len() > 0 {
-        qpairs.push(("labels".clone(), std.text.join(labels, ",")))
-    }
-    let not_labels = p.sliced("not-label")
-    if not_labels.len() > 0 {
-        qpairs.push(("not[labels]".clone(), std.text.join(not_labels, ",")))
-    }
     if asg != "" {
         if asg == "@none" {
-            qpairs.push(("assignee_id".clone(), "None".clone()))
+            q.push(("assignee_id".clone(), "None".clone()))
         } else if asg == "@any" {
-            qpairs.push(("assignee_id".clone(), "Any".clone()))
+            q.push(("assignee_id".clone(), "Any".clone()))
         } else {
-            let .Some(uid) = issue_lookup_user(t, asg, mut r) else { return r.clone() }
-            qpairs.push(("assignee_id".clone(), "${uid}"))
+            let .Some(uid) = issue_lookup_user(t, asg.clone(), mut r) else { return .None }
+            q.push(("assignee_id".clone(), "${uid}"))
         }
     }
     if not_assignee != "" {
-        let .Some(uid) = issue_lookup_user(t, not_assignee, mut r) else { return r.clone() }
-        qpairs.push(("not[assignee_id]".clone(), "${uid}"))
+        let .Some(uid) = issue_lookup_user(t, not_assignee.clone(), mut r) else { return .None }
+        q.push(("not[assignee_id]".clone(), "${uid}"))
     }
     if author != "" {
-        let .Some(uid) = issue_lookup_user(t, author, mut r) else { return r.clone() }
-        qpairs.push(("author_id".clone(), "${uid}"))
+        let .Some(uid) = issue_lookup_user(t, author.clone(), mut r) else { return .None }
+        q.push(("author_id".clone(), "${uid}"))
     }
     if not_author != "" {
-        let .Some(uid) = issue_lookup_user(t, not_author, mut r) else { return r.clone() }
-        qpairs.push(("not[author_id]".clone(), "${uid}"))
+        let .Some(uid) = issue_lookup_user(t, not_author.clone(), mut r) else { return .None }
+        q.push(("not[author_id]".clone(), "${uid}"))
     }
+    .Some(q)
+}
+
+fn issue_list_extra_query(p: Parsed, q_in: Vec<(str, str)>) -> Vec<(str, str)> {
+    let q = q_in.clone()
     let milestone = p.value("milestone", "").clone()
-    if milestone != "" { qpairs.push(("milestone".clone(), milestone)) }
+    if milestone != "" { q.push(("milestone".clone(), milestone)) }
     let search = p.value("search", "").clone()
-    if search != "" { qpairs.push(("search".clone(), search)) }
+    if search != "" { q.push(("search".clone(), search)) }
     let issue_type = p.value("issue-type", "").clone()
-    if issue_type != "" { qpairs.push(("issue_type".clone(), issue_type.clone())) }
+    if issue_type != "" { q.push(("issue_type".clone(), issue_type.clone())) }
     let my_reaction = p.value("my-reaction", "").clone()
-    if my_reaction != "" { qpairs.push(("my_reaction_emoji".clone(), my_reaction)) }
+    if my_reaction != "" { q.push(("my_reaction_emoji".clone(), my_reaction)) }
     if p.bool_of("confidential") {
-        qpairs.push(("confidential".clone(), "true".clone()))
+        q.push(("confidential".clone(), "true".clone()))
     }
     let iteration = p.u64_of("iteration", 0)
-    if iteration != 0 { qpairs.push(("iteration_id".clone(), "${iteration}")) }
+    if iteration != 0 { q.push(("iteration_id".clone(), "${iteration}")) }
+    q
+}
 
-    let v = issue_date_flag(p, "created-after", mut r)
-    let .Some(v) = v else { return r.clone() }
-    if v != "" { qpairs.push(("created_after".clone(), v)) }
-    let v = issue_date_flag(p, "created-before", mut r)
-    let .Some(v) = v else { return r.clone() }
-    if v != "" { qpairs.push(("created_before".clone(), v)) }
-    let v = issue_date_flag(p, "updated-after", mut r)
-    let .Some(v) = v else { return r.clone() }
-    if v != "" { qpairs.push(("updated_after".clone(), v)) }
-    let v = issue_date_flag(p, "updated-before", mut r)
-    let .Some(v) = v else { return r.clone() }
-    if v != "" { qpairs.push(("updated_before".clone(), v)) }
-    let v = issue_date_flag(p, "closed-after", mut r)
-    let .Some(v) = v else { return r.clone() }
-    if v != "" { qpairs.push(("closed_after".clone(), v)) }
-    let v = issue_date_flag(p, "closed-before", mut r)
-    let .Some(v) = v else { return r.clone() }
-    if v != "" { qpairs.push(("closed_before".clone(), v)) }
-    let v = issue_date_flag(p, "due-after", mut r)
-    let .Some(v) = v else { return r.clone() }
-    if v != "" { qpairs.push(("due_after".clone(), v)) }
-    let v = issue_date_flag(p, "due-before", mut r)
-    let .Some(v) = v else { return r.clone() }
-    if v != "" { qpairs.push(("due_before".clone(), v)) }
-
-    let base = if use_group {
-        "${group_path(group_name)}/issues"
-    } else {
-        "projects/${pct_encode(repo_full)}/issues"
+fn issue_list_date_filters(p: Parsed, q_in: Vec<(str, str)>, mut r: CmdResult) -> Option<Vec<(str, str)>> needs { std.sys.Fs, std.sys.Env } {
+    let q = q_in.clone()
+    let defs: Vec<(str, str)> = [
+        ("created-after".clone(), "created_after".clone()),
+        ("created-before".clone(), "created_before".clone()),
+        ("updated-after".clone(), "updated_after".clone()),
+        ("updated-before".clone(), "updated_before".clone()),
+        ("closed-after".clone(), "closed_after".clone()),
+        ("closed-before".clone(), "closed_before".clone()),
+        ("due-after".clone(), "due_after".clone()),
+        ("due-before".clone(), "due_before".clone()),
+    ]
+    for (flag, key) in defs {
+        let .Some(v) = issue_date_flag(p, flag.clone(), mut r) else { return .None }
+        if v != "" { q.push((key.clone(), v)) }
     }
-    let path = "${base}?${query_from_pairs(qpairs)}"
-    let .Some(reply) = issue_get(t, path, mut r) else { return r.clone() }
+    .Some(q)
+}
 
-    if out == "json" {
-        issue_emit_raw(reply, jq, mut r)
-        return r.clone()
-    }
-
-    let .Some(j) = reply_json(reply) else {
-        r.fail("invalid JSON response")
-        return r.clone()
-    }
-    let issues: Vec<J> = match j { .Arr(xs) => xs, _ => [] }
-
-    let fmt = p.value("output-format", "details").clone()
+fn issue_list_short(fmt: str, issues: Vec<J>, mut r: CmdResult) -> bool {
     if fmt == "ids" {
         for it in issues { r.writeln("${j_int(it, "iid")}") }
-        return r.clone()
+        return true
     }
     if fmt == "urls" {
         for it in issues { r.writeln(issue_issue_url(it)) }
-        return r.clone()
+        return true
     }
+    false
+}
 
-    let total_i: i64 = 0
+fn issue_total_count(reply: Reply) -> i64 {
     let xt1 = reply.headers.get("X-Total")
     let xt2 = reply.headers.get("x-total")
     let xt = match xt1 {
@@ -1244,35 +1284,74 @@ fn issue_run_list(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult need
     }
     if xt != "" {
         match parse_u64(xt) {
-            .Some(n) => total_i = n.to_i64(),
+            .Some(n) => return n.to_i64(),
             .None => (),
         }
     }
+    0
+}
+
+fn issue_list_summary(issues: Vec<J>, p: Parsed, reply: Reply, repo_title: str, qualifier: str, page_eff: u64) -> str {
+    let total_i = issue_total_count(reply)
     let count = issues.len()
+    let issue_type = p.value("issue-type", "").clone()
     let itype = if issue_type == "" { "issue".clone() } else { issue_type.clone() }
     let name_base = if qualifier == "" { itype.clone() } else { "${qualifier} ${itype}" }
     let name_num = if total_i != 0 { total_i } else { count.to_i64() }
     let name_pl = issue_plural_name(name_base, name_num)
     let page_info = if total_i != 0 { "${count} of ${total_i}" } else { "${count}" }
-    let title = if count > 0 {
+    if count > 0 {
         "Showing ${page_info} ${name_pl} in ${repo_title} that match your search. (Page ${page_eff})\n"
     } else {
         "No ${name_pl} match your search in ${repo_title}.\n"
     }
+}
+
+fn issue_list_rows(issues: Vec<J>, now: i64) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = []
+    for it in issues {
+        let iid = j_int(it, "iid")
+        let ititle = j_str(it, "title")
+        let labels_text = issue_labels_text(it.clone())
+        let labels_cell = if labels_text != "" { "(${labels_text})" } else { "".clone() }
+        let created = issue_raw_time_ago(j_str(it, "created_at"), now)
+        rows.push(["#${iid}".clone(), ititle.clone(), labels_cell.clone(), created.clone()])
+    }
+    rows
+}
+
+fn issue_run_list(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(p) = issue_parse(words, issue_list_specs(), mut r) else { return r.clone() }
+    if issue_show_help(p, ISSUE_LIST_HELP, mut r) { return r.clone() }
+    let .Some((out, jq)) = issue_output_flags(p, mut r) else { return r.clone() }
+    let .Some((t, group_name, use_group, repo_title)) = issue_list_scope(p, cfg, mut r) else { return r.clone() }
+    let (state, qualifier) = issue_list_state(p)
+    let page_eff = issue_u64_eff(p, "page", 1, 1)
+    let per_eff = issue_u64_eff(p, "per-page", 30, 30)
+    let base = issue_list_base_query(p, state, page_eff, per_eff)
+    let .Some(q_user) = issue_list_user_filters(p, t, base, mut r) else { return r.clone() }
+    let q_extra = issue_list_extra_query(p, q_user)
+    let .Some(qpairs) = issue_list_date_filters(p, q_extra, mut r) else { return r.clone() }
+
+    let base_path = if use_group {
+        "${group_path(group_name)}/issues"
+    } else {
+        "projects/${pct_encode(repo_title.clone())}/issues"
+    }
+    let path = "${base_path}?${query_from_pairs(qpairs)}"
+    let .Some((reply, j)) = issue_get_json_out(t, path, out.clone(), jq.clone(), mut r) else { return r.clone() }
+    let issues: Vec<J> = match j { .Arr(xs) => xs, _ => [] }
+
+    let fmt = p.value("output-format", "details").clone()
+    if issue_list_short(fmt, issues.clone(), mut r) { return r.clone() }
+
+    let title = issue_list_summary(issues.clone(), p, reply, repo_title, qualifier, page_eff)
     r.write(title)
     r.write("\n")
 
     let now = issue_now_epoch()
-    if count > 0 {
-        let rows: Vec<Vec<str>> = []
-        for it in issues {
-            let iid = j_int(it, "iid")
-            let ititle = j_str(it, "title")
-            let labels_text = issue_labels_text(it)
-            let labels_cell = if labels_text != "" { "(${labels_text})" } else { "".clone() }
-            let created = issue_raw_time_ago(j_str(it, "created_at"), now)
-            rows.push(["#${iid}".clone(), ititle.clone(), labels_cell.clone(), created.clone()])
-        }
+    if issues.len() > 0 {
+        let rows = issue_list_rows(issues.clone(), now)
         issue_write_table(mut r, ["ID".clone(), "Title".clone(), "Labels".clone(), "Created at".clone()], rows)
     }
     r.write("\n")
@@ -1281,7 +1360,7 @@ fn issue_run_list(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult need
 
 // ---------- view ----------
 
-fn issue_raw_view(v: J, notes: Vec<J>, show_comments: bool, show_system: bool) -> str {
+fn issue_view_meta(v: J) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("title:\t${j_str(v, "title")}\n")
     let st = j_str(v, "state")
@@ -1295,9 +1374,9 @@ fn issue_raw_view(v: J, notes: Vec<J>, show_comments: bool, show_system: bool) -
     out.push_str("state:\t${st_text}\n")
     let author = j_get(v, "author")
     out.push_str("author:\t${j_str(author, "username")}\n")
-    out.push_str("labels:\t${issue_labels_text(v)}\n")
+    out.push_str("labels:\t${issue_labels_text(v.clone())}\n")
     out.push_str("comments:\t${j_int(v, "user_notes_count")}\n")
-    out.push_str("assignees:\t${issue_assignees_text(v)}\n")
+    out.push_str("assignees:\t${issue_assignees_text(v.clone())}\n")
     let ms = j_get(v, "milestone")
     if ms is .Null {
     } else {
@@ -1314,24 +1393,33 @@ fn issue_raw_view(v: J, notes: Vec<J>, show_comments: bool, show_system: bool) -
     out.push_str("--\n")
     out.push_str(j_str(v, "description"))
     out.push_str("\n")
-    if show_comments {
-        out.push_str("\n--\ncomments/notes:\n\n")
-        if notes.len() > 0 {
-            for n in notes {
-                if j_bool(n, "system") {
-                    if !show_system { continue }
-                    out.push_str("${issue_note_author(n)} ${j_str(n, "body")} ${issue_note_time(n)}\n\n")
-                } else {
-                    out.push_str("${issue_note_author(n)} commented ${issue_note_time(n)}\n${j_str(n, "body")}\n\n")
-                }
+    out.to_str() ?? ""
+}
+
+fn issue_view_notes_text(v: J, notes: Vec<J>, show_system: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\n--\ncomments/notes:\n\n")
+    if notes.len() > 0 {
+        for n in notes {
+            if j_bool(n, "system") {
+                if !show_system { continue }
+                out.push_str("${issue_note_author(n)} ${j_str(n, "body")} ${issue_note_time(n)}\n\n")
+            } else {
+                out.push_str("${issue_note_author(n)} commented ${issue_note_time(n)}\n${j_str(n, "body")}\n\n")
             }
-        } else {
-            let rawtype = j_str(v, "issue_type")
-            let itype = if rawtype == "" { "issue".clone() } else { rawtype.clone() }
-            out.push_str("There are no comments on this ${itype}.\n")
         }
+    } else {
+        let rawtype = j_str(v, "issue_type")
+        let itype = if rawtype == "" { "issue".clone() } else { rawtype.clone() }
+        out.push_str("There are no comments on this ${itype}.\n")
     }
     out.to_str() ?? ""
+}
+
+fn issue_raw_view(v: J, notes: Vec<J>, show_comments: bool, show_system: bool) -> str {
+    let head = issue_view_meta(v.clone())
+    if !show_comments { return head }
+    "${head}${issue_view_notes_text(v, notes, show_system)}"
 }
 
 fn issue_notes_path(proj: str, iid: i64, page: u64, per_page: u64) -> str {
@@ -1356,11 +1444,7 @@ fn issue_run_view(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult need
     specs.push(sw("web", 'w'))
     let .Some(p) = issue_parse(words, specs, mut r) else { return r.clone() }
     if issue_show_help(p, ISSUE_VIEW_HELP, mut r) { return r.clone() }
-    let .Some((out, jq)) = issue_output_flags(p, mut r) else { return r.clone() }
-    if p.rest.len() != 1 {
-        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
-        return r.clone()
-    }
+    let .Some((out, jq)) = issue_single_arg_flags(p, mut r) else { return r.clone() }
     let arg = p.rest[0].clone()
     let repo_flag = p.value("repo", "").clone()
     let .Some(iref) = issue_resolve_arg(cfg, repo_flag, arg, mut r) else { return r.clone() }
@@ -1380,10 +1464,8 @@ fn issue_run_view(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult need
     let show_system = p.bool_of("system-logs")
     let notes: Vec<J> = []
     if show_comments {
-        let npage = p.u64_of("page", 1)
-        let npage_eff = if npage == 0 { 1 } else { npage }
-        let nper = p.u64_of("per-page", 100)
-        let nper_eff = if nper == 0 { 100 } else { nper }
+        let npage_eff = issue_u64_eff(p, "page", 1, 1)
+        let nper_eff = issue_u64_eff(p, "per-page", 100, 100)
         let .Some(ns) = issue_fetch_notes(iref.target, proj, iref.iid, npage_eff, nper_eff, mut r) else { return r.clone() }
         notes = ns
     }
@@ -1424,10 +1506,9 @@ fn issue_run_view(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult need
 
 fn issue_stdin_text() -> str needs { std.sys.Stdio } {
     let b = std.bytes.Bytes.new()
-    let done = false
-    while !done {
-        let n = try { std.sys.Stdio.read_in(mut b)? } catch { std.sys.IoError { .. } => { done = true; 0 } }
-        if n == 0 { done = true }
+    let n: u64 = 1
+    while n > 0 {
+        n = try { std.sys.Stdio.read_in(mut b)? } catch { std.sys.IoError { .. } => 0 }
     }
     b.to_str() ?? ""
 }
@@ -1441,12 +1522,8 @@ fn issue_read_file_or_stdin(path: str) -> Option<str> needs { std.sys.Fs, std.sy
 
 // ---------- create ----------
 
-fn issue_run_create(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let specs = issue_common_specs()
-    specs.push(val("title", 't'))
-    specs.push(val("description", 'd'))
-    specs.push(val("description-file", 0))
-    specs.push(val("label", 'l'))
+fn issue_create_specs() -> Vec<FlagSpec> {
+    let specs = issue_edit_specs()
     specs.push(val("assignee", 'a'))
     specs.push(val("milestone", 'm'))
     specs.push(sw("confidential", 'c'))
@@ -1466,23 +1543,10 @@ fn issue_run_create(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult ne
     specs.push(val("time-spent", 's'))
     specs.push(sw("recover", 0))
     specs.push(val("attach", 0))
-    let .Some(p) = issue_parse(words, specs, mut r) else { return r.clone() }
-    if issue_show_help(p, ISSUE_CREATE_HELP, mut r) { return r.clone() }
-    let .Some((out, jq)) = issue_output_flags(p, mut r) else { return r.clone() }
+    specs
+}
 
-    let repo_flag = p.value("repo", "").clone()
-    let repo_opt = resolve_repo(cfg, repo_flag)
-    let repo = match repo_opt {
-        .Some(x) => x,
-        .None => {
-            r.fail("could not determine base repository")
-            return r.clone()
-        },
-    }
-    let t = target_for(cfg, repo_flag, "")
-    let proj = "projects/${pct_encode(repo.full)}"
-
-    let title = p.value("title", "").clone()
+fn issue_create_description(p: Parsed, mut r: CmdResult) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let has_title = p.has("title")
     let desc = p.value("description", "").clone()
     let has_desc = p.has("description")
@@ -1490,7 +1554,7 @@ fn issue_run_create(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult ne
     let has_desc_file = p.has("description-file")
     if !(has_title && (has_desc || has_template || has_desc_file)) {
         r.fail("'--title' and '--description' (or '--template' or '--attach') required for non-interactive mode")
-        return r.clone()
+        return .None
     }
     let body_desc = desc.clone()
     if has_desc_file {
@@ -1499,7 +1563,7 @@ fn issue_run_create(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult ne
             .Some(txt) => body_desc = txt.trim().clone(),
             .None => {
                 r.fail("failed to read description file: $fpath")
-                return r.clone()
+                return .None
             },
         }
     } else if has_template {
@@ -1517,28 +1581,25 @@ fn issue_run_create(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult ne
         }
         if txt == "" {
             r.fail("template \"${tname}\" not found in .gitlab/issue_templates/")
-            return r.clone()
+            return .None
         }
         body_desc = txt.trim().clone()
     }
+    .Some(body_desc)
+}
 
-    if p.bool_of("web") {
-        let q = query_from_pairs([("issue[title]".clone(), title.clone()), ("issue[description]".clone(), body_desc.clone())])
-        r.writeln("${t.scheme}://${t.host}/${repo.full}/-/issues/new?${q}")
-        return r.clone()
-    }
-
+fn issue_create_payload(p: Parsed, t: Target, proj: str, title: str, body_desc: str, mut r: CmdResult) -> Option<str> needs { http.Client } {
     let labels = p.sliced("label")
     let assignees = p.sliced("assignee")
     let ids: Vec<i64> = []
     for a in assignees {
-        let .Some(uid) = issue_lookup_user(t, a, mut r) else { return r.clone() }
+        let .Some(uid) = issue_lookup_user(t, a, mut r) else { return .None }
         ids.push(uid)
     }
     let milestone_val = p.value("milestone", "").clone()
     let milestone_id: i64 = 0
     if milestone_val != "" {
-        let .Some(mid) = issue_milestone_id(t, proj, milestone_val, mut r) else { return r.clone() }
+        let .Some(mid) = issue_milestone_id(t, proj, milestone_val, mut r) else { return .None }
         milestone_id = mid
     }
 
@@ -1577,31 +1638,52 @@ fn issue_run_create(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult ne
     if weight != 0 {
         pairs.push(Pair { key: "weight".clone(), val: .Int(weight.to_i64()) })
     }
-    let body = issue_pairs_json(pairs)
+    .Some(issue_pairs_json(pairs))
+}
+
+fn issue_create_links(p: Parsed, t: Target, proj: str, new_iid: i64, mut r: CmdResult) -> bool needs { http.Client } {
+    let links: Vec<str> = []
+    for x in p.sliced("linked-issues") { links.push(x.clone()) }
+    for x in p.sliced("related-issue") { links.push(x.clone()) }
+    if links.len() == 0 { return true }
+    let link_type = p.value("link-type", "relates_to").clone()
+    for li in links {
+        let lpairs: Vec<Pair> = []
+        lpairs.push(Pair { key: "target_project_id".clone(), val: .Null })
+        lpairs.push(Pair { key: "target_issue_iid".clone(), val: .Str(li.clone()) })
+        lpairs.push(Pair { key: "link_type".clone(), val: .Str(link_type.clone()) })
+        let lbody = issue_pairs_json(lpairs)
+        let lpath = "${proj}/issues/${new_iid}/links"
+        match issue_post_json(t, lpath, lbody, mut r) {
+            .Some(_) => (),
+            .None => return false,
+        }
+    }
+    true
+}
+
+fn issue_run_create(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(p) = issue_parse(words, issue_create_specs(), mut r) else { return r.clone() }
+    if issue_show_help(p, ISSUE_CREATE_HELP, mut r) { return r.clone() }
+    let .Some((out, jq)) = issue_output_flags(p, mut r) else { return r.clone() }
+    let .Some((t, repo)) = issue_repo_target(cfg, p, mut r) else { return r.clone() }
+    let proj = "projects/${pct_encode(repo.full)}"
+    let title = p.value("title", "").clone()
+    let .Some(body_desc) = issue_create_description(p, mut r) else { return r.clone() }
+
+    if p.bool_of("web") {
+        let q = query_from_pairs([("issue[title]".clone(), title.clone()), ("issue[description]".clone(), body_desc.clone())])
+        r.writeln("${t.scheme}://${t.host}/${repo.full}/-/issues/new?${q}")
+        return r.clone()
+    }
+
+    let .Some(body) = issue_create_payload(p, t, proj.clone(), title, body_desc, mut r) else { return r.clone() }
     let .Some(reply) = issue_post_json(t, "${proj}/issues", body, mut r) else { return r.clone() }
     let .Some(issue_j) = reply_json(reply) else {
         r.fail("invalid JSON response")
         return r.clone()
     }
-    let links: Vec<str> = []
-    for x in p.sliced("linked-issues") { links.push(x.clone()) }
-    for x in p.sliced("related-issue") { links.push(x.clone()) }
-    if links.len() > 0 {
-        let new_iid = j_int(issue_j, "iid")
-        let link_type = p.value("link-type", "relates_to").clone()
-        for li in links {
-            let lpairs: Vec<Pair> = []
-            lpairs.push(Pair { key: "target_project_id".clone(), val: .Null })
-            lpairs.push(Pair { key: "target_issue_iid".clone(), val: .Str(li.clone()) })
-            lpairs.push(Pair { key: "link_type".clone(), val: .Str(link_type.clone()) })
-            let lbody = issue_pairs_json(lpairs)
-            let lpath = "${proj}/issues/${new_iid}/links"
-            match issue_post_json(t, lpath, lbody, mut r) {
-                .Some(_) => (),
-                .None => return r.clone(),
-            }
-        }
-    }
+    if !issue_create_links(p, t, proj, j_int(issue_j, "iid"), mut r) { return r.clone() }
     if out == "json" {
         issue_emit_raw(reply, jq, mut r)
         return r.clone()
@@ -1612,6 +1694,50 @@ fn issue_run_create(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult ne
 
 // ---------- note ----------
 
+fn issue_note_body(p: Parsed, mut r: CmdResult) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let body = p.value("message", "").clone()
+    if body.trim().len() == 0 && p.has("file") {
+        let fp = p.value("file", "").clone()
+        match issue_read_file_or_stdin(fp) {
+            .Some(txt) => body = txt.trim().clone(),
+            .None => {
+                r.fail("failed to read file: $fp")
+                return .None
+            },
+        }
+    }
+    if body.trim().len() == 0 {
+        r.fail("aborted: note is empty")
+        return .None
+    }
+    .Some(body)
+}
+
+fn issue_note_try_unique(p: Parsed, out: str, jq: str, body: str, iref: issue_ref, proj: str, issue_url: str, mut r: CmdResult) -> bool needs { http.Client } {
+    if !p.bool_of("unique") { return false }
+    let .Some(notes) = issue_fetch_notes(iref.target, proj, iref.iid, 1, 100, mut r) else { return true }
+    let found_id: i64 = 0
+    for n in notes {
+        if !j_bool(n, "system") && j_str(n, "body") == body {
+            found_id = j_int(n, "id")
+        }
+    }
+    if found_id <= 0 { return false }
+    if out == "json" {
+        let obj = J.Obj([
+            Pair { key: "id".clone(), val: .Int(found_id) },
+            Pair { key: "body".clone(), val: .Str(body.clone()) },
+        ])
+        match emit_json_value(obj, jq, mut r.out) {
+            .None => (),
+            .Some(msg) => r.fail(msg),
+        }
+    } else {
+        r.writeln("${issue_url}#note_${found_id}")
+    }
+    true
+}
+
 fn issue_run_note_create(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let specs = issue_common_specs()
     specs.push(val("message", 'm'))
@@ -1621,59 +1747,12 @@ fn issue_run_note_create(words: [str], cfg: Config, mut r: CmdResult) -> CmdResu
     specs.push(val("attach", 0))
     let .Some(p) = issue_parse(words, specs, mut r) else { return r.clone() }
     if issue_show_help(p, ISSUE_NOTE_HELP, mut r) { return r.clone() }
-    let .Some((out, jq)) = issue_output_flags(p, mut r) else { return r.clone() }
-    if p.rest.len() != 1 {
-        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
-        return r.clone()
-    }
-    let body = p.value("message", "").clone()
-    if body.trim().len() == 0 && p.has("file") {
-        let fp = p.value("file", "").clone()
-        match issue_read_file_or_stdin(fp) {
-            .Some(txt) => body = txt.trim().clone(),
-            .None => {
-                r.fail("failed to read file: $fp")
-                return r.clone()
-            },
-        }
-    }
-    if body.trim().len() == 0 {
-        r.fail("aborted: note is empty")
-        return r.clone()
-    }
+    let .Some((out, jq)) = issue_single_arg_flags(p, mut r) else { return r.clone() }
+    let .Some(body) = issue_note_body(p, mut r) else { return r.clone() }
     let repo_flag = p.value("repo", "").clone()
-    let .Some(iref) = issue_resolve_arg(cfg, repo_flag, p.rest[0], mut r) else { return r.clone() }
-    let proj = "projects/${pct_encode(iref.full)}"
-    let .Some(ireply) = issue_get(iref.target, "${proj}/issues/${iref.iid}", mut r) else { return r.clone() }
-    let .Some(issue_j) = reply_json(ireply) else {
-        r.fail("invalid JSON response")
-        return r.clone()
-    }
+    let .Some((iref, proj, issue_j)) = issue_fetch_issue(cfg, repo_flag, p.rest[0].clone(), mut r) else { return r.clone() }
     let issue_url = issue_issue_url(issue_j)
-    if p.bool_of("unique") {
-        let .Some(notes) = issue_fetch_notes(iref.target, proj, iref.iid, 1, 100, mut r) else { return r.clone() }
-        let found_id: i64 = 0
-        for n in notes {
-            if !j_bool(n, "system") && j_str(n, "body") == body {
-                found_id = j_int(n, "id")
-            }
-        }
-        if found_id > 0 {
-            if out == "json" {
-                let npairs: Vec<Pair> = []
-                npairs.push(Pair { key: "id".clone(), val: .Int(found_id) })
-                npairs.push(Pair { key: "body".clone(), val: .Str(body.clone()) })
-                let obj = J.Obj(npairs)
-                match emit_json_value(obj, jq, mut r.out) {
-                    .None => (),
-                    .Some(msg) => r.fail(msg),
-                }
-            } else {
-                r.writeln("${issue_url}#note_${found_id}")
-            }
-            return r.clone()
-        }
-    }
+    if issue_note_try_unique(p, out.clone(), jq.clone(), body.clone(), iref, proj.clone(), issue_url.clone(), mut r) { return r.clone() }
     let npairs: Vec<Pair> = []
     npairs.push(Pair { key: "body".clone(), val: .Str(body.clone()) })
     if p.bool_of("internal") {
@@ -1735,13 +1814,7 @@ fn issue_run_note_update(words: [str], cfg: Config, mut r: CmdResult) -> CmdResu
         return r.clone()
     }
     let repo_flag = p.value("repo", "").clone()
-    let .Some(iref) = issue_resolve_arg(cfg, repo_flag, issue_arg, mut r) else { return r.clone() }
-    let proj = "projects/${pct_encode(iref.full)}"
-    let .Some(ireply) = issue_get(iref.target, "${proj}/issues/${iref.iid}", mut r) else { return r.clone() }
-    let .Some(issue_j) = reply_json(ireply) else {
-        r.fail("invalid JSON response")
-        return r.clone()
-    }
+    let .Some((iref, proj, issue_j)) = issue_fetch_issue(cfg, repo_flag, issue_arg, mut r) else { return r.clone() }
     let issue_url = issue_issue_url(issue_j)
     let npairs: Vec<Pair> = []
     npairs.push(Pair { key: "body".clone(), val: .Str(msg.clone()) })
@@ -1762,18 +1835,12 @@ fn issue_run_note_list(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult
     specs.push(val("per-page", 'P'))
     let .Some(p) = issue_parse(words, specs, mut r) else { return r.clone() }
     if issue_show_help(p, ISSUE_NOTE_HELP, mut r) { return r.clone() }
-    let .Some((out, jq)) = issue_output_flags(p, mut r) else { return r.clone() }
-    if p.rest.len() != 1 {
-        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
-        return r.clone()
-    }
+    let .Some((out, jq)) = issue_single_arg_flags(p, mut r) else { return r.clone() }
     let repo_flag = p.value("repo", "").clone()
     let .Some(iref) = issue_resolve_arg(cfg, repo_flag, p.rest[0], mut r) else { return r.clone() }
     let proj = "projects/${pct_encode(iref.full)}"
-    let page = p.u64_of("page", 1)
-    let page_eff = if page == 0 { 1 } else { page }
-    let per = p.u64_of("per-page", 100)
-    let per_eff = if per == 0 { 100 } else { per }
+    let page_eff = issue_u64_eff(p, "page", 1, 1)
+    let per_eff = issue_u64_eff(p, "per-page", 100, 100)
     let path = issue_notes_path(proj, iref.iid, page_eff, per_eff)
     let .Some(reply) = issue_get(iref.target, path, mut r) else { return r.clone() }
     if out == "json" {
@@ -1815,13 +1882,7 @@ fn issue_run_state(words: [str], cfg: Config, reopen: bool, mut r: CmdResult) ->
     bpairs.push(Pair { key: "state_event".clone(), val: .Str(event.clone()) })
     let bjson = issue_pairs_json(bpairs)
     for iref in refs {
-        let proj = "projects/${pct_encode(iref.full)}"
-        let ipath = "${proj}/issues/${iref.iid}"
-        let .Some(ireply) = issue_get(iref.target, ipath, mut r) else { return r.clone() }
-        let .Some(ij) = reply_json(ireply) else {
-            r.fail("invalid JSON response")
-            return r.clone()
-        }
+        let .Some((_proj, ipath, ij)) = issue_ref_get_json(iref, mut r) else { return r.clone() }
         let cur_iid = j_int(ij, "iid")
         let .Some(reply) = issue_put_json(iref.target, ipath, bjson, mut r) else { return r.clone() }
         if out == "json" {
@@ -1880,13 +1941,7 @@ fn issue_run_subscribe(words: [str], cfg: Config, subscribe: bool, mut r: CmdRes
     let help = if subscribe { ISSUE_SUBSCRIBE_HELP } else { ISSUE_UNSUBSCRIBE_HELP }
     let .Some((out, jq, refs)) = issue_simple_parse(words, help, cfg, mut r) else { return r.clone() }
     for iref in refs {
-        let proj = "projects/${pct_encode(iref.full)}"
-        let ipath = "${proj}/issues/${iref.iid}"
-        let .Some(ireply) = issue_get(iref.target, ipath, mut r) else { return r.clone() }
-        let .Some(ij) = reply_json(ireply) else {
-            r.fail("invalid JSON response")
-            return r.clone()
-        }
+        let .Some((_proj, ipath, ij)) = issue_ref_get_json(iref, mut r) else { return r.clone() }
         let initial_url = issue_issue_url(ij)
         let action = if subscribe { "subscribe".clone() } else { "unsubscribe".clone() }
         let sport = "${ipath}/${action}"
@@ -1941,12 +1996,8 @@ fn issue_run_unsub(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult nee
 
 // ---------- update ----------
 
-fn issue_run_update(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let specs = issue_common_specs()
-    specs.push(val("title", 't'))
-    specs.push(val("description", 'd'))
-    specs.push(val("description-file", 0))
-    specs.push(val("label", 'l'))
+fn issue_update_specs() -> Vec<FlagSpec> {
+    let specs = issue_edit_specs()
     specs.push(val("unlabel", 'u'))
     specs.push(val("assignee", 'a'))
     specs.push(sw("unassign", 0))
@@ -1958,39 +2009,28 @@ fn issue_run_update(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult ne
     specs.push(sw("unlock-discussion", 0))
     specs.push(val("weight", 'w'))
     specs.push(val("due-date", 0))
-    let .Some(p) = issue_parse(words, specs, mut r) else { return r.clone() }
-    if issue_show_help(p, ISSUE_UPDATE_HELP, mut r) { return r.clone() }
-    let .Some((out, jq)) = issue_output_flags(p, mut r) else { return r.clone() }
-    if p.rest.len() != 1 {
-        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
-        return r.clone()
-    }
+    specs
+}
+
+fn issue_update_validate(p: Parsed, mut r: CmdResult) -> bool {
     if p.has("public") && p.has("confidential") {
         r.fail("--public and --confidential can't be used together")
-        return r.clone()
+        return false
     }
     if p.has("lock-discussion") && p.has("unlock-discussion") {
         r.fail("--lock-discussion and --unlock-discussion can't be used together")
-        return r.clone()
+        return false
     }
     if p.has("assignee") && p.has("unassign") {
         r.fail("--assignee and --unassign are mutually exclusive")
-        return r.clone()
+        return false
     }
-    let repo_flag = p.value("repo", "").clone()
-    let .Some(iref) = issue_resolve_arg(cfg, repo_flag, p.rest[0], mut r) else { return r.clone() }
-    let proj = "projects/${pct_encode(iref.full)}"
-    let ipath = "${proj}/issues/${iref.iid}"
-    let .Some(ireply) = issue_get(iref.target, ipath, mut r) else { return r.clone() }
-    let .Some(issue_j) = reply_json(ireply) else {
-        r.fail("invalid JSON response")
-        return r.clone()
-    }
-    let initial_url = issue_issue_url(issue_j)
+    true
+}
 
+fn issue_update_flags_plan(p: Parsed, mut r: CmdResult) -> Option<(Vec<Pair>, Vec<str>)> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let actions: Vec<str> = []
     let pairs: Vec<Pair> = []
-
     let title = p.value("title", "").clone()
     if title != "" {
         actions.push("updated title to \"${title}\"")
@@ -2009,7 +2049,7 @@ fn issue_run_update(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult ne
         let w = parse_i64(wraw) ?? 0
         if w < 0 {
             r.fail("weight must be a positive integer or zero")
-            return r.clone()
+            return .None
         }
         actions.push("set weight to ${w}")
         pairs.push(Pair { key: "weight".clone(), val: .Int(w) })
@@ -2021,7 +2061,7 @@ fn issue_run_update(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult ne
             .Some(txt) => desc = txt.trim().clone(),
             .None => {
                 r.fail("failed to read description file: $fpath")
-                return r.clone()
+                return .None
             },
         }
     }
@@ -2047,10 +2087,16 @@ fn issue_run_update(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult ne
         actions.push("made confidential".clone())
         pairs.push(Pair { key: "confidential".clone(), val: .Bool(true) })
     }
+    .Some((pairs, actions))
+}
+
+fn issue_update_milestone_plan(p: Parsed, t: Target, proj: str, mut r: CmdResult) -> Option<(Vec<Pair>, Vec<str>)> needs { http.Client } {
+    let actions: Vec<str> = []
+    let pairs: Vec<Pair> = []
     if p.has("milestone") {
         let mval = p.value("milestone", "").clone()
         if mval != "" {
-            let .Some(mid) = issue_milestone_id(iref.target, proj, mval.clone(), mut r) else { return r.clone() }
+            let .Some(mid) = issue_milestone_id(t, proj, mval.clone(), mut r) else { return .None }
             actions.push("added milestone \"${mval}\"")
             pairs.push(Pair { key: "milestone_id".clone(), val: .Int(mid) })
         } else {
@@ -2058,79 +2104,138 @@ fn issue_run_update(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult ne
             pairs.push(Pair { key: "milestone_id".clone(), val: .Int(0) })
         }
     }
+    .Some((pairs, actions))
+}
+
+fn issue_update_split_assignees(tokens: Vec<str>) -> (Vec<str>, Vec<str>, Vec<str>) {
+    let to_add: Vec<str> = []
+    let to_remove: Vec<str> = []
+    let to_replace: Vec<str> = []
+    for tok in tokens {
+        if tok.len() == 0 { continue }
+        if tok.starts_with("+") {
+            to_add.push(tok[1..tok.len()].clone())
+        } else if tok.starts_with("!") || tok.starts_with("-") {
+            to_remove.push(tok[1..tok.len()].clone())
+        } else {
+            to_replace.push(tok.clone())
+        }
+    }
+    (to_add, to_remove, to_replace)
+}
+
+fn issue_update_absolute_assignees(t: Target, names: Vec<str>, mut r: CmdResult) -> Option<(Vec<i64>, Vec<str>)> needs { http.Client } {
+    let ids: Vec<i64> = []
+    let quoted: Vec<str> = []
+    for nm in names {
+        let .Some(uid) = issue_lookup_user(t, nm.clone(), mut r) else { return .None }
+        ids.push(uid)
+        quoted.push("\"@${nm}\"")
+    }
+    let actions: Vec<str> = []
+    actions.push("assigned to ${std.text.join(quoted, ", ")}")
+    .Some((ids, actions))
+}
+
+fn issue_update_relative_assignees(t: Target, issue_j: J, add: Vec<str>, removes: Vec<str>, mut r: CmdResult) -> Option<(Vec<i64>, Vec<str>)> needs { http.Client } {
+    let out_ids: Vec<i64> = []
+    for id in issue_assignees_ids(issue_j) { out_ids.push(id) }
+    let actions: Vec<str> = []
+    for nm in add {
+        let .Some(uid) = issue_lookup_user(t, nm.clone(), mut r) else { return .None }
+        out_ids.push(uid)
+        actions.push("assigned \"@${nm}\"")
+    }
+    for nm in removes {
+        let .Some(uid) = issue_lookup_user(t, nm.clone(), mut r) else { return .None }
+        let kept: Vec<i64> = []
+        let removed = false
+        for id in out_ids {
+            if id == uid && !removed {
+                removed = true
+            } else {
+                kept.push(id)
+            }
+        }
+        out_ids = kept
+        actions.push("unassigned \"@${nm}\"")
+    }
+    if out_ids.len() == 0 { out_ids.push(0) }
+    .Some((out_ids, actions))
+}
+
+fn issue_update_assignee_plan(p: Parsed, t: Target, issue_j: J, mut r: CmdResult) -> Option<(Vec<Pair>, Vec<str>)> needs { http.Client } {
+    let actions: Vec<str> = []
+    let pairs: Vec<Pair> = []
     if p.has("unassign") {
         actions.push("unassigned all users".clone())
         let zero: Vec<J> = [.Int(0)]
         pairs.push(Pair { key: "assignee_ids".clone(), val: .Arr(zero) })
     }
     if p.has("assignee") {
-        let tokens = p.sliced("assignee")
-        let to_add: Vec<str> = []
-        let to_remove: Vec<str> = []
-        let to_replace: Vec<str> = []
-        for tok in tokens {
-            let t0 = tok.clone()
-            if t0.len() == 0 { continue }
-            if t0.starts_with("+") {
-                to_add.push(t0[1..t0.len()].clone())
-            } else if t0.starts_with("!") || t0.starts_with("-") {
-                to_remove.push(t0[1..t0.len()].clone())
-            } else {
-                to_replace.push(t0.clone())
-            }
-        }
+        let (to_add, to_remove, to_replace) = issue_update_split_assignees(p.sliced("assignee"))
         if to_replace.len() > 0 && (to_add.len() > 0 || to_remove.len() > 0) {
             r.fail("mixing relative (+,!,-) and absolute assignments is forbidden")
-            return r.clone()
+            return .None
         }
         for a in to_add {
             if to_remove.contains(a.clone()) {
                 r.fail("element \"${a}\" present in both add and remove, which is forbidden")
-                return r.clone()
+                return .None
             }
         }
         let out_ids: Vec<i64> = []
         if to_replace.len() > 0 {
-            let quoted: Vec<str> = []
-            for nm in to_replace {
-                let .Some(uid) = issue_lookup_user(iref.target, nm.clone(), mut r) else { return r.clone() }
-                out_ids.push(uid)
-                quoted.push("\"@${nm}\"")
-            }
-            actions.push("assigned to ${std.text.join(quoted, ", ")}")
+            let .Some((ids, acts)) = issue_update_absolute_assignees(t, to_replace, mut r) else { return .None }
+            out_ids = ids
+            for a in acts { actions.push(a.clone()) }
         } else if to_add.len() > 0 || to_remove.len() > 0 {
-            let cur = issue_assignees_ids(issue_j)
-            for id in cur { out_ids.push(id) }
-            for nm in to_add {
-                let .Some(uid) = issue_lookup_user(iref.target, nm.clone(), mut r) else { return r.clone() }
-                out_ids.push(uid)
-                actions.push("assigned \"@${nm}\"")
-            }
-            for nm in to_remove {
-                let .Some(uid) = issue_lookup_user(iref.target, nm.clone(), mut r) else { return r.clone() }
-                let kept: Vec<i64> = []
-                let removed = false
-                for id in out_ids {
-                    if id == uid && !removed {
-                        removed = true
-                    } else {
-                        kept.push(id)
-                    }
-                }
-                out_ids = kept
-                actions.push("unassigned \"@${nm}\"")
-            }
-            if out_ids.len() == 0 { out_ids.push(0) }
+            let .Some((ids, acts)) = issue_update_relative_assignees(t, issue_j, to_add, to_remove, mut r) else { return .None }
+            out_ids = ids
+            for a in acts { actions.push(a.clone()) }
         }
         let ids_j: Vec<J> = []
         for id in out_ids { ids_j.push(.Int(id)) }
         pairs.push(Pair { key: "assignee_ids".clone(), val: .Arr(ids_j) })
     }
+    .Some((pairs, actions))
+}
+
+fn issue_update_due_plan(p: Parsed) -> (Vec<Pair>, Vec<str>) {
+    let actions: Vec<str> = []
+    let pairs: Vec<Pair> = []
     let due = p.value("due-date", "").clone()
     if due != "" {
         actions.push("added due date".clone())
         pairs.push(Pair { key: "due_date".clone(), val: .Str(due.clone()) })
     }
+    (pairs, actions)
+}
+
+fn issue_run_update(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(p) = issue_parse(words, issue_update_specs(), mut r) else { return r.clone() }
+    if issue_show_help(p, ISSUE_UPDATE_HELP, mut r) { return r.clone() }
+    let .Some((out, jq)) = issue_single_arg_flags(p, mut r) else { return r.clone() }
+    if !issue_update_validate(p, mut r) { return r.clone() }
+    let repo_flag = p.value("repo", "").clone()
+    let .Some((iref, proj, issue_j)) = issue_fetch_issue(cfg, repo_flag, p.rest[0].clone(), mut r) else { return r.clone() }
+    let ipath = "${proj}/issues/${iref.iid}"
+    let initial_url = issue_issue_url(issue_j.clone())
+
+    let actions: Vec<str> = []
+    let pairs: Vec<Pair> = []
+    let .Some((fp, fa)) = issue_update_flags_plan(p, mut r) else { return r.clone() }
+    for x in fp { pairs.push(x.clone()) }
+    for x in fa { actions.push(x.clone()) }
+    let .Some((mp, ma)) = issue_update_milestone_plan(p, iref.target, proj.clone(), mut r) else { return r.clone() }
+    for x in mp { pairs.push(x.clone()) }
+    for x in ma { actions.push(x.clone()) }
+    let .Some((ap, aa)) = issue_update_assignee_plan(p, iref.target, issue_j.clone(), mut r) else { return r.clone() }
+    for x in ap { pairs.push(x.clone()) }
+    for x in aa { actions.push(x.clone()) }
+    let (dp, da) = issue_update_due_plan(p)
+    for x in dp { pairs.push(x.clone()) }
+    for x in da { actions.push(x.clone()) }
 
     let bjson = issue_pairs_json(pairs)
     let .Some(reply) = issue_put_json(iref.target, ipath, bjson, mut r) else { return r.clone() }
@@ -2159,26 +2264,9 @@ fn issue_run_board_list(words: [str], cfg: Config, mut r: CmdResult) -> CmdResul
     let .Some(p) = issue_parse(words, specs, mut r) else { return r.clone() }
     if issue_show_help(p, ISSUE_BOARD_HELP, mut r) { return r.clone() }
     let .Some((out, jq)) = issue_output_flags(p, mut r) else { return r.clone() }
-    let repo_flag = p.value("repo", "").clone()
-    let repo_opt = resolve_repo(cfg, repo_flag)
-    let repo = match repo_opt {
-        .Some(x) => x,
-        .None => {
-            r.fail("could not determine base repository")
-            return r.clone()
-        },
-    }
-    let t = target_for(cfg, repo_flag, "")
+    let .Some((t, repo)) = issue_repo_target(cfg, p, mut r) else { return r.clone() }
     let path = "projects/${pct_encode(repo.full)}/boards"
-    let .Some(reply) = issue_get(t, path, mut r) else { return r.clone() }
-    if out == "json" {
-        issue_emit_raw(reply, jq, mut r)
-        return r.clone()
-    }
-    let .Some(j) = reply_json(reply) else {
-        r.fail("invalid JSON response")
-        return r.clone()
-    }
+    let .Some((_reply, j)) = issue_get_json_out(t, path, out, jq, mut r) else { return r.clone() }
     let boards: Vec<J> = match j { .Arr(xs) => xs, _ => [] }
     if boards.len() > 0 {
         r.write("ID\tName\n")
@@ -2200,16 +2288,7 @@ fn issue_run_board_create(words: [str], cfg: Config, mut r: CmdResult) -> CmdRes
         r.fail("board name is required")
         return r.clone()
     }
-    let repo_flag = p.value("repo", "").clone()
-    let repo_opt = resolve_repo(cfg, repo_flag)
-    let repo = match repo_opt {
-        .Some(x) => x,
-        .None => {
-            r.fail("could not determine base repository")
-            return r.clone()
-        },
-    }
-    let t = target_for(cfg, repo_flag, "")
+    let .Some((t, repo)) = issue_repo_target(cfg, p, mut r) else { return r.clone() }
     let pairs: Vec<Pair> = []
     pairs.push(Pair { key: "name".clone(), val: .Str(name.clone()) })
     let bjson = issue_pairs_json(pairs)
@@ -2251,6 +2330,48 @@ fn issue_run_board(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult nee
 
 // ---------- entry point ----------
 
+fn issue_dispatch_note(rest: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if rest.len() == 0 {
+        return issue_run_note_create(rest, cfg, mut r)
+    }
+    let nsub = rest[0].clone()
+    if nsub == "update" {
+        return issue_run_note_update(issue_tail(rest, 1), cfg, mut r)
+    }
+    if nsub == "list" || nsub == "ls" {
+        return issue_run_note_list(issue_tail(rest, 1), cfg, mut r)
+    }
+    if nsub == "create" || nsub == "new" {
+        return issue_run_note_create(issue_tail(rest, 1), cfg, mut r)
+    }
+    issue_run_note_create(rest, cfg, mut r)
+}
+
+fn issue_dispatch_managed(sub: str, rest: [str], cfg: Config, mut r: CmdResult) -> Option<CmdResult> needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if sub == "close" {
+        return .Some(issue_run_close(rest, cfg, mut r))
+    }
+    if sub == "reopen" || sub == "open" {
+        return .Some(issue_run_reopen(rest, cfg, mut r))
+    }
+    if sub == "update" {
+        return .Some(issue_run_update(rest, cfg, mut r))
+    }
+    if sub == "delete" || sub == "del" {
+        return .Some(issue_run_delete(rest, cfg, mut r))
+    }
+    if sub == "subscribe" || sub == "sub" {
+        return .Some(issue_run_sub(rest, cfg, mut r))
+    }
+    if sub == "unsubscribe" || sub == "unsub" {
+        return .Some(issue_run_unsub(rest, cfg, mut r))
+    }
+    if sub == "board" || sub == "boards" {
+        return .Some(issue_run_board(rest, cfg, mut r))
+    }
+    .None
+}
+
 pub fn run_issue(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if words.len() == 0 {
         r.write(ISSUE_HELP)
@@ -2268,45 +2389,15 @@ pub fn run_issue(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs
         return issue_run_create(rest, cfg, mut r)
     }
     if sub == "note" || sub == "comment" {
-        if rest.len() == 0 {
-            return issue_run_note_create(rest, cfg, mut r)
-        }
-        let nsub = rest[0].clone()
-        if nsub == "update" {
-            return issue_run_note_update(issue_tail(rest, 1), cfg, mut r)
-        }
-        if nsub == "list" || nsub == "ls" {
-            return issue_run_note_list(issue_tail(rest, 1), cfg, mut r)
-        }
-        if nsub == "create" || nsub == "new" {
-            return issue_run_note_create(issue_tail(rest, 1), cfg, mut r)
-        }
-        return issue_run_note_create(rest, cfg, mut r)
-    }
-    if sub == "close" {
-        return issue_run_close(rest, cfg, mut r)
-    }
-    if sub == "reopen" || sub == "open" {
-        return issue_run_reopen(rest, cfg, mut r)
-    }
-    if sub == "update" {
-        return issue_run_update(rest, cfg, mut r)
-    }
-    if sub == "delete" || sub == "del" {
-        return issue_run_delete(rest, cfg, mut r)
-    }
-    if sub == "subscribe" || sub == "sub" {
-        return issue_run_sub(rest, cfg, mut r)
-    }
-    if sub == "unsubscribe" || sub == "unsub" {
-        return issue_run_unsub(rest, cfg, mut r)
-    }
-    if sub == "board" || sub == "boards" {
-        return issue_run_board(rest, cfg, mut r)
+        return issue_dispatch_note(rest, cfg, mut r)
     }
     if sub == "-h" || sub == "--help" || sub == "help" {
         r.write(ISSUE_HELP)
         return r.clone()
+    }
+    match issue_dispatch_managed(sub.clone(), rest, cfg, mut r) {
+        .Some(res) => return res,
+        .None => (),
     }
     r.fail("unknown command \"$sub\" for \"glab issue\"")
     r.clone()

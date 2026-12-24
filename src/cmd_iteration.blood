@@ -1,0 +1,88 @@
+/// iteration commands.
+namespace blab
+
+// ---------- iteration ----------
+
+const RES3_ITERATION_HELP: str = "Retrieve iteration information.\n\nUSAGE\n  glab iteration <command> [flags]\n\nCOMMANDS\n  list [--flags]  List project iterations.\n\nFLAGS\n  -h --help  Show help for this command.\n  -R --repo  Select another repository.\n"
+
+const RES3_ITERATION_LIST_HELP: str = "List project iterations.\n\nUSAGE\n  glab iteration list [flags]\n\nFLAGS\n  -g --group     List iterations for a group.\n  -h --help      Show help for this command.\n  --jq           Filter JSON output with a jq expression.\n  -F --output    Format output as: text, json. (text)\n  -p --page      Page number. (1)\n  -P --per-page  Number of items to list per page. (30)\n  -R --repo      Select another repository.\n"
+
+pub fn run_iteration(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    res3_do_iteration(words, cfg, mut r)
+    r.clone()
+}
+
+fn res3_do_iteration(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 || words[0] == "-h" || words[0] == "--help" {
+        r.write(RES3_ITERATION_HELP)
+    } else {
+        let sub = words[0].clone()
+        let args: Vec<str> = []
+        for i in 1..words.len() { args.push(words[i].clone()) }
+        if sub != "list" && sub != "ls" {
+            r.fail("unknown command \"$sub\" for \"glab iteration\"")
+        } else {
+            res3_iteration_list(args, cfg, mut r)
+        }
+    }
+}
+
+fn res3_iteration_list(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res3_aux_scope_specs()
+    specs.push(val("page", 'p'))
+    specs.push(val("per-page", 'P'))
+    let p = match res3_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(RES3_ITERATION_LIST_HELP)
+        return
+    }
+    let .Some((out, jq)) = res3_json_flag_check(p, mut r) else { return }
+    let .Some((page, per_page)) = res3_aux_page_pair(p, "1", "30", mut r) else { return }
+    let group = p.value("group", "")
+    let repo_flag = p.value("repo", "")
+    let t: Target = target_for(cfg, repo_flag.clone(), "")
+    let scope_name = ""
+    let base = ""
+    if group != "" {
+        scope_name = group.clone()
+        base = "groups/${pct_encode(group)}/iterations"
+    } else {
+        let .Some((_t, pp, full)) = res3_proj(cfg, repo_flag, mut r) else { return }
+        scope_name = full
+        base = "$pp/iterations"
+    }
+    let q: Vec<(str, str)> = []
+    q.push(("include_ancestors", "true".clone()))
+    q.push(("page", "$page"))
+    q.push(("per_page", "$per_page"))
+    let path = res3_with_query(base, q)
+    let .Some(reply) = res3_get(t, path, mut r) else { return }
+    if out == "json" {
+        res3_emit_raw(reply, jq, mut r)
+        return
+    }
+    let .Some(j) = res3_json_reply(reply, mut r) else { return }
+    let items = match j { .Arr(xs) => xs, _ => [] }
+    let count = items.len()
+    let total = res3_total_header(reply)
+    let pnum = if total != 0 { res3_plural(total, "iteration".clone()) } else { res3_plural(count, "iteration".clone()) }
+    let title = if count > 0 {
+        let pinfo = if total != 0 { "$count of $total" } else { "$count" }
+        "Showing $pinfo $pnum on $scope_name. (Page $page)"
+    } else {
+        "No $pnum available on $scope_name."
+    }
+    r.writeln(title)
+    r.writeln("")
+    if count > 0 {
+        for it in items {
+            let ttl = j_str(it, "title")
+            let desc = j_str(it, "description")
+            let url = j_str(it, "web_url")
+            let suffix = if desc != "" { " -> $desc" } else { "".clone() }
+            r.writeln(" $ttl$suffix ($url)")
+        }
+        r.writeln(" ")
+    }
+}
+

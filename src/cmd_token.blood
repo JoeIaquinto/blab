@@ -1,0 +1,63 @@
+/// token commands.
+namespace blab
+
+// ---------- deploy-token JSON shape ----------
+
+fn res2_deploy_token_obj(v: J, keep_token: bool) -> J {
+    let pairs: Vec<(str, J)> = []
+    pairs.push(("id", res2_j_or(v, "id", .Int(0))))
+    pairs.push(("name", res2_j_or(v, "name", .Str(""))))
+    pairs.push(("username", res2_j_or(v, "username", .Str(""))))
+    pairs.push(("expires_at", res2_j_or(v, "expires_at", .Null)))
+    pairs.push(("revoked", res2_j_or(v, "revoked", .Bool(false))))
+    pairs.push(("expired", res2_j_or(v, "expired", .Bool(false))))
+    if keep_token {
+        match res2_j_or(v, "token", .Null) {
+            .Str(t) => if t.len() > 0 { pairs.push(("token", .Str(t))) },
+            _ => (),
+        }
+    }
+    pairs.push(("scopes", res2_j_or(v, "scopes", .Null)))
+    res2_obj(pairs)
+}
+
+
+fn res2_deploy_scopes(v: J) -> str {
+    match j_get(v, "scopes") {
+        .Arr(xs) => {
+            let parts: Vec<str> = []
+            for x in xs {
+                match x {
+                    .Str(s) => parts.push(s.clone()),
+                    _ => (),
+                }
+            }
+            if parts.len() == 0 { return "-" }
+            std.text.join(parts, ", ")
+        },
+        _ => "-",
+    }
+}
+
+fn res2_deploy_expiry(v: J) -> str {
+    match j_get(v, "expires_at") {
+        .Str(s) => res2_rfc3339(s),
+        _ => "-",
+    }
+}
+
+fn res2_parse_deploy_time(raw: str) -> Option<str> {
+    let s = raw.trim().clone()
+    if s.len() == 10 {
+        if res2_valid_date_part(s.clone()) { return .Some("${s}T00:00:00Z") }
+        return .None
+    }
+    if s.len() >= 19 && res2_valid_date_part(s[0..10].clone()) && s.byte(10) == 'T' {
+        let time_part = s[11..19].clone()
+        if time_part.len() != 8 || time_part.byte(2) != ':' || time_part.byte(5) != ':' { return .None }
+        if !res2_digits(time_part[0..2].clone()) || !res2_digits(time_part[3..5].clone()) || !res2_digits(time_part[6..8].clone()) { return .None }
+        return .Some(res2_rfc3339(s))
+    }
+    .None
+}
+

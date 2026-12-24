@@ -52,6 +52,27 @@ fn strip_comment(line: str) -> str {
     line.clone()
 }
 
+fn unquote_double(inner: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let d: [u8] = inner
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if c == '\\' && i + 1 < d.len() {
+            let e = d[i + 1]
+            if e == 'n' { out.push_byte(10) }
+            else if e == 't' { out.push_byte(9) }
+            else if e == 'r' { out.push_byte(13) }
+            else { out.push_byte(e) }
+            i += 2
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.to_str() ?? inner.clone()
+}
+
 fn unquote_scalar(raw: str) -> str {
     let s = raw.trim().clone()
     if s.len() >= 2 {
@@ -59,28 +80,52 @@ fn unquote_scalar(raw: str) -> str {
         if (q == '"' || q == '\'') && s.byte(s.len() - 1) == q {
             let inner = s[1..s.len() - 1].clone()
             if q == '\'' { return inner }
-            let out = std.bytes.Bytes.new()
-            let d: [u8] = inner
-            let i: u64 = 0
-            while i < d.len() {
-                let c = d[i]
-                if c == '\\' && i + 1 < d.len() {
-                    let e = d[i + 1]
-                    if e == 'n' { out.push_byte(10) }
-                    else if e == 't' { out.push_byte(9) }
-                    else if e == 'r' { out.push_byte(13) }
-                    else { out.push_byte(e) }
-                    i += 2
-                } else {
-                    out.push_byte(c)
-                    i += 1
-                }
-            }
-            return out.to_str() ?? inner
+            return unquote_double(inner)
         }
     }
     if s == "~" || s == "null" || s == "Null" || s == "NULL" { return "" }
     s
+}
+
+fn strip_cr(raw: str) -> str {
+    if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+}
+
+fn yaml_skip_line(trimmed: str) -> bool {
+    if trimmed.len() == 0 { return true }
+    if trimmed == "---" || trimmed == "..." { return true }
+    trimmed.starts_with("- ") || trimmed == "-"
+}
+
+fn yaml_indent(d: [u8]) -> u64 {
+    let indent: u64 = 0
+    while indent < d.len() && d[indent] == ' ' { indent += 1 }
+    indent
+}
+
+fn yaml_colon_at(d: [u8], indent: u64) -> u64 {
+    let i = indent
+    let q: u8 = 0
+    while i < d.len() {
+        let c = d[i]
+        if q != 0 {
+            if c == q { q = 0 }
+            else if q == '"' && c == '\\' { i += 1 }
+        } else if c == '"' || c == '\'' { q = c }
+        else if c == ':' && (i + 1 == d.len() || d[i + 1] == ' ' || d[i + 1] == '\t') {
+            return i
+        }
+        i += 1
+    }
+    d.len()
+}
+
+fn yaml_setting_path(keys: Vec<str>, key: str) -> str {
+    if keys.len() == 0 { key.clone() } else { "${std.text.join(keys.clone(), "\n")}\n$key" }
+}
+
+fn yaml_is_block_header(after: str) -> bool {
+    after.len() == 0 || after == "|" || after == ">" || after == "|-" || after == ">-"
 }
 
 /// Parses the nested `key: value` mapping form glab writes. List items are skipped; flow
@@ -90,41 +135,21 @@ fn parse_yaml(text: str) -> Vec<Setting> {
     let indents: Vec<u64> = []
     let keys: Vec<str> = []
     for raw_line in text.lines() {
-        let no_cr = if raw_line.ends_with("\r") { raw_line[0..raw_line.len() - 1].clone() } else { raw_line.clone() }
-        let stripped = strip_comment(no_cr)
-        let line = stripped
+        let line = strip_comment(strip_cr(raw_line.clone()))
         let trimmed = line.trim()
-        if trimmed.len() == 0 || trimmed == "---" || trimmed == "..." { continue }
-        if trimmed.starts_with("- ") || trimmed == "-" { continue }
+        if yaml_skip_line(trimmed) { continue }
         let d: [u8] = line
-        let indent: u64 = 0
-        while indent < d.len() && d[indent] == ' ' { indent += 1 }
-        // A mapping's colon is followed by space or the end of the line.
-        let colon_at: u64 = line.len()
-        let i = indent
-        let q: u8 = 0
-        while i < d.len() {
-            let c = d[i]
-            if q != 0 {
-                if c == q { q = 0 }
-                else if q == '"' && c == '\\' { i += 1 }
-            } else if c == '"' || c == '\'' { q = c }
-            else if c == ':' && (i + 1 == d.len() || d[i + 1] == ' ' || d[i + 1] == '\t') {
-                colon_at = i
-                break
-            }
-            i += 1
-        }
-        if colon_at == line.len() || colon_at == indent { continue }
+        let indent = yaml_indent(d)
+        let colon_at = yaml_colon_at(d, indent)
+        if colon_at == d.len() || colon_at == indent { continue }
         let key = unquote_scalar(line[indent..colon_at].clone())
-        let after_raw = line[colon_at + 1..line.len()]
-        let after = after_raw.trim().clone()
+        let after = line[colon_at + 1..line.len()].trim().clone()
         while indents.len() > 0 && indents[indents.len() - 1] >= indent {
             let _ = indents.pop() ?? 0
             let _ = keys.pop() ?? ""
         }
-        let path = if keys.len() == 0 { key.clone() } else { "${std.text.join(keys.clone(), "\n")}\n$key" }
-        if after.len() == 0 || after == "|" || after == ">" || after == "|-" || after == ">-" {
+        let path = yaml_setting_path(keys, key.clone())
+        if yaml_is_block_header(after) {
             out.push(Setting { path, value: "" })
             indents.push(indent)
             keys.push(key)
@@ -418,6 +443,18 @@ fn current_branch() -> str needs { std.sys.Env, std.sys.Fs } {
     ""
 }
 
+fn last_remote_url(remotes: [(str, str)], name: str) -> str {
+    let url = ""
+    for r in remotes { if r.0 == name { url = r.1.clone() } }
+    url
+}
+
+fn pick_remote_url(remotes: [(str, str)], want: str) -> str {
+    let url = if want != "" { last_remote_url(remotes, want) } else { "".clone() }
+    if url == "" { url = last_remote_url(remotes, "origin") }
+    if url == "" { remotes[0].1.clone() } else { url }
+}
+
 fn current_repo(cfg: Config) -> Option<RepoRef> needs { std.sys.Env, std.sys.Fs } {
     let cwd = env_text("PWD")
     let start = if cwd != "" { cwd } else { "." }
@@ -426,15 +463,7 @@ fn current_repo(cfg: Config) -> Option<RepoRef> needs { std.sys.Env, std.sys.Fs 
     let remotes = git_config_remotes(text)
     if remotes.len() == 0 { return .None }
     let want = cfg.global_value("remote_alias")
-    let url = ""
-    if want != "" {
-        for r in remotes { if r.0 == want { url = r.1.clone() } }
-    }
-    if url == "" {
-        for r in remotes { if r.0 == "origin" { url = r.1.clone() } }
-    }
-    if url == "" { url = remotes[0].1.clone() }
-    parse_git_url(url)
+    parse_git_url(pick_remote_url(remotes, want))
 }
 
 /// Reads `--repo` / `GITLAB_REPO` or the checkout's remote.
@@ -459,10 +488,3 @@ fn resolve_repo(cfg: Config, repo_flag: str) -> Option<RepoRef> needs { std.sys.
     current_repo(cfg)
 }
 
-/// Host of a checkout remote, used when it differs from the configured default.
-fn repo_target_host(cfg: Config, repo_flag: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    match resolve_repo(cfg, repo_flag) {
-        .Some(r) => r.host.clone(),
-        .None => cfg.default_host.clone(),
-    }
-}

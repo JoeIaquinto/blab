@@ -1,0 +1,293 @@
+/// milestone commands.
+namespace blab
+
+// ---------- milestone ----------
+
+const res1_milestone_help: str = "Manage group or project milestones.\n\nUSAGE\n  glab milestone <command> [flags]\n\nCOMMANDS\n  create    Create a milestone in a project or group.\n  delete    Delete a milestone from a project or group.\n  edit      Edit a milestone in a project or group.\n  get       Get a milestone by ID in a project or group.\n  list      List milestones in a project or group.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+fn res1_milestone_specs_common() -> Vec<FlagSpec> {
+    let s = resx_specs_out_jq_repo()
+    s.push(val("group", 'g'))
+    s.push(val("project", 0))
+    s
+}
+
+fn res1_milestone_base(cfg: Config, group: str, project: str, repo: str, mut r: CmdResult) -> Option<(Target, str)> needs { std.sys.Env, std.sys.Fs } {
+    if group != "" {
+        let (t, gp) = res1_group_target(cfg, group)
+        return .Some((t, "$gp/milestones"))
+    }
+    if project != "" {
+        let t = target_for(cfg, "", "")
+        return .Some((t, "projects/${pct_encode(project)}/milestones"))
+    }
+    let .Some((t, pp, _)) = res1_proj(cfg, repo, mut r) else { return .None }
+    .Some((t, "$pp/milestones"))
+}
+
+fn res1_due_date(v: J) -> str {
+    res1_j_text(v, "due_date")
+}
+
+fn resx_owner_url_base(url: str) -> str {
+    let cut = url.find("/-/milestones/") ?? url.len()
+    if cut < url.len() { return url[0..cut].clone() }
+    let cut2 = url.find("/milestones/") ?? url.len()
+    if cut2 < url.len() { return url[0..cut2].clone() }
+    url.clone()
+}
+
+fn resx_owner_from_url(url: str) -> str {
+    let base = resx_owner_url_base(url)
+    if !base.starts_with("http") { return "" }
+    let scheme = base.find("://") ?? base.len()
+    if scheme >= base.len() { return "" }
+    let rest = base[scheme + 3..base.len()].clone()
+    let slash = rest.find("/") ?? rest.len()
+    if slash >= rest.len() { return "" }
+    let path = rest[slash + 1..rest.len()].clone()
+    if path.starts_with("groups/") { path = path[7..path.len()].clone() }
+    while path.starts_with("/") { path = path[1..path.len()].clone() }
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    path
+}
+
+fn res1_milestone_owner(m: J) -> str {
+    let from_url = resx_owner_from_url(res1_j_text(m, "web_url"))
+    if from_url != "" { return from_url }
+    let pid = res1_j_num_text(m, "project_id")
+    if pid != "" && pid != "0" { return "project/$pid" }
+    let gid = res1_j_num_text(m, "group_id")
+    if gid != "" && gid != "0" { return "group/$gid" }
+    ""
+}
+
+fn resx_milestone_id_target(cfg: Config, p: Parsed, mut r: CmdResult) -> Option<(Target, str, str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(id) = resx_one_arg(p, mut r) else { return .None }
+    let group = p.value("group", "")
+    let .Some((t, base)) = res1_milestone_base(cfg, group.clone(), p.value("project", ""), p.value("repo", ""), mut r) else { return .None }
+    .Some((t, base, id, group))
+}
+
+fn resx_milestone_updated(group: str, id: str, reply: Reply, mut r: CmdResult) {
+    let mut_name = if group != "" { "group" } else { "project" }
+    let j = reply_json(reply)
+    let shown_title = match j { .Some(v) => res1_j_text(v, "title"), .None => "".clone() }
+    let mid = match j { .Some(v) => res1_j_num_text(v, "id"), .None => id.clone() }
+    r.write("Updated $mut_name milestone $shown_title (ID: $mid)")
+}
+
+fn resx_milestone_put_report(t: Target, base: str, id: str, group: str, out: str, jq: str, pairs: Vec<(str, J)>, mut r: CmdResult) needs { http.Client } {
+    let path = "$base/${pct_encode(id.clone())}"
+    let .Some(reply) = res1_put(t, path, pairs_json(pairs), mut r) else { return }
+    if resx_json_emit(out, jq, reply, mut r) { return }
+    resx_milestone_updated(group, id, reply, mut r)
+}
+
+fn resx_milestone_detail_specs() -> Vec<FlagSpec> {
+    let specs = res1_milestone_specs_common()
+    specs.push(val("title", 't'))
+    specs.push(val("description", 'd'))
+    specs.push(val("start-date", 0))
+    specs.push(val("due-date", 0))
+    specs
+}
+
+fn resx_milestone_list(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res1_milestone_specs_common()
+    specs.push(val("state", 0))
+    specs.push(val("title", 0))
+    specs.push(val("search", 0))
+    specs.push(sw("include-ancestors", 0))
+    specs.push(sw("include-descendants", 0))
+    specs.push(sw("show-id", 0))
+    specs.push(val("page", 'p'))
+    specs.push(val("per-page", 'P'))
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab milestone list [flags]\n\nFLAGS\n  -g --group                 List group milestones.\n  -h --help                  Show help for this command.\n  --include-ancestors        Include milestones from all parent groups.\n  --include-descendants      Include milestones from all subgroups and descendant projects.\n  --jq                       Filter JSON output with a jq expression.\n  -F --output                Format output as: text, json. (text)\n  -p --page                  Page number. (1)\n  -P --per-page              Number of items to list per page. (20)\n  --project                  The ID or URL-encoded path of the project.\n  -R --repo                  Select another repository.\n  --search                   Search milestones by title or description.\n  --show-id                  Show IDs in table output.\n  --state                    Return only 'active' or 'closed' milestones.\n  --title                    Return only the milestones having the given title.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let group = p.value("group", "")
+    let project = p.value("project", "")
+    let repo_flag = p.value("repo", "")
+    let .Some((t, base)) = res1_milestone_base(cfg, group.clone(), project, repo_flag, mut r) else { return }
+    let q = res1_page_params(p, "1", "20")
+    let state = p.value("state", "")
+    if state != "" { q.push(("state", state)) }
+    let title = p.value("title", "")
+    if title != "" { q.push(("title", title)) }
+    let search = p.value("search", "")
+    if search != "" { q.push(("search", search)) }
+    if p.has("include-ancestors") { q.push(("include_ancestors", res1_bool_text(p.bool_of("include-ancestors")))) }
+    if p.has("include-descendants") { q.push(("include_descendants", res1_bool_text(p.bool_of("include-descendants")))) }
+    let path = res1_with_query(base.clone(), q)
+    let .Some((_, items)) = resx_get_items(t, path, out, jq, mut r) else { return }
+    if items.len() == 0 {
+        r.writeln("No milestones found.")
+        return
+    }
+    let rows: Vec<Vec<str>> = []
+    let show_id = p.bool_of("show-id")
+    let header: Vec<str> = []
+    if show_id { header.push("ID".clone()) }
+    header.push("Title".clone())
+    let group_list = group != "" || project == ""
+    let with_owner = group_list && p.bool_of("include-descendants")
+    if with_owner { header.push("Owner".clone()) }
+    header.push("Description".clone())
+    header.push("State".clone())
+    header.push("Due Date".clone())
+    rows.push(header)
+    for item in items {
+        let row: Vec<str> = []
+        if show_id { row.push(res1_j_num_text(item, "id")) }
+        row.push(res1_j_text(item, "title"))
+        if with_owner { row.push(res1_milestone_owner(item)) }
+        row.push(res1_j_text(item, "description"))
+        row.push(res1_j_text(item, "state"))
+        row.push(res1_due_date(item))
+        rows.push(row)
+    }
+    r.writeln(res1_table_str(rows))
+}
+
+fn resx_milestone_create(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = resx_milestone_detail_specs()
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab milestone create [flags]\n\nFLAGS\n  -d --description  Description of the milestone.\n  -g --group        Create a group milestone.\n  -h --help         Show help for this command.\n  --due-date        Due date for the milestone (ISO 8601).\n  -F --output       Format output as: text, json.\n  --jq              Filter JSON output with a jq expression.\n  --project         The ID or URL-encoded path of the project.\n  -R --repo         Select another repository.\n  --start-date      Start date for the milestone (ISO 8601).\n  -t --title        Title of the milestone.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    if !p.has("title") {
+        r.fail("required flag(s) \"title\" not set")
+        return
+    }
+    let title = p.value("title", "")
+    let group = p.value("group", "")
+    let .Some((t, base)) = res1_milestone_base(cfg, group.clone(), p.value("project", ""), p.value("repo", ""), mut r) else { return }
+    let pairs: Vec<(str, J)> = []
+    pairs.push(("title", .Str(title.clone())))
+    pairs.push(("description", .Str(p.value("description", ""))))
+    let sd = p.value("start-date", "")
+    if sd != "" { pairs.push(("start_date", .Str(sd))) }
+    let dd = p.value("due-date", "")
+    if dd != "" { pairs.push(("due_date", .Str(dd))) }
+    let .Some(reply) = res1_post(t, base.clone(), pairs_json(pairs), mut r) else { return }
+    if resx_json_emit(out, jq, reply, mut r) { return }
+    let mut_name = if group != "" { "group" } else { "project" }
+    let shown_title = match reply_json(reply) {
+        .Some(j) => res1_j_text(j, "title"),
+        .None => title.clone(),
+    }
+    let mid = match reply_json(reply) {
+        .Some(j) => res1_j_num_text(j, "id"),
+        .None => "".clone(),
+    }
+    r.write("Created $mut_name milestone $shown_title (ID: $mid)")
+}
+
+fn resx_milestone_get(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res1_milestone_specs_common()
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab milestone get <id> [flags]\n\nFLAGS\n  -g --group   Get a group milestone.\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json.\n  --jq         Filter JSON output with a jq expression.\n  --project    The ID or URL-encoded path of the project.\n  -R --repo    Select another repository.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let .Some((t, base, id, _)) = resx_milestone_id_target(cfg, p, mut r) else { return }
+    let path = "$base/${pct_encode(id)}"
+    let .Some(reply) = res1_get(t, path, mut r) else { return }
+    if resx_json_emit(out, jq, reply, mut r) { return }
+    let .Some(j) = reply_json(reply) else { return }
+    let body = "Title: ${res1_j_text(j, "title")}\nDescription: ${res1_j_text(j, "description")}\nState: ${res1_j_text(j, "state")}\nDue Date: ${res1_due_date(j)}\n"
+    r.writeln(body)
+}
+
+fn resx_milestone_edit(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = resx_milestone_detail_specs()
+    specs.push(val("state", 0))
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab milestone edit <id> [flags]\n\nFLAGS\n  -d --description  Description of the milestone.\n  -g --group        Edit a group milestone.\n  -h --help         Show help for this command.\n  --due-date        Due date for the milestone (ISO 8601).\n  -F --output       Format output as: text, json.\n  --jq              Filter JSON output with a jq expression.\n  --project         The ID or URL-encoded path of the project.\n  -R --repo         Select another repository.\n  --start-date      Start date for the milestone (ISO 8601).\n  --state           State of the milestone. Can be 'activate' or 'close'.\n  -t --title        Title of the milestone.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let .Some((t, base, id, group)) = resx_milestone_id_target(cfg, p, mut r) else { return }
+    let pairs: Vec<(str, J)> = []
+    if p.has("title") { pairs.push(("title", .Str(p.value("title", "")))) }
+    if p.has("description") { pairs.push(("description", .Str(p.value("description", "")))) }
+    if p.has("start-date") { pairs.push(("start_date", .Str(p.value("start-date", "")))) }
+    if p.has("due-date") { pairs.push(("due_date", .Str(p.value("due-date", "")))) }
+    let state = p.value("state", "")
+    if state != "" { pairs.push(("state_event", .Str(state))) }
+    resx_milestone_put_report(t, base, id, group, out, jq, pairs, mut r)
+}
+
+fn resx_milestone_close(args: [str], sub: str, cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res1_milestone_specs_common()
+    specs.push(sw("reopen", 0))
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab milestone close <id> [flags]\n\nFLAGS\n  -g --group   Target a group milestone.\n  -h --help    Show help for this command.\n  --reopen     Reopen the milestone instead of closing it.\n  --project    The ID or URL-encoded path of the project.\n  -R --repo    Select another repository.\n  -F --output  Format output as: text, json.\n  --jq         Filter JSON output with a jq expression.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let .Some((t, base, id, group)) = resx_milestone_id_target(cfg, p, mut r) else { return }
+    let event = if sub == "reopen" || sub == "activate" || p.bool_of("reopen") { "activate" } else { "close" }
+    let pairs: Vec<(str, J)> = [("state_event", .Str(event.clone()))]
+    resx_milestone_put_report(t, base, id, group, out, jq, pairs, mut r)
+}
+
+fn resx_milestone_delete(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res1_milestone_specs_common()
+    specs.push(sw("yes", 'y'))
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab milestone delete <id> [flags]\n\nFLAGS\n  -g --group   Delete a group milestone.\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json.\n  --jq         Filter JSON output with a jq expression.\n  --project    The ID or URL-encoded path of the project.\n  -R --repo    Select another repository.\n  -y --yes     Skip confirmation prompt.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let .Some((t, base, id, group)) = resx_milestone_id_target(cfg, p, mut r) else { return }
+    let path = "$base/${pct_encode(id.clone())}"
+    let .Some(reply) = res1_delete(t, path, mut r) else { return }
+    if resx_json_emit(out, jq, reply, mut r) { return }
+    let mut_name = if group != "" { "group" } else { "project" }
+    r.writeln("Deleted $mut_name milestone with ID $id.")
+}
+
+fn res1_run_milestone(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some((sub, args)) = resx_sub_args(words, res1_milestone_help, mut r) else { return }
+    if sub == "list" || sub == "ls" {
+        resx_milestone_list(args, cfg, mut r)
+        return
+    }
+    if sub == "create" || sub == "new" {
+        resx_milestone_create(args, cfg, mut r)
+        return
+    }
+    if sub == "get" || sub == "view" {
+        resx_milestone_get(args, cfg, mut r)
+        return
+    }
+    if sub == "edit" || sub == "update" {
+        resx_milestone_edit(args, cfg, mut r)
+        return
+    }
+    if sub == "close" || sub == "reopen" || sub == "activate" {
+        resx_milestone_close(args, sub.clone(), cfg, mut r)
+        return
+    }
+    if sub == "delete" || sub == "rm" || sub == "remove" {
+        resx_milestone_delete(args, cfg, mut r)
+        return
+    }
+    r.fail("unknown command \"$sub\" for \"glab milestone\"")
+}
+
+pub fn run_milestone(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    res1_run_milestone(words, cfg, mut r)
+    r.clone()
+}

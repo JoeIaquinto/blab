@@ -1,0 +1,194 @@
+/// Resource commands: label, milestone, variable, schedule and snippet.
+namespace blab
+
+// ---------- shared helpers ----------
+
+fn res1_bool_text(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+fn res1_parse(words: [str], specs: [FlagSpec], mut r: CmdResult) -> Option<Parsed> {
+    let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return .None } }
+    .Some(p)
+}
+
+fn res1_json_flag_check(p: Parsed, mut r: CmdResult) -> Option<(str, str)> {
+    let out = p.value("output", "text")
+    let jq = p.value("jq", "")
+    if out != "text" && out != "json" {
+        r.fail("invalid output format: $out")
+        return .None
+    }
+    if p.has("jq") && out != "json" {
+        r.fail("using --jq requires --output=json (got \"$out\")")
+        return .None
+    }
+    .Some((out, jq))
+}
+
+fn res1_emit_json(reply: Reply, jq: str, mut r: CmdResult) {
+    let raw = reply.body.view_of()
+    let data: [u8] = if raw.len() == 0 { [110, 117, 108, 108] } else { raw }
+    match emit_json_raw(data, jq, mut r.out) {
+        .None => (),
+        .Some(msg) => r.fail(msg),
+    }
+}
+
+fn res1_emit_json_value(v: J, filter: str, mut r: CmdResult) {
+    match emit_json_value(v, filter, mut r.out) {
+        .None => (),
+        .Some(msg) => r.fail(msg),
+    }
+}
+
+fn res1_call(t: Target, method: str, path: str, move body: Body, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    let reply = try { api_call(t, method, path, move body, [])? } catch { NetErr { message } => { r.fail(message); return .None } }
+    if !status_ok(reply) {
+        r.fail(reply_error(reply))
+        return .None
+    }
+    .Some(reply)
+}
+
+fn res1_get(t: Target, path: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    res1_call(t, "GET", path, Body.None, mut r)
+}
+
+fn res1_delete(t: Target, path: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    res1_call(t, "DELETE", path, Body.None, mut r)
+}
+
+fn res1_post(t: Target, path: str, json: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    res1_call(t, "POST", path, Body.Json { data: json.clone() }, mut r)
+}
+
+fn res1_put(t: Target, path: str, json: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    res1_call(t, "PUT", path, Body.Json { data: json.clone() }, mut r)
+}
+
+fn res1_with_query(path: str, pairs: Vec<(str, str)>) -> str {
+    let q = query_from_pairs(pairs)
+    if q == "" { path.clone() } else { "$path?$q" }
+}
+
+fn res1_j_value_text(v: J) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        .Int(n) => "$n",
+        .Num(x) => {
+            let n = x.to_i64()
+            "$n"
+        },
+        .Bool(b) => res1_bool_text(b),
+        _ => "",
+    }
+}
+
+fn res1_j_text(v: J, key: str) -> str {
+    res1_j_value_text(j_get(v, key))
+}
+
+fn res1_j_num_text(v: J, key: str) -> str {
+    match j_get(v, key) {
+        .Int(n) => "$n",
+        .Num(x) => {
+            let n = x.to_i64()
+            "$n"
+        },
+        .Str(s) => s,
+        _ => "",
+    }
+}
+
+fn res1_j_present(v: J, key: str) -> bool {
+    match j_get(v, key) {
+        .Null => false,
+        _ => true,
+    }
+}
+
+fn res1_stdin_raw() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Stdio.read_in(mut buf)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+    }
+    buf.to_str() ?? ""
+}
+
+fn res1_stdin_text() -> str needs { std.sys.Stdio } {
+    let s = res1_stdin_raw()
+    s.trim().clone()
+}
+
+fn res1_proj_full(cfg: Config, repo_flag: str, mut r: CmdResult) -> Option<(Target, str, str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let t = target_for(cfg, repo_flag, "")
+    let .Some(repo) = resolve_repo(cfg, repo_flag) else {
+        r.fail("not a git repository. Run this command inside a Git repository, or use -R <group/project> to select a project.")
+        return .None
+    }
+    let full = repo.full.clone()
+    let host = repo.host.clone()
+    let path = project_path(repo)
+    .Some((t, path, full, host))
+}
+
+fn res1_proj(cfg: Config, repo_flag: str, mut r: CmdResult) -> Option<(Target, str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(x) = res1_proj_full(cfg, repo_flag, mut r) else { return .None }
+    let (t, path, full, _host) = x
+    .Some((t, path, full))
+}
+
+fn res1_group_target(cfg: Config, group: str) -> (Target, str) needs { std.sys.Env, std.sys.Fs } {
+    let t = target_for(cfg, "", "")
+    (t, group_path(group))
+}
+
+
+fn res1_table_body(rows: Vec<Vec<str>>) -> str {
+    let lines: Vec<str> = []
+    for row in rows {
+        lines.push(std.text.join(row.clone(), "\t"))
+    }
+    std.text.join(lines, "\n")
+}
+
+fn res1_table_str(rows: Vec<Vec<str>>) -> str {
+    if rows.len() == 0 { return "" }
+    let body = res1_table_body(rows)
+    "${body}\n"
+}
+
+fn res1_page_params(p: Parsed, def_page: str, def_per: str) -> Vec<(str, str)> {
+    let q: Vec<(str, str)> = []
+    q.push(("page", p.value("page", def_page)))
+    q.push(("per_page", p.value("per-page", def_per)))
+    q
+}
+
+fn res1_total_header(reply: Reply) -> u64 {
+    match reply.headers.get("X-Total") {
+        .Some(v) => parse_u64(v.trim().clone()) ?? 0,
+        .None => 0,
+    }
+}
+
+fn res1_plural(n: u64, word: str) -> str {
+    if n == 1 { word.clone() } else { "${word}s" }
+}
+
+fn res1_list_title(name: str, repo_name: str, page: u64, count: u64, total: u64) -> str {
+    let plural = res1_plural(count, name)
+    let page_info = if page != 0 { "(Page $page)" } else { "" }
+    if total != 0 {
+        let tplural = res1_plural(total, name)
+        return "Showing $count of $total $tplural on $repo_name. $page_info\n"
+    }
+    if count > 0 {
+        return "Showing $count $plural on $repo_name. $page_info\n"
+    }
+    "No $plural available on $repo_name."
+}
+
+

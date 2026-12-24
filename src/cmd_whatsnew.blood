@@ -1,0 +1,129 @@
+/// whatsnew commands.
+namespace blab
+
+// ---------------------------------------------------------------------------
+// whatsnew
+// ---------------------------------------------------------------------------
+
+fn res4_release_text(rel: J) -> str {
+    let tag = res4_j_text(rel, "tag_name")
+    let desc = res4_j_text(rel, "description").trim().clone()
+    let body = if desc == "" { "(no release notes)" } else { desc }
+    "## $tag\n$body"
+}
+
+fn res4_fetch_releases(cfg: Config, per_page: str, mut r: CmdResult) -> Option<Vec<J>> needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let t = res4_update_target(cfg)
+    let path = "projects/gitlab-org%2Fcli/releases?per_page=$per_page"
+    let .Some(reply) = res4_req(t, "GET", path, Body.None, mut r) else { return .None }
+    if !status_ok(reply) {
+        r.fail("failed to fetch releases: ${reply_error(reply)}")
+        return .None
+    }
+    let .Some(v) = reply_json(reply) else {
+        r.fail("failed to fetch releases: invalid JSON response")
+        return .None
+    }
+    .Some(res4_json_array(v))
+}
+
+fn res4_fetch_release(cfg: Config, tag: str, mut r: CmdResult) -> Option<J> needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let t = res4_update_target(cfg)
+    let norm = if tag.starts_with("v") { tag.clone() } else { "v$tag" }
+    let path = "projects/gitlab-org%2Fcli/releases/${pct_encode(norm)}"
+    let .Some(reply) = res4_req(t, "GET", path, Body.None, mut r) else { return .None }
+    if reply.status == 404 {
+        r.fail("release \"$tag\" not found.")
+        return .None
+    }
+    if !status_ok(reply) {
+        r.fail("failed to fetch release: ${reply_error(reply)}")
+        return .None
+    }
+    let .Some(v) = reply_json(reply) else {
+        r.fail("failed to fetch release: invalid JSON response")
+        return .None
+    }
+    .Some(v)
+}
+
+fn res4_whatsnew_filter_since(rs: Vec<J>, since: str) -> Vec<J> {
+    if since == "" || !res4_version_ok(since.clone()) { return rs.clone() }
+    let out: Vec<J> = []
+    for x in rs {
+        let vt = res4_j_text(x.clone(), "tag_name")
+        if res4_version_ok(vt.clone()) && res4_version_cmp(vt, since.clone()) > 0 {
+            out.push(x.clone())
+        }
+    }
+    out
+}
+
+fn res4_whatsnew_collect(cfg: Config, tag: str, since_flag: str, latest_flag: bool, mut r: CmdResult) -> Option<Vec<J>> needs { http.Client, std.sys.Env, std.sys.Fs } {
+    if tag != "" {
+        let .Some(rel) = res4_fetch_release(cfg, tag, mut r) else { return .None }
+        let out: Vec<J> = []
+        out.push(rel)
+        return .Some(out)
+    }
+    if latest_flag {
+        let .Some(rs) = res4_fetch_releases(cfg, "1", mut r) else { return .None }
+        return .Some(rs.clone())
+    }
+    let .Some(rs) = res4_fetch_releases(cfg, "10", mut r) else { return .None }
+    let since = if since_flag != "" { since_flag.clone() } else { cfg.global_value("last_whatsnew_version").trim().clone() }
+    .Some(res4_whatsnew_filter_since(rs, since))
+}
+
+fn res4_whatsnew_emit(out: str, jq: str, tag: str, releases: Vec<J>, mut r: CmdResult) {
+    if out == "json" {
+        let arr: J = if tag != "" && releases.len() == 1 {
+            releases[0].clone()
+        } else {
+            .Arr(releases.clone())
+        }
+        res4_emit_value(arr, jq, mut r)
+        return
+    }
+    if releases.len() == 0 {
+        r.errln("No new releases since you last checked.")
+        return
+    }
+    for i in 0..releases.len() {
+        if i > 0 { r.writeln("") }
+        r.writeln(res4_release_text(releases[i].clone()))
+    }
+}
+
+pub fn run_whatsnew(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("since", 0))
+    specs.push(sw("latest", 0))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(words, specs, mut r) else { return r.clone() }
+    if p.help() {
+        r.write(RES4_WHATSNEW_HELP)
+        return r.clone()
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return r.clone() }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return r.clone()
+    }
+    let tag = if p.rest.len() == 1 { p.rest[0].clone() } else { "".clone() }
+    let since_flag = p.value("since", "")
+    let latest_flag = p.bool_of("latest")
+    if tag != "" && (since_flag != "" || latest_flag) {
+        r.fail("cannot combine a version argument with --since or --latest.")
+        return r.clone()
+    }
+    if p.has("since") && p.has("latest") {
+        r.fail("if any flags in the group [since latest] are set none of the others can be; [since latest] were all set")
+        return r.clone()
+    }
+    let .Some(releases) = res4_whatsnew_collect(cfg, tag.clone(), since_flag, latest_flag, mut r) else { return r.clone() }
+    res4_whatsnew_emit(out, jq, tag, releases, mut r)
+    r.clone()
+}
+

@@ -1,0 +1,261 @@
+/// ssh-key commands.
+namespace blab
+
+// ---------- ssh-key ----------
+
+const RES2_SSH_KEY_HELP: str = "Add, list, get, and delete the SSH keys associated with your account.\n\nUSAGE\n  glab ssh-key <command> [flags]\n\nCOMMANDS\n  add [key-file] [--flags]     Add an SSH key to your GitLab account.\n  delete [<key-id>] [--flags]  Deletes a single SSH key specified by the ID.\n  get [<key-id>] [--flags]     Returns a single SSH key specified by the ID.\n  list [--flags]               Get a list of SSH keys for the currently authenticated user.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+fn res2_key_words(s: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    let text = s.trim().clone()
+    let nl = text.find("\n") ?? text.len()
+    let line = text[0..nl].trim().clone()
+    for part in line.split(" ") {
+        let t = part.trim().clone()
+        if t.len() > 0 { fields.push(t) }
+    }
+    fields
+}
+
+fn res2_blob_ok(s: str) -> bool {
+    if s.len() == 0 || s.len() % 4 != 0 { return false }
+    let d: [u8] = s
+    for c in d {
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '='
+        if !ok { return false }
+    }
+    true
+}
+
+fn res2_ssh_key_valid(s: str) -> bool {
+    let f = res2_key_words(s)
+    if f.len() < 2 { return false }
+    res2_blob_ok(f[1].clone())
+}
+
+fn res2_ssh_same_key(a: str, b: str) -> bool {
+    let fa = res2_key_words(a)
+    let fb = res2_key_words(b)
+    if fa.len() < 2 || fb.len() < 2 { return false }
+    fa[0] == fb[0] && fa[1] == fb[1]
+}
+
+fn res2_parse_ssh_expiry(v: str) -> Option<str> {
+    let s = v.trim().clone()
+    if s.len() < 10 { return .None }
+    let d = s[0..10].clone()
+    if !res2_valid_date_part(d.clone()) { return .None }
+    if s.len() > 10 {
+        if s.byte(10) != 'T' { return .None }
+        let rest = s[11..s.len()].clone()
+        if rest.len() < 8 || rest.byte(2) != ':' || rest.byte(5) != ':' { return .None }
+    }
+    .Some(d)
+}
+
+fn res2_key_from_file(path: str, mut r: CmdResult) -> Option<str> needs { std.sys.Fs } {
+    match res2_read_file_text(path.clone()) {
+        .Some(v) => .Some(v),
+        .None => {
+            r.fail("open $path: no such file or directory")
+            return .None
+        },
+    }
+}
+
+fn res2_key_arg_or_stdin(p: Parsed, mut r: CmdResult) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    if p.rest.len() == 1 {
+        let kf = p.rest[0].clone()
+        return res2_key_from_file(kf, mut r)
+    }
+    .Some(res2_read_stdin())
+}
+
+fn res2_ssh_key_target(cfg: Config, p: Parsed, mut r: CmdResult) -> Option<(Target, u64, str)> needs { std.sys.Env, std.sys.Fs } {
+    if !res2_need_args_max(p, 1, mut r) { return .None }
+    if p.rest.len() == 0 {
+        r.fail("the <key-id> argument is required when prompts are disabled")
+        return .None
+    }
+    let key_id = parse_u64(p.rest[0].clone()) ?? 0
+    let t = target_for(cfg, p.value("repo", ""), "")
+    let path = "/user/keys/$key_id"
+    .Some((t, key_id, path))
+}
+
+fn res2_ssh_list(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = [val("output", 'F'), val("jq", 0), val("repo", 'R'), sw("show-id", 0), val("page", 'p'), val("per-page", 'P')]
+    let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write("USAGE\n  glab ssh-key list [flags]\n\nFLAGS\n  -h --help        Show help for this command.\n  --jq             Filter JSON output with a jq expression.\n  -F --output      Format output as: text, json. (text)\n  -p --page        Page number. (1)\n  -P --per-page    Number of items to list per page. (30)\n  -R --repo        Select another repository.\n  --show-id        Shows IDs of SSH keys.\n")
+        return
+    }
+    let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+    if p.rest.len() != 0 {
+        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let q: Vec<(str, str)> = [("page", p.value("page", "1")), ("per_page", p.value("per-page", "30"))]
+    let path = res2_with_query("/user/keys", q)
+    let t = target_for(cfg, p.value("repo", ""), "")
+    let .Some(reply) = res2_get(t, path, "failed to get SSH keys.", mut r) else { return }
+    if out == "json" {
+        res2_emit_raw(reply, jq, mut r)
+        return
+    }
+    let .Some(doc) = reply_json(reply) else { r.fail("failed to get SSH keys.: invalid JSON response"); return }
+    let items = res2_json_array(doc)
+    let rows: Vec<Vec<str>> = []
+    if items.len() > 0 {
+        let header: Vec<str> = []
+        if p.bool_of("show-id") { header.push("ID".clone()) }
+        header.push("Title".clone())
+        header.push("Key".clone())
+        header.push("Usage type".clone())
+        header.push("Created At".clone())
+        rows.push(header)
+        for item in items {
+            let row: Vec<str> = []
+            if p.bool_of("show-id") { row.push(res2_j_num_text(item.clone(), "id")) }
+            row.push(res2_j_text(item.clone(), "title"))
+            row.push(res2_j_text(item.clone(), "key"))
+            row.push(res2_j_text(item.clone(), "usage_type"))
+            row.push(res2_go_time(res2_j_text(item, "created_at")))
+            rows.push(row)
+        }
+    }
+    res2_print_loginfo(rows, mut r)
+}
+
+fn res2_ssh_get(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = [val("output", 'F'), val("jq", 0), val("repo", 'R'), val("page", 'p'), val("per-page", 'P')]
+    let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write("USAGE\n  glab ssh-key get [<key-id>] [flags]\n\nFLAGS\n  -h --help      Show help for this command.\n  --jq           Filter JSON output with a jq expression.\n  -F --output    Format output as: text, json. (text)\n  -p --page      Page number. (1)\n  -P --per-page  Number of items to list per page. (20)\n  -R --repo      Select another repository.\n")
+        return
+    }
+    let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+    let .Some((t, key_id, path)) = res2_ssh_key_target(cfg, p, mut r) else { return }
+    let _ = key_id
+    let .Some(reply) = res2_get(t, path, "getting SSH key.", mut r) else { return }
+    if out == "json" {
+        res2_emit_raw(reply, jq, mut r)
+        return
+    }
+    let .Some(doc) = reply_json(reply) else { r.fail("getting SSH key.: invalid JSON response"); return }
+    r.writeln(res2_j_text(doc, "key"))
+}
+
+fn res2_ssh_replaced_id(t: Target, key: str, mut r: CmdResult) -> Option<u64> needs { http.Client } {
+    if !res2_ssh_key_valid(key.clone()) {
+        r.fail("failed to parse SSH public key.: ssh: no key found")
+        return .None
+    }
+    let .Some(lreply) = res2_get(t, "/user/keys", "failed to list existing SSH keys.", mut r) else { return .None }
+    let .Some(ldoc) = reply_json(lreply) else { r.fail("failed to list existing SSH keys.: invalid JSON response"); return .None }
+    let items = res2_json_array(ldoc)
+    let found_id: u64 = 0
+    let found_title = ""
+    for it in items {
+        if res2_ssh_same_key(res2_j_text(it.clone(), "key"), key.clone()) {
+            found_id = parse_u64(res2_j_num_text(it.clone(), "id")) ?? 0
+            found_title = res2_j_text(it, "title")
+            break
+        }
+    }
+    if found_id == 0 { return .Some(0) }
+    let dpath = "/user/keys/$found_id"
+    let .Some(dreply) = res2_delete(t, dpath, "failed to delete existing SSH key with ID $found_id.", mut r) else { return .None }
+    let _ = dreply
+    r.writeln("Deleted existing SSH key \"$found_title\" (ID $found_id) with the same fingerprint.")
+    .Some(found_id)
+}
+
+fn res2_ssh_add(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = [val("repo", 'R'), val("title", 't'), val("usage-type", 'u'), val("expires-at", 'e'), sw("replace", 0), val("key", 0)]
+    let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write("USAGE\n  glab ssh-key add [key-file] [flags]\n\nFLAGS\n  -e --expires-at  The expiration date of the SSH key. Uses ISO 8601 format: YYYY-MM-DDTHH:MM:SSZ.\n  -h --help        Show help for this command.\n  --key            The SSH public key text.\n  --replace        Delete an existing key with the same fingerprint before adding this one.\n  -R --repo        Select another repository.\n  -t --title       New SSH key's title.\n  -u --usage-type  Usage scope for the key: auth, signing or auth_and_signing. (auth_and_signing)\n")
+        return
+    }
+    if !res2_need_args_max(p, 1, mut r) { return }
+    if !p.has("title") {
+        r.fail("required flag(s) \"title\" not set")
+        return
+    }
+    let title = p.value("title", "")
+    let usage = p.value("usage-type", "auth_and_signing")
+    if usage != "auth" && usage != "signing" && usage != "auth_and_signing" {
+        r.fail("invalid argument \"$usage\" for \"-u, --usage-type\" flag: must be one of [auth signing auth_and_signing]")
+        return
+    }
+    let has_expiry = p.has("expires-at")
+    let expiry_date = ""
+    if has_expiry {
+        let ev = p.value("expires-at", "")
+        match res2_parse_ssh_expiry(ev.clone()) {
+            .Some(d) => expiry_date = d,
+            .None => {
+                r.fail("invalid --expires-at value \"$ev\": parsing time \"$ev\" as \"2006-01-02T15:04:05Z07:00\": cannot parse \"$ev\"")
+                return
+            },
+        }
+    }
+    let key = ""
+    if p.has("key") {
+        key = p.value("key", "")
+    } else {
+        let .Some(v) = res2_key_arg_or_stdin(p, mut r) else { return }
+        key = v
+    }
+    let replaced_id: u64 = 0
+    if p.bool_of("replace") {
+        let t = target_for(cfg, p.value("repo", ""), "")
+        let .Some(rid) = res2_ssh_replaced_id(t, key.clone(), mut r) else { return }
+        replaced_id = rid
+    }
+    let t = target_for(cfg, p.value("repo", ""), "")
+    let pairs: Vec<(str, J)> = []
+    pairs.push(("title", .Str(title)))
+    pairs.push(("key", .Str(key)))
+    pairs.push(("usage_type", .Str(usage)))
+    if has_expiry { pairs.push(("expires_at", .Str(expiry_date))) }
+    let what = if replaced_id != 0 { "failed to add new SSH public key. The existing key with ID $replaced_id was already deleted." } else { "failed to add new SSH public key." }
+    let .Some(reply) = res2_post(t, "/user/keys", pairs_json(pairs), what.clone(), mut r) else { return }
+    let _ = reply
+    r.write("New SSH public key added to your account.\n\n")
+}
+
+fn res2_ssh_delete(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = [val("repo", 'R'), val("page", 'p'), val("per-page", 'P')]
+    let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write("USAGE\n  glab ssh-key delete [<key-id>] [flags]\n\nFLAGS\n  -h --help      Show help for this command.\n  -p --page      Page number. (1)\n  -P --per-page  Number of items to list per page. (30)\n  -R --repo      Select another repository.\n")
+        return
+    }
+    let .Some((t, key_id, path)) = res2_ssh_key_target(cfg, p, mut r) else { return }
+    let _ = key_id
+    let .Some(reply) = res2_delete(t, path, "deleting SSH key.", mut r) else { return }
+    let _ = reply
+    r.write("SSH key deleted.\n\n")
+}
+
+fn res2_run_ssh_key(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 || words[0] == "--help" || words[0] == "-h" || words[0] == "help" {
+        r.write(RES2_SSH_KEY_HELP)
+        return
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    if sub == "list" || sub == "ls" { res2_ssh_list(args, cfg, mut r); return }
+    if sub == "get" || sub == "view" { res2_ssh_get(args, cfg, mut r); return }
+    if sub == "add" || sub == "create" || sub == "new" { res2_ssh_add(args, cfg, mut r); return }
+    if sub == "delete" || sub == "rm" || sub == "del" { res2_ssh_delete(args, cfg, mut r); return }
+    r.fail("unknown command \"$sub\" for \"glab ssh-key\"")
+}
+
+pub fn run_ssh_key(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    res2_run_ssh_key(words, cfg, mut r)
+    r.clone()
+}

@@ -61,9 +61,6 @@ fn exp_j_text(v: J) -> str {
     }
 }
 
-fn exp_j_text_at(v: J, key: str) -> str {
-    exp_j_text(j_get(v, key))
-}
 
 fn exp_j_bool_at(v: J, key: str) -> bool {
     match j_get(v, key) {
@@ -107,6 +104,28 @@ fn exp_validate_output(mut r: CmdResult, output: str, filter: str) -> bool {
     true
 }
 
+fn exp_out_filter(p: Parsed, mut r: CmdResult) -> Option<(str, str)> {
+    let output = p.value("output", "text")
+    let filter = p.value("jq", "")
+    if !exp_validate_output(mut r, output.clone(), filter.clone()) { return .None }
+    .Some((output, filter))
+}
+
+fn exp_has_help(words: [str]) -> bool {
+    for w in words {
+        if w == "-h" || w == "--help" { return true }
+    }
+    false
+}
+
+fn exp_require_force(p: Parsed, mut r: CmdResult) -> bool {
+    if !p.bool_of("force") {
+        r.fail("--force required when not running interactively")
+        return false
+    }
+    true
+}
+
 fn exp_bool_default(p: Parsed, name: str, fallback: bool) -> bool {
     if p.has(name) { p.bool_of(name) } else { fallback }
 }
@@ -119,21 +138,19 @@ fn exp_read_stdin() -> str needs { std.sys.Stdio } {
     b.to_str() ?? ""
 }
 
-fn exp_join_json(v: J, key: str) -> str {
-    match j_get(v, key) {
-        .Str(s) => s.clone(),
-        .Arr(xs) => {
-            let parts: Vec<str> = []
-            for x in xs {
-                match x {
-                    .Str(s) => parts.push(s.clone()),
-                    _ => (),
-                }
-            }
-            std.text.join(parts, ",")
-        },
-        _ => "",
+fn exp_join_strings(xs: Vec<J>, sep: str) -> str {
+    let parts: Vec<str> = []
+    for x in xs {
+        if x is .Str(s) { parts.push(s.clone()) }
     }
+    std.text.join(parts, sep)
+}
+
+fn exp_join_json(v: J, key: str) -> str {
+    let field = j_get(v, key)
+    if field is .Str(s) { return s.clone() }
+    if field is .Arr(xs) { return exp_join_strings(xs, ",") }
+    "".clone()
 }
 
 fn exp_claim_str(claims: J, key: str) -> str {
@@ -526,46 +543,31 @@ fn exp_glql_parse_yaml_lines(text: str, mut keys: Vec<str>, mut vals: Vec<str>) 
     }
 }
 
-fn exp_analytics_query(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let specs: [FlagSpec] = [sw("help", 'h'), val("repo", 'R'), val("group", 'g'), val("mode", 0), val("fields", 0), val("dimensions", 0), val("metrics", 0), val("sort", 0), val("limit", 0), val("output", 'F'), val("jq", 0)]
-    let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
-    if p.help() { return exp_analytics_query_help(mut r) }
-    if p.has("group") && p.has("repo") {
-        r.fail("if any flags in the group [group repo] are set none of the others can be")
-        return r.clone()
-    }
-    if p.rest.len() != 1 {
-        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
-        return r.clone()
-    }
-    let output = p.value("output", "text")
-    let filter = p.value("jq", "")
-    if !exp_validate_output(mut r, output, filter) { return r.clone() }
+fn exp_trim_period(s: str) -> str {
+    if s.ends_with(".") { s[0..s.len() - 1].clone() } else { s.clone() }
+}
+
+fn exp_analytics_limit(p: Parsed, mut r: CmdResult) -> Option<(bool, u64)> {
     let limit_set = p.has("limit")
     let limit: u64 = 0
     if limit_set {
         let raw_limit = p.value("limit", "")
-        let pv = parse_i64(raw_limit)
+        let pv = parse_i64(raw_limit.clone())
         if pv is .None {
             r.fail("invalid argument \"$raw_limit\" for \"--limit\" flag: strconv.ParseInt: parsing \"$raw_limit\": invalid syntax")
-            return r.clone()
+            return .None
         }
-        let .Some(n) = pv else { return r.clone() }
+        let .Some(n) = pv else { return .None }
         if n < 1 || n > 100 {
             r.fail("invalid --limit $n: use a number from 1 to 100")
-            return r.clone()
+            return .None
         }
         limit = n.to_u64()
     }
-    let arg = p.rest[0].clone()
-    let raw_text = if arg == "-" { exp_read_stdin() } else { arg.clone() }
-    let text = replace_all(raw_text.trim().clone(), "\r\n", "\n")
-    if text.len() == 0 {
-        r.fail("a GLQL query is required: pass it as an argument, or on standard input with -")
-        return r.clone()
-    }
-    let keys: Vec<str> = []
-    let vals: Vec<str> = []
+    .Some((limit_set, limit))
+}
+
+fn exp_glql_parse_text(text: str, mut keys: Vec<str>, mut vals: Vec<str>) {
     if text.starts_with("---\n") {
         let rest = text[4..text.len()].clone()
         let marker = rest.find("\n---\n") ?? rest.len()
@@ -577,7 +579,6 @@ fn exp_analytics_query(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult
         }
     }
     if keys.len() == 0 || !exp_glql_has(keys, "query") {
-        // A YAML block (query plus options) or a bare query.
         let stripped = text.trim().clone()
         let has_query_key = stripped.contains("\nquery:") || stripped.starts_with("query:")
         if has_query_key {
@@ -586,30 +587,38 @@ fn exp_analytics_query(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult
             exp_glql_put(mut keys, mut vals, "query", stripped)
         }
     }
-    // Flags override block options.
+}
+
+fn exp_glql_apply_flags(p: Parsed, limit_set: bool, limit: u64, mut keys: Vec<str>, mut vals: Vec<str>) {
     for opt in ["mode", "fields", "dimensions", "metrics", "sort"] {
         if p.has(opt) { exp_glql_put(mut keys, mut vals, opt.clone(), p.value(opt.clone(), "")) }
     }
     if limit_set { exp_glql_put(mut keys, mut vals, "limit", "${limit}") }
-    if !exp_glql_has(keys, "mode") && (p.has("dimensions") || p.has("metrics")) {
+    if !exp_glql_has(keys.clone(), "mode") && (p.has("dimensions") || p.has("metrics")) {
         exp_glql_put(mut keys, mut vals, "mode", "analytics")
     }
-    let block_scoped = exp_glql_has(keys, "project") || exp_glql_has(keys, "group")
-    if !block_scoped {
-        let group = p.value("group", "")
-        if group != "" {
-            exp_glql_put(mut keys, mut vals, "group", group)
-        } else {
-            let repo_opt = resolve_repo(cfg, p.value("repo", ""))
-            if repo_opt is .Some(rr) {
-                exp_glql_put(mut keys, mut vals, "project", rr.full.clone())
-            } else if p.has("repo") {
-                r.fail("could not resolve repository from --repo")
-                return r.clone()
-            }
-        }
+}
+
+fn exp_glql_apply_scope(cfg: Config, p: Parsed, mut keys: Vec<str>, mut vals: Vec<str>, mut r: CmdResult) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if exp_glql_has(keys.clone(), "project") || exp_glql_has(keys.clone(), "group") { return true }
+    let group = p.value("group", "")
+    if group != "" {
+        exp_glql_put(mut keys, mut vals, "group", group)
+        return true
     }
-    // Serialize the GLQL block as YAML with sorted keys, keeping values paired.
+    let repo_opt = resolve_repo(cfg, p.value("repo", ""))
+    if repo_opt is .Some(rr) {
+        exp_glql_put(mut keys, mut vals, "project", rr.full.clone())
+        return true
+    }
+    if p.has("repo") {
+        r.fail("could not resolve repository from --repo")
+        return false
+    }
+    true
+}
+
+fn exp_glql_serialize(keys: Vec<str>, vals: Vec<str>) -> str {
     let ordered: Vec<str> = []
     for k in keys { ordered.push(k.clone()) }
     ordered.sort_by({ (a: str, b: str) -> std.Ordering => std.bytes.cmp(a, b) })
@@ -622,35 +631,37 @@ fn exp_analytics_query(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult
             yaml.push("${k}: ${exp_yaml_scalar(v)}\n")
         }
     }
-    let t = target_for(cfg, p.value("repo", ""), "")
-    let payload = exp_json_str(exp_obj([("glql_yaml", .Str(yaml))]))
-    let .Some(reply) = exp_req(t, "POST", "glql", Body.Json { data: payload }, [], mut r) else { return r.clone() }
+    yaml
+}
+
+fn exp_glql_check_reply(reply: Reply, mut r: CmdResult) -> Option<J> {
     if reply.status == 404 {
         r.fail("the GLQL API is not available on this GitLab instance. It needs GitLab 18.7 or later")
-        return r.clone()
+        return .None
     }
     if !status_ok(reply) {
         let msg = error_message(reply)
         let base = if msg != "" { msg } else { "GLQL query failed: HTTP ${reply.status}" }
-        let clean = if base.ends_with(".") { base[0..base.len() - 1].clone() } else { base.clone() }
-        r.fail("GLQL query failed: $clean")
-        return r.clone()
+        r.fail("GLQL query failed: ${exp_trim_period(base)}")
+        return .None
     }
     let parsed: Option<J> = try { .Some(parse_json(reply.body.view_of(), false)?) } catch { BadJson { .. } => .None }
-    let .Some(root) = parsed else { r.fail("reading the GLQL response: invalid JSON"); return r.clone() }
+    let .Some(root) = parsed else { r.fail("reading the GLQL response: invalid JSON"); return .None }
     let api_err = j_str(root, "error")
     if api_err != "" {
-        let clean = if api_err.ends_with(".") { api_err[0..api_err.len() - 1].clone() } else { api_err.clone() }
-        r.fail("GLQL query failed: $clean")
-        return r.clone()
+        r.fail("GLQL query failed: ${exp_trim_period(api_err)}")
+        return .None
     }
-    if output == "json" { return exp_emit_raw(mut r, reply.body.view_of(), filter) }
+    .Some(root)
+}
+
+fn exp_glql_print_rows(root: J, mut r: CmdResult) {
     let fields = j_arr(root, "fields")
     let data = j_get(root, "data")
     let nodes = j_arr(data, "nodes")
     if nodes.len() == 0 {
         r.writeln("No results.")
-        return r.clone()
+        return
     }
     let header: Vec<str> = []
     let field_keys: Vec<str> = []
@@ -664,6 +675,41 @@ fn exp_analytics_query(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult
         for k in field_keys { row.push(exp_j_text(j_get(node, k.clone()))) }
         r.writeln(std.text.join(row, "\t"))
     }
+}
+
+fn exp_analytics_query(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [sw("help", 'h'), val("repo", 'R'), val("group", 'g'), val("mode", 0), val("fields", 0), val("dimensions", 0), val("metrics", 0), val("sort", 0), val("limit", 0), val("output", 'F'), val("jq", 0)]
+    let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
+    if p.help() { return exp_analytics_query_help(mut r) }
+    if p.has("group") && p.has("repo") {
+        r.fail("if any flags in the group [group repo] are set none of the others can be")
+        return r.clone()
+    }
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return r.clone()
+    }
+    let .Some((output, filter)) = exp_out_filter(p, mut r) else { return r.clone() }
+    let .Some((limit_set, limit)) = exp_analytics_limit(p, mut r) else { return r.clone() }
+    let arg = p.rest[0].clone()
+    let raw_text = if arg == "-" { exp_read_stdin() } else { arg.clone() }
+    let text = replace_all(raw_text.trim().clone(), "\r\n", "\n")
+    if text.len() == 0 {
+        r.fail("a GLQL query is required: pass it as an argument, or on standard input with -")
+        return r.clone()
+    }
+    let keys: Vec<str> = []
+    let vals: Vec<str> = []
+    exp_glql_parse_text(text, mut keys, mut vals)
+    exp_glql_apply_flags(p, limit_set, limit, mut keys, mut vals)
+    if !exp_glql_apply_scope(cfg, p, mut keys, mut vals, mut r) { return r.clone() }
+    let yaml = exp_glql_serialize(keys, vals)
+    let t = target_for(cfg, p.value("repo", ""), "")
+    let payload = exp_json_str(exp_obj([("glql_yaml", .Str(yaml))]))
+    let .Some(reply) = exp_req(t, "POST", "glql", Body.Json { data: payload }, [], mut r) else { return r.clone() }
+    let .Some(root) = exp_glql_check_reply(reply, mut r) else { return r.clone() }
+    if output == "json" { return exp_emit_raw(mut r, reply.body.view_of(), filter) }
+    exp_glql_print_rows(root, mut r)
     r.clone()
 }
 
@@ -822,6 +868,53 @@ fn exp_url_scheme_host(u: str) -> Option<(str, str)> {
     .Some((scheme, host))
 }
 
+fn exp_dur_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+fn exp_dur_unit(d: [u8], i: u64) -> Option<(i64, u64)> {
+    if d[i] == 'n' && i + 1 < d.len() && d[i + 1] == 's' { return .Some((1, i + 2)) }
+    if d[i] == 'u' && i + 1 < d.len() && d[i + 1] == 's' { return .Some((1000, i + 2)) }
+    if d[i] == 'm' && i + 1 < d.len() && d[i + 1] == 's' { return .Some((1_000_000, i + 2)) }
+    if d[i] == 's' { return .Some((1_000_000_000, i + 1)) }
+    if d[i] == 'm' { return .Some((60_000_000_000, i + 1)) }
+    if d[i] == 'h' { return .Some((3_600_000_000_000, i + 1)) }
+    .None
+}
+
+fn exp_dur_component(s: str, d: [u8], start: u64) -> Option<(i64, u64)> {
+    let i = start
+    let neg = false
+    if d[i] == '-' || d[i] == '+' {
+        neg = d[i] == '-'
+        i += 1
+    }
+    let num_start = i
+    while i < d.len() && exp_dur_digit(d[i]) { i += 1 }
+    if i == num_start { return .None }
+    let num = parse_i64(s[num_start..i].clone()) ?? return .None
+    let frac: i64 = 0
+    let frac_scale: i64 = 1
+    if i < d.len() && d[i] == '.' {
+        i += 1
+        let fstart = i
+        while i < d.len() && exp_dur_digit(d[i]) {
+            if frac_scale < 1_000_000_000 {
+                frac = frac * 10 + (d[i] - '0').to_i64()
+                frac_scale = frac_scale * 10
+            }
+            i += 1
+        }
+        if i == fstart { return .None }
+    }
+    if i >= d.len() { return .None }
+    let .Some((factor, next_i)) = exp_dur_unit(d, i) else { return .None }
+    let part = num * factor
+    let fpart = (frac * factor) / frac_scale
+    let signed = if neg { 0 - (part + fpart) } else { part + fpart }
+    .Some((signed, next_i))
+}
+
 fn exp_ac_duration_ns(s: str) -> Option<i64> {
     if s.len() == 0 { return .None }
     let d: [u8] = s
@@ -829,47 +922,10 @@ fn exp_ac_duration_ns(s: str) -> Option<i64> {
     let total: i64 = 0
     let any = false
     while i < d.len() {
-        let start = i
-        let neg = false
-        if d[i] == '-' || d[i] == '+' {
-            neg = d[i] == '-'
-            i += 1
-        }
-        let num_start = i
-        while i < d.len() && d[i] >= '0' && d[i] <= '9' { i += 1 }
-        if i == num_start { return .None }
-        let num = parse_i64(s[num_start..i].clone()) ?? return .None
-        // Optional fraction.
-        let frac: i64 = 0
-        let frac_scale: i64 = 1
-        if i < d.len() && d[i] == '.' {
-            i += 1
-            let fstart = i
-            while i < d.len() && d[i] >= '0' && d[i] <= '9' {
-                if frac_scale < 1_000_000_000 {
-                    frac = frac * 10 + (d[i] - '0').to_i64()
-                    frac_scale = frac_scale * 10
-                }
-                i += 1
-            }
-            if i == fstart { return .None }
-        }
-        if i >= d.len() { return .None }
-        let unit = ""
-        let factor: i64 = 0
-        if d[i] == 'n' && i + 1 < d.len() && d[i + 1] == 's' { unit = "ns"; factor = 1; i += 2 }
-        else if d[i] == 'u' && i + 1 < d.len() && d[i + 1] == 's' { unit = "us"; factor = 1000; i += 2 }
-        else if d[i] == 'm' && i + 1 < d.len() && d[i + 1] == 's' { unit = "ms"; factor = 1_000_000; i += 2 }
-        else if d[i] == 's' { unit = "s"; factor = 1_000_000_000; i += 1 }
-        else if d[i] == 'm' { unit = "m"; factor = 60_000_000_000; i += 1 }
-        else if d[i] == 'h' { unit = "h"; factor = 3_600_000_000_000; i += 1 }
-        else { return .None }
-        let _ = unit
-        let part = num * factor
-        let fpart = (frac * factor) / frac_scale
-        let signed = if neg { 0 - (part + fpart) } else { part + fpart }
+        let .Some((signed, next_i)) = exp_dur_component(s.clone(), d, i) else { return .None }
         total += signed
         any = true
+        i = next_i
     }
     if !any { return .None }
     .Some(total)
@@ -954,16 +1010,19 @@ fn exp_ac_result_from_reply(reply: Reply, prefix: str, mut r: CmdResult) -> Opti
     .Some(res)
 }
 
+fn exp_ac_output_host(p: Parsed, mut r: CmdResult) -> Option<(str, str, str)> {
+    let .Some((output, filter)) = exp_out_filter(p, mut r) else { return .None }
+    let hostname = p.value("hostname", "")
+    if !exp_hostname_ok(hostname.clone()) { r.fail("error parsing --hostname: invalid hostname"); return .None }
+    .Some((output, filter, hostname))
+}
+
 fn exp_ac_status(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let specs: [FlagSpec] = [sw("help", 'h'), val("hostname", 0), val("output", 'F'), val("jq", 0)]
     let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
     if p.help() { return exp_ac_status_help(mut r) }
     if p.rest.len() != 0 { r.fail("accepts 0 arg(s), received ${p.rest.len()}"); return r.clone() }
-    let output = p.value("output", "text")
-    let filter = p.value("jq", "")
-    if !exp_validate_output(mut r, output, filter) { return r.clone() }
-    let hostname = p.value("hostname", "")
-    if !exp_hostname_ok(hostname) { r.fail("error parsing --hostname: invalid hostname"); return r.clone() }
+    let .Some((output, filter, hostname)) = exp_ac_output_host(p, mut r) else { return r.clone() }
     let t = target_for(cfg, "", hostname.clone())
     let .Some(reply) = exp_ac_exchange(t, 0, [], mut r) else { return r.clone() }
     if reply.status == 404 {
@@ -988,43 +1047,135 @@ fn exp_ac_status(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs
     r.clone()
 }
 
-fn exp_ac_get_token(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let specs: [FlagSpec] = [sw("help", 'h'), val("hostname", 0), val("duration", 0), sw("require-build-attribution", 0), val("output", 'F'), val("jq", 0)]
-    let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
-    if p.help() { return exp_ac_gettoken_help(mut r) }
-    if p.rest.len() != 0 { r.fail("accepts 0 arg(s), received ${p.rest.len()}"); return r.clone() }
-    let output = p.value("output", "text")
-    let filter = p.value("jq", "")
-    if !exp_validate_output(mut r, output, filter) { return r.clone() }
-    let hostname = p.value("hostname", "")
-    if !exp_hostname_ok(hostname) { r.fail("error parsing --hostname: invalid hostname"); return r.clone() }
+fn exp_ac_duration_arg(p: Parsed, mut r: CmdResult) -> Option<(i64, bool)> {
     let duration_ns: i64 = 900_000_000_000
     let duration_changed = p.has("duration")
     if duration_changed {
         let raw_d = p.value("duration", "")
-        let parsed_ns = exp_ac_duration_ns(raw_d)
+        let parsed_ns = exp_ac_duration_ns(raw_d.clone())
         if parsed_ns is .None {
             r.fail("error parsing --duration: time: invalid duration \"$raw_d\"")
-            return r.clone()
+            return .None
         }
-        let .Some(ns) = parsed_ns else { return r.clone() }
+        let .Some(ns) = parsed_ns else { return .None }
         if ns < 1_000_000_000 || ns > 43_200_000_000_000 {
             r.fail("error parsing --duration: duration must be between 1s and 12h0m0s")
-            return r.clone()
+            return .None
         }
         duration_ns = ns
     }
+    .Some((duration_ns, duration_changed))
+}
+
+fn exp_ac_require_attr_arg(p: Parsed, mut r: CmdResult) -> Option<bool> needs { std.sys.Env } {
     let require_attr = p.bool_of("require-build-attribution")
     let env_req = env_text("ARTIFACT_CENTRAL_REQUIRE_BUILD_ATTRIBUTION")
     if env_req != "" {
         let low = ascii_lower(env_req.clone())
         if low == "true" { require_attr = true }
-        else if low == "false" { require_attr = require_attr }
-        else {
+        else if low != "false" {
             r.fail("invalid value for ARTIFACT_CENTRAL_REQUIRE_BUILD_ATTRIBUTION: \"$env_req\" (must be true or false)")
-            return r.clone()
+            return .None
         }
     }
+    .Some(require_attr)
+}
+
+fn exp_ac_try_env_token(ac_token: str, t: Target, host: str, ci_server: str, require_attr: bool, mut r: CmdResult) -> Option<exp_AcResult> {
+    if ac_token == "" { return .None }
+    let ci_ok = ci_server != "" && ascii_lower(exp_url_host(ci_server.clone())) == ascii_lower(host.clone())
+    if !ci_ok {
+        r.errln("! ARTIFACT_CENTRAL_TOKEN is not used: it applies only to the CI_SERVER_URL instance (this exchange goes to ${t.api_base(false)}/).")
+        return .None
+    }
+    let env_res = exp_ac_env_token(ac_token)
+    let .Some(er) = env_res else {
+        r.errln("! ARTIFACT_CENTRAL_TOKEN is not a usable token.")
+        return .None
+    }
+    if require_attr && !er.build_attribution {
+        r.errln("! ARTIFACT_CENTRAL_TOKEN carries no build attribution.")
+        return .None
+    }
+    .Some(er)
+}
+
+fn exp_ac_use_secs(duration_changed: bool, duration_ns: i64, ci_job_timeout: str) -> i64 {
+    if duration_changed { return (duration_ns + 500_000_000) / 1_000_000_000 }
+    if ci_job_timeout != "" {
+        let n = parse_i64(ci_job_timeout) ?? 900
+        if n < 1 { return 1 }
+        if n > 43200 { return 43200 }
+        return n
+    }
+    900
+}
+
+fn exp_ac_exchange_reply(t: Target, use_secs: i64, extra: Vec<(str, str)>, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    let reply_opt = exp_ac_exchange(t, use_secs, extra, mut r)
+    if reply_opt is .None { return .None }
+    let .Some(reply) = reply_opt else { return .None }
+    .Some(reply)
+}
+
+fn exp_ac_token_success(reply: Reply, mut r: CmdResult) -> (bool, Option<exp_AcResult>) {
+    let .Some(res) = exp_ac_result_from_reply(reply, "failed to get Artifact Central token", mut r) else { return (false, .None) }
+    (true, .Some(res))
+}
+
+fn exp_ac_try_id_token(id_token: str, host: str, ci_server: str, require_attr: bool, duration_changed: bool, duration_ns: i64, ci_job_timeout: str, bare: Target, mut r: CmdResult) -> (bool, Option<exp_AcResult>) needs { http.Client } {
+    if id_token == "" || ci_server == "" || ascii_lower(exp_url_host(ci_server.clone())) != ascii_lower(host.clone()) {
+        return (true, .None)
+    }
+    let use_secs = exp_ac_use_secs(duration_changed, duration_ns, ci_job_timeout)
+    let .Some(reply) = exp_ac_exchange_reply(bare, use_secs, [("Authorization", "Bearer ${id_token}")], mut r) else { return (false, .None) }
+    if status_ok(reply) { return exp_ac_token_success(reply, mut r) }
+    if require_attr {
+        let em = error_message(reply)
+        let base = if em != "" { em } else { "HTTP ${reply.status}" }
+        r.fail("failed to get Artifact Central token: ARTIFACT_CENTRAL_ID_TOKEN exchange failed: $base")
+        return (false, .None)
+    }
+    r.errln("! ID token exchange failed. Using CI_JOB_TOKEN: the token has no build attribution.")
+    (true, .None)
+}
+
+fn exp_ac_try_job_token(ci_job_token: str, duration_changed: bool, duration_ns: i64, ci_job_timeout: str, bare: Target, mut r: CmdResult) -> (bool, Option<exp_AcResult>) needs { http.Client } {
+    if ci_job_token == "" { return (true, .None) }
+    let use_secs = exp_ac_use_secs(duration_changed, duration_ns, ci_job_timeout)
+    let .Some(reply) = exp_ac_exchange_reply(bare, use_secs, [("JOB-TOKEN", ci_job_token.clone())], mut r) else { return (false, .None) }
+    if status_ok(reply) { return exp_ac_token_success(reply, mut r) }
+    let em = error_message(reply)
+    let base = if em != "" { em } else { "HTTP ${reply.status}" }
+    r.fail("failed to get Artifact Central token: $base")
+    (false, .None)
+}
+
+fn exp_ac_try_default_token(t: Target, require_attr: bool, duration_ns: i64, mut r: CmdResult) -> (bool, Option<exp_AcResult>) needs { http.Client } {
+    let use_secs: i64 = (duration_ns + 500_000_000) / 1_000_000_000
+    let .Some(reply) = exp_ac_exchange_reply(t, use_secs, [], mut r) else { return (false, .None) }
+    if reply.status == 404 {
+        r.fail("failed to get Artifact Central token: token exchange is not available on this instance (requires GitLab EE 19.4 or later): 404 Not Found")
+        return (false, .None)
+    }
+    let (ok, res_opt) = exp_ac_token_success(reply, mut r)
+    if !ok { return (false, .None) }
+    let .Some(res) = res_opt else { return (false, .None) }
+    if require_attr && !res.build_attribution {
+        r.fail("failed to get Artifact Central token: the exchanged token carries no build attribution")
+        return (false, .None)
+    }
+    (true, .Some(res))
+}
+
+fn exp_ac_get_token(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [sw("help", 'h'), val("hostname", 0), val("duration", 0), sw("require-build-attribution", 0), val("output", 'F'), val("jq", 0)]
+    let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
+    if p.help() { return exp_ac_gettoken_help(mut r) }
+    if p.rest.len() != 0 { r.fail("accepts 0 arg(s), received ${p.rest.len()}"); return r.clone() }
+    let .Some((output, filter, hostname)) = exp_ac_output_host(p, mut r) else { return r.clone() }
+    let .Some((duration_ns, duration_changed)) = exp_ac_duration_arg(p, mut r) else { return r.clone() }
+    let .Some(require_attr) = exp_ac_require_attr_arg(p, mut r) else { return r.clone() }
     let ac_token = env_text("ARTIFACT_CENTRAL_TOKEN")
     let id_token = env_text("ARTIFACT_CENTRAL_ID_TOKEN")
     let ci_server = env_text("CI_SERVER_URL")
@@ -1034,60 +1185,15 @@ fn exp_ac_get_token(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult ne
     if host == "" && (ac_token != "" || id_token != "") && ci_server != "" {
         host = exp_url_host(ci_server.clone())
     }
-    let ci_host = exp_url_host(ci_server.clone())
     let t = target_for(cfg, "", host.clone())
     let bare = t.clone()
     bare.token = ""
     bare.bearer = false
-    let result: Option<exp_AcResult> = .None
-    // 1. ARTIFACT_CENTRAL_TOKEN (only applies to the CI_SERVER_URL instance)
-    if ac_token != "" {
-        let ci_ok = ci_server != "" && ascii_lower(exp_url_host(ci_server.clone())) == ascii_lower(host.clone())
-        if !ci_ok {
-            let dest = t.api_base(false)
-            r.errln("! ARTIFACT_CENTRAL_TOKEN is not used: it applies only to the CI_SERVER_URL instance (this exchange goes to ${dest}/).")
-        } else {
-            let env_res = exp_ac_env_token(ac_token)
-            if env_res is .None {
-                r.errln("! ARTIFACT_CENTRAL_TOKEN is not a usable token.")
-            } else {
-                let .Some(er) = env_res else { return r.clone() }
-                if require_attr && !er.build_attribution {
-                    r.errln("! ARTIFACT_CENTRAL_TOKEN carries no build attribution.")
-                } else {
-                    result = .Some(er)
-                }
-            }
-        }
-    }
-    // 2. ARTIFACT_CENTRAL_ID_TOKEN
-    let id_failed = false
-    if result is .None && id_token != "" && ci_server != "" && ascii_lower(exp_url_host(ci_server.clone())) == ascii_lower(host.clone()) {
-        let job_secs: i64 = 900
-        let use_secs: i64 = if duration_changed { (duration_ns + 500_000_000) / 1_000_000_000 } else {
-            if ci_job_timeout != "" {
-                let n = parse_i64(ci_job_timeout) ?? 900
-                if n < 1 { 1 } else if n > 43200 { 43200 } else { n }
-            } else { job_secs }
-        }
-        let reply_opt = exp_ac_exchange(bare, use_secs, [("Authorization", "Bearer ${id_token}")], mut r)
-        if reply_opt is .None {
-            // transport error already reported; stop
-            return r.clone()
-        }
-        let .Some(reply) = reply_opt else { return r.clone() }
-        if status_ok(reply) {
-            let .Some(res) = exp_ac_result_from_reply(reply, "failed to get Artifact Central token", mut r) else { return r.clone() }
-            result = .Some(res)
-        } else if require_attr {
-            let em = error_message(reply)
-            let base = if em != "" { em } else { "HTTP ${reply.status}" }
-            r.fail("failed to get Artifact Central token: ARTIFACT_CENTRAL_ID_TOKEN exchange failed: $base")
-            return r.clone()
-        } else {
-            id_failed = true
-            r.errln("! ID token exchange failed. Using CI_JOB_TOKEN: the token has no build attribution.")
-        }
+    let result: Option<exp_AcResult> = exp_ac_try_env_token(ac_token, t, host.clone(), ci_server.clone(), require_attr, mut r)
+    if result is .None {
+        let (ok, id_res) = exp_ac_try_id_token(id_token.clone(), host.clone(), ci_server.clone(), require_attr, duration_changed, duration_ns, ci_job_timeout.clone(), bare, mut r)
+        if !ok { return r.clone() }
+        result = id_res
     }
     if result is .None && require_attr {
         if id_token == "" {
@@ -1097,44 +1203,15 @@ fn exp_ac_get_token(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult ne
         }
         return r.clone()
     }
-    // 3. CI_JOB_TOKEN fallback
-    if result is .None && ci_job_token != "" {
-        let use_secs: i64 = if duration_changed { (duration_ns + 500_000_000) / 1_000_000_000 } else {
-            if ci_job_timeout != "" {
-                let n = parse_i64(ci_job_timeout) ?? 900
-                if n < 1 { 1 } else if n > 43200 { 43200 } else { n }
-            } else { 900 }
-        }
-        let reply_opt = exp_ac_exchange(bare, use_secs, [("JOB-TOKEN", ci_job_token.clone())], mut r)
-        if reply_opt is .None { return r.clone() }
-        let .Some(reply) = reply_opt else { return r.clone() }
-        if status_ok(reply) {
-            let .Some(res) = exp_ac_result_from_reply(reply, "failed to get Artifact Central token", mut r) else { return r.clone() }
-            result = .Some(res)
-        } else {
-            let em = error_message(reply)
-            let base = if em != "" { em } else { "HTTP ${reply.status}" }
-            r.fail("failed to get Artifact Central token: $base")
-            return r.clone()
-        }
-    }
-    let _ = id_failed
-    // 4. Regular token exchange with configured credentials.
     if result is .None {
-        let use_secs: i64 = (duration_ns + 500_000_000) / 1_000_000_000
-        let reply_opt = exp_ac_exchange(t, use_secs, [], mut r)
-        if reply_opt is .None { return r.clone() }
-        let .Some(reply) = reply_opt else { return r.clone() }
-        if reply.status == 404 {
-            r.fail("failed to get Artifact Central token: token exchange is not available on this instance (requires GitLab EE 19.4 or later): 404 Not Found")
-            return r.clone()
-        }
-        let .Some(res) = exp_ac_result_from_reply(reply, "failed to get Artifact Central token", mut r) else { return r.clone() }
-        if require_attr && !res.build_attribution {
-            r.fail("failed to get Artifact Central token: the exchanged token carries no build attribution")
-            return r.clone()
-        }
-        result = .Some(res)
+        let (ok, job_res) = exp_ac_try_job_token(ci_job_token.clone(), duration_changed, duration_ns, ci_job_timeout.clone(), bare, mut r)
+        if !ok { return r.clone() }
+        result = job_res
+    }
+    if result is .None {
+        let (ok, def_res) = exp_ac_try_default_token(t, require_attr, duration_ns, mut r)
+        if !ok { return r.clone() }
+        result = def_res
     }
     let .Some(res) = result else { r.fail("failed to get Artifact Central token"); return r.clone() }
     if output == "json" {
@@ -1553,14 +1630,27 @@ fn exp_cluster_graph_help(mut r: CmdResult) -> CmdResult {
     r.clone()
 }
 
+fn exp_cluster_created_text(created_j: J, now_opt: Option<i64>) -> str {
+    let created_raw = exp_j_text(created_j)
+    let created_secs = exp_rfc_secs(created_raw.clone())
+    match now_opt {
+        .Some(now_v) => match created_secs {
+            .Some(cv) => match exp_pretty_ago(now_v, cv) {
+                .Some(pretty) => pretty,
+                .None => created_raw.clone(),
+            },
+            .None => created_raw.clone(),
+        },
+        .None => created_raw.clone(),
+    }
+}
+
 fn exp_cluster_agent_list(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let specs: [FlagSpec] = [sw("help", 'h'), val("repo", 'R'), val("page", 'p'), val("per-page", 'P'), val("output", 'F'), val("jq", 0)]
     let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
     if p.help() { return exp_cluster_agent_list_help(mut r) }
     if p.rest.len() != 0 { r.fail("accepts 0 arg(s), received ${p.rest.len()}"); return r.clone() }
-    let output = p.value("output", "text")
-    let filter = p.value("jq", "")
-    if !exp_validate_output(mut r, output, filter) { return r.clone() }
+    let .Some((output, filter)) = exp_out_filter(p, mut r) else { return r.clone() }
     let repo_flag = p.value("repo", "")
     let repo = resolve_repo(cfg, repo_flag.clone()) ?? { r.fail("failed to determine the project: no repository found"); return r.clone() }
     let page = p.value("page", "1")
@@ -1580,21 +1670,8 @@ fn exp_cluster_agent_list(words: [str], cfg: Config, mut r: CmdResult) -> CmdRes
             r.writeln("")
             r.writeln("ID\tName\tCreated At")
             for a in xs {
-                let created_j = j_get(a, "created_at")
-                let created_raw = exp_j_text(created_j)
-                let mut_created = created_raw.clone()
-                let created_secs = exp_rfc_secs(created_raw.clone())
-                match now_opt {
-                    .Some(now_v) => match created_secs {
-                        .Some(cv) => match exp_pretty_ago(now_v, cv) {
-                            .Some(pretty) => { mut_created = pretty },
-                            .None => (),
-                        },
-                        .None => (),
-                    },
-                    .None => (),
-                }
-                r.writeln("${exp_j_text(j_get(a, "id"))}\t${exp_j_text(j_get(a, "name"))}\t${mut_created}")
+                let created = exp_cluster_created_text(j_get(a, "created_at"), now_opt)
+                r.writeln("${exp_j_text(j_get(a, "id"))}\t${exp_j_text(j_get(a, "name"))}\t${created}")
             }
             r.writeln("")
         },
@@ -1607,14 +1684,33 @@ fn exp_cluster_agent_list(words: [str], cfg: Config, mut r: CmdResult) -> CmdRes
     r.clone()
 }
 
+fn exp_cluster_username(t: Target, uid: i64, cached_uid: i64, cached_uname: str) -> (str, i64, str) needs { http.Client } {
+    if uid == cached_uid { return (cached_uname.clone(), cached_uid, cached_uname.clone()) }
+    let next_uid = uid
+    let next_uname = "${uid}"
+    match exp_try_req(t, "GET", "users/${uid}") {
+        .Some(ureply) => {
+            if status_ok(ureply) {
+                match reply_json(ureply) {
+                    .Some(u) => {
+                        let un = j_str(u, "username")
+                        if un != "" { next_uname = un }
+                    },
+                    .None => (),
+                }
+            }
+        },
+        .None => (),
+    }
+    (next_uname.clone(), next_uid, next_uname)
+}
+
 fn exp_cluster_agent_token_list(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let specs: [FlagSpec] = [sw("help", 'h'), val("repo", 'R'), val("output", 'F'), val("jq", 0)]
     let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
     if p.help() { return exp_cluster_agent_token_help(mut r) }
     if p.rest.len() != 1 { r.fail("accepts 1 arg(s), received ${p.rest.len()}"); return r.clone() }
-    let output = p.value("output", "text")
-    let filter = p.value("jq", "")
-    if !exp_validate_output(mut r, output, filter) { return r.clone() }
+    let .Some((output, filter)) = exp_out_filter(p, mut r) else { return r.clone() }
     let agent_raw = p.rest[0].clone()
     let agent_id = parse_i64(agent_raw.clone()) ?? { r.fail("agent ID must be a valid integer, got \"$agent_raw\""); return r.clone() }
     let repo_flag = p.value("repo", "")
@@ -1632,27 +1728,12 @@ fn exp_cluster_agent_token_list(words: [str], cfg: Config, mut r: CmdResult) -> 
         .Arr(xs) => {
             for tk in xs {
                 let uid = j_int(tk, "created_by_user_id")
-                if uid != cached_uid {
-                    cached_uid = uid
-                    cached_uname = "${uid}"
-                    match exp_try_req(t, "GET", "users/${uid}") {
-                        .Some(ureply) => {
-                            if status_ok(ureply) {
-                                match reply_json(ureply) {
-                                    .Some(u) => {
-                                        let un = j_str(u, "username")
-                                        if un != "" { cached_uname = un }
-                                    },
-                                    .None => (),
-                                }
-                            }
-                        },
-                        .None => (),
-                    }
-                }
+                let (uname, next_uid, next_uname) = exp_cluster_username(t, uid, cached_uid, cached_uname)
+                cached_uid = next_uid
+                cached_uname = next_uname
                 let last_used = j_get(tk, "last_used_at")
                 let lu = if last_used is .Null { "never".clone() } else { exp_j_text(last_used) }
-                r.writeln("${exp_j_text(j_get(tk, "id"))}\t${exp_j_text(j_get(tk, "name"))}\t${exp_j_text(j_get(tk, "status"))}\t${exp_j_text(j_get(tk, "created_at"))}\t${cached_uname}\t${lu}\t${exp_j_text(j_get(tk, "description"))}")
+                r.writeln("${exp_j_text(j_get(tk, "id"))}\t${exp_j_text(j_get(tk, "name"))}\t${exp_j_text(j_get(tk, "status"))}\t${exp_j_text(j_get(tk, "created_at"))}\t${uname}\t${lu}\t${exp_j_text(j_get(tk, "description"))}")
             }
         },
         _ => (),
@@ -1689,6 +1770,53 @@ fn exp_cache_dir() -> str needs { std.sys.Env } {
     ".cache/gitlab"
 }
 
+fn exp_cache_agent_allowed(filter_agents: [i64], agent_id: i64) -> bool {
+    if filter_agents.len() == 0 { return true }
+    for fa in filter_agents { if fa == agent_id { return true } }
+    false
+}
+
+fn exp_cache_file_row(dir: str, name: str, filter_agents: [i64]) -> Option<str> needs { std.sys.Fs } {
+    let dash = name.find("-") ?? name.len()
+    if dash >= name.len() { return .None }
+    let enc = name[0..dash].clone()
+    let agent_part = name[dash + 1..name.len()].clone()
+    let agent_raw = if agent_part.ends_with(".json") { agent_part[0..agent_part.len() - 5].clone() } else { agent_part.clone() }
+    let agent_id = parse_i64(agent_raw.clone()) ?? return .None
+    if !exp_cache_agent_allowed(filter_agents, agent_id) { return .None }
+    let txt_opt = read_file_text("$dir/${name}")
+    if txt_opt is .None { return .None }
+    let .Some(txt) = txt_opt else { return .None }
+    let tbytes = std.bytes.of_str(txt)
+    let parsed: Option<J> = try { .Some(parse_json(tbytes.view_of(), false)?) } catch { BadJson { .. } => .None }
+    let .Some(pat) = parsed else { return .None }
+    let tok_name = exp_j_text(j_get(pat, "name"))
+    let revoked = exp_j_bool_at(pat, "revoked")
+    let exp_at = j_get(pat, "expires_at")
+    let expires = if exp_at is .Null { "Never".clone() } else { exp_j_text(exp_at) }
+    let status = if revoked { "Revoked".clone() } else { "Valid".clone() }
+    let .Some(url_bytes) = exp_b64_decode_any(enc) else { return .None }
+    let url = std.text.from_utf8_lossy(url_bytes.view_of())
+    .Some("${agent_id}\t${url}\t${tok_name}\tfilesystem\t${expires}\t${status}")
+}
+
+fn exp_cache_collect_rows(dir: str, filter_agents: [i64]) -> Vec<str> needs { std.sys.Fs } {
+    let rows: Vec<str> = []
+    if !file_exists(dir.clone()) { return rows }
+    let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir.clone())?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(v) = entries else { return rows }
+    for entry in v {
+        if entry.kind is .File {
+            let name = entry.name.clone()
+            match exp_cache_file_row(dir.clone(), name, filter_agents) {
+                .Some(row) => rows.push(row),
+                .None => (),
+            }
+        }
+    }
+    rows
+}
+
 fn exp_cluster_agent_token_cache_list(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let specs: [FlagSpec] = [sw("help", 'h'), sw("filesystem", 0), sw("keyring", 0), val("agent", 0), val("repo", 'R')]
     let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
@@ -1703,47 +1831,7 @@ fn exp_cluster_agent_token_cache_list(words: [str], cfg: Config, mut r: CmdResul
     if use_keyring {
         r.errln("Warning: failed to read keyring tokens: keyring token listing requires --agent flag to specify agent IDs")
     }
-    let rows: Vec<str> = []
-    if use_fs {
-        let dir = exp_cache_dir()
-        if file_exists(dir.clone()) {
-            let entries: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir.clone())?) } catch { std.sys.IoError { .. } => .None }
-            if entries is .Some(es) {
-                let .Some(v) = entries else { return r.clone() }
-                for entry in v {
-                    if entry.kind is .File {
-                        let name = entry.name.clone()
-                        let dash = name.find("-") ?? name.len()
-                        if dash >= name.len() { continue }
-                        let enc = name[0..dash].clone()
-                        let agent_part = name[dash + 1..name.len()].clone()
-                        let agent_raw = if agent_part.ends_with(".json") { agent_part[0..agent_part.len() - 5].clone() } else { agent_part.clone() }
-                        let agent_id = parse_i64(agent_raw.clone()) ?? continue
-                        let mut_ok = false
-                        if filter_agents.len() == 0 { mut_ok = true } else {
-                            for fa in filter_agents { if fa == agent_id { mut_ok = true } }
-                        }
-                        if !mut_ok { continue }
-                        let txt_opt = read_file_text("$dir/${name}")
-                        if txt_opt is .None { continue }
-                        let .Some(txt) = txt_opt else { continue }
-                        let tbytes = std.bytes.of_str(txt)
-                        let parsed: Option<J> = try { .Some(parse_json(tbytes.view_of(), false)?) } catch { BadJson { .. } => .None }
-                        if parsed is .None { continue }
-                        let .Some(pat) = parsed else { continue }
-                        let tok_name = exp_j_text(j_get(pat, "name"))
-                        let revoked = exp_j_bool_at(pat, "revoked")
-                        let exp_at = j_get(pat, "expires_at")
-                        let expires = if exp_at is .Null { "Never".clone() } else { exp_j_text(exp_at) }
-                        let status = if revoked { "Revoked".clone() } else { "Valid".clone() }
-                        let .Some(url_bytes) = exp_b64_decode_any(enc) else { continue }
-                        let url = std.text.from_utf8_lossy(url_bytes.view_of())
-                        rows.push("${agent_id}\t${url}\t${tok_name}\tfilesystem\t${expires}\t${status}")
-                    }
-                }
-            }
-        }
-    }
+    let rows: Vec<str> = if use_fs { exp_cache_collect_rows(exp_cache_dir(), filter_agents) } else { [] }
     if rows.len() == 0 {
         r.writeln("No cached tokens found.")
         return r.clone()
@@ -1825,6 +1913,57 @@ fn exp_cluster_agent_get_token(words: [str], cfg: Config, mut r: CmdResult) -> C
     exp_emit_value(mut r, obj, filter)
 }
 
+fn exp_cluster_manifest_uses(content: str) -> bool {
+    let idx = content.find("manifest_projects:") ?? content.len()
+    if idx >= content.len() { return false }
+    let after = content[idx + 18..content.len()].clone()
+    let nl = after.find("\n") ?? after.len()
+    let first = after[0..nl].trim().clone()
+    if first.len() > 0 && first != "[]" { return true }
+    if nl >= after.len() { return false }
+    for line in after[nl + 1..after.len()].lines() {
+        let tline = line.trim().clone()
+        if tline.len() == 0 || tline.starts_with("#") { continue }
+        if tline.starts_with("- ") || tline.starts_with("-") { return true }
+        if !line.starts_with(" ") && !line.starts_with("\t") { break }
+    }
+    false
+}
+
+fn exp_cluster_check_agent(t: Target, ag: J, mut r: CmdResult) -> bool needs { http.Client } {
+    let aname = exp_j_text(j_get(ag, "name"))
+    let cp = j_get(ag, "config_project")
+    let cp_id = exp_j_text(j_get(cp, "id"))
+    let cp_path = exp_j_text(j_get(cp, "path_with_namespace"))
+    let file_path = pct_encode(".gitlab/agents/${aname}/config.yaml")
+    let raw_path = "projects/${cp_id}/repository/files/${file_path}/raw"
+    let .Some(freply) = exp_req(t, "GET", raw_path, Body.None, [], mut r) else { return false }
+    let uses = false
+    if status_ok(freply) {
+        uses = exp_cluster_manifest_uses(std.text.from_utf8_lossy(freply.body.view_of()))
+    }
+    let v = if uses { "1" } else { "0" }
+    r.writeln("${cp_path}\t${aname}\t${v}")
+    true
+}
+
+fn exp_cluster_check_project(t: Target, prj: J, agent_page: str, agent_per_page: str, mut r: CmdResult) -> bool needs { http.Client } {
+    let pid = exp_j_text(j_get(prj, "id"))
+    let agents_path = "projects/${pid}/cluster_agents?page=${agent_page}&per_page=${agent_per_page}"
+    let .Some(areply) = exp_req_ok(t, "GET", agents_path, Body.None, [], mut r, "failed to list agents for project ${pid}") else { return false }
+    let aparsed: Option<J> = try { .Some(parse_json(areply.body.view_of(), false)?) } catch { BadJson { .. } => .None }
+    let .Some(aroot) = aparsed else { return true }
+    match aroot {
+        .Arr(agents) => {
+            for ag in agents {
+                if !exp_cluster_check_agent(t, ag, mut r) { return false }
+            }
+        },
+        _ => (),
+    }
+    true
+}
+
 fn exp_cluster_check_group(t: Target, group: str, page: str, per_page: str, agent_page: str, agent_per_page: str, mut r: CmdResult) -> CmdResult needs { http.Client } {
     let projects_path = "groups/${pct_encode(group)}/projects?page=${page}&per_page=${per_page}"
     let .Some(preply) = exp_req_ok(t, "GET", projects_path, Body.None, [], mut r, "failed to list projects for group $group") else { return r.clone() }
@@ -1833,53 +1972,33 @@ fn exp_cluster_check_group(t: Target, group: str, page: str, per_page: str, agen
     match proot {
         .Arr(projects) => {
             for prj in projects {
-                let pid = exp_j_text(j_get(prj, "id"))
-                let agents_path = "projects/${pid}/cluster_agents?page=${agent_page}&per_page=${agent_per_page}"
-                let .Some(areply) = exp_req_ok(t, "GET", agents_path, Body.None, [], mut r, "failed to list agents for project ${pid}") else { return r.clone() }
-                let aparsed: Option<J> = try { .Some(parse_json(areply.body.view_of(), false)?) } catch { BadJson { .. } => .None }
-                let .Some(aroot) = aparsed else { continue }
-                match aroot {
-                    .Arr(agents) => {
-                        for ag in agents {
-                            let aname = exp_j_text(j_get(ag, "name"))
-                            let cp = j_get(ag, "config_project")
-                            let cp_id = exp_j_text(j_get(cp, "id"))
-                            let cp_path = exp_j_text(j_get(cp, "path_with_namespace"))
-                            let file_path = pct_encode(".gitlab/agents/${aname}/config.yaml")
-                            let raw_path = "projects/${cp_id}/repository/files/${file_path}/raw"
-                            let .Some(freply) = exp_req(t, "GET", raw_path, Body.None, [], mut r) else { return r.clone() }
-                            let uses = false
-                            if status_ok(freply) {
-                                let content = std.text.from_utf8_lossy(freply.body.view_of())
-                                let idx = content.find("manifest_projects:") ?? content.len()
-                                if idx < content.len() {
-                                    let after = content[idx + 18..content.len()].clone()
-                                    let nl = after.find("\n") ?? after.len()
-                                    let first = after[0..nl].trim().clone()
-                                    if first.len() > 0 && first != "[]" { uses = true }
-                                    else if nl < after.len() {
-                                        for line in after[nl + 1..after.len()].lines() {
-                                            let tline = line.trim().clone()
-                                            if tline.len() == 0 || tline.starts_with("#") { continue }
-                                            if tline.starts_with("- ") || tline.starts_with("-") { uses = true; break }
-                                            if !line.starts_with(" ") && !line.starts_with("\t") { break }
-                                        }
-                                    }
-                                }
-                            } else if freply.status != 404 {
-                                // Other read failures are reported as no manifest projects.
-                            }
-                            let v = if uses { "1" } else { "0" }
-                            r.writeln("${cp_path}\t${aname}\t${v}")
-                        }
-                    },
-                    _ => (),
-                }
+                if !exp_cluster_check_project(t, prj, agent_page.clone(), agent_per_page.clone(), mut r) { return r.clone() }
             }
         },
         _ => (),
     }
     r.clone()
+}
+
+fn exp_cluster_check_descendants(t: Target, group: str, page: str, per_page: str, agent_page: str, agent_per_page: str, mut r: CmdResult) -> Option<CmdResult> needs { http.Client } {
+    let groups_path = "groups/${pct_encode(group)}/descendant_groups?per_page=100"
+    let .Some(greply) = exp_req_ok(t, "GET", groups_path, Body.None, [], mut r, "failed to list descendant groups") else { return .Some(r.clone()) }
+    let gparsed: Option<J> = try { .Some(parse_json(greply.body.view_of(), false)?) } catch { BadJson { .. } => .None }
+    if gparsed is .None { return .None }
+    let .Some(groot) = gparsed else { return .None }
+    match groot {
+        .Arr(gs) => {
+            for g in gs {
+                let full = exp_j_text(j_get(g, "full_path"))
+                if full != "" {
+                    let gr = exp_cluster_check_group(t, full, page.clone(), per_page.clone(), agent_page.clone(), agent_per_page.clone(), mut r)
+                    if gr.code != 0 { return .Some(gr) }
+                }
+            }
+        },
+        _ => (),
+    }
+    .None
 }
 
 fn exp_cluster_agent_check_manifest(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -1898,24 +2017,57 @@ fn exp_cluster_agent_check_manifest(words: [str], cfg: Config, mut r: CmdResult)
     let res = exp_cluster_check_group(t, group.clone(), page.clone(), per_page.clone(), agent_page.clone(), agent_per_page.clone(), mut r)
     if res.code != 0 { return res }
     if recursive {
-        let groups_path = "groups/${pct_encode(group)}/descendant_groups?per_page=100"
-        let .Some(greply) = exp_req_ok(t, "GET", groups_path, Body.None, [], mut r, "failed to list descendant groups") else { return r.clone() }
-        let gparsed: Option<J> = try { .Some(parse_json(greply.body.view_of(), false)?) } catch { BadJson { .. } => .None }
-        if gparsed is .Some(groot) {
-            match groot {
-                .Arr(gs) => {
-                    for g in gs {
-                        let full = exp_j_text(j_get(g, "full_path"))
-                        if full != "" {
-                            let gr = exp_cluster_check_group(t, full, page.clone(), per_page.clone(), agent_page.clone(), agent_per_page.clone(), mut r)
-                            if gr.code != 0 { return gr }
-                        }
-                    }
-                },
-                _ => (),
-            }
+        match exp_cluster_check_descendants(t, group, page, per_page, agent_page, agent_per_page, mut r) {
+            .Some(done) => return done,
+            .None => (),
         }
     }
+    r.clone()
+}
+
+fn exp_cluster_token_dispatch(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() == 0 { return exp_cluster_agent_token_help(mut r) }
+    let tcmd = args[0].clone()
+    let trest: [str] = if args.len() > 1 { args[1..args.len()].clone() } else { [] }
+    if tcmd == "-h" || tcmd == "--help" { return exp_cluster_agent_token_help(mut r) }
+    if tcmd == "list" { return exp_cluster_agent_token_list(trest, cfg, mut r) }
+    if tcmd == "revoke" { return exp_cluster_agent_token_revoke(trest, cfg, mut r) }
+    r.fail("unknown command \"$tcmd\" for \"glab cluster agent token\"")
+    r.clone()
+}
+
+fn exp_cluster_token_cache_dispatch(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() == 0 { return exp_cluster_agent_token_cache_help(mut r) }
+    let tcmd = args[0].clone()
+    let trest: [str] = if args.len() > 1 { args[1..args.len()].clone() } else { [] }
+    if tcmd == "-h" || tcmd == "--help" { return exp_cluster_agent_token_cache_help(mut r) }
+    if tcmd == "list" { return exp_cluster_agent_token_cache_list(trest, cfg, mut r) }
+    if tcmd == "clear" { return exp_cluster_agent_token_cache_clear(trest, cfg, mut r) }
+    r.fail("unknown command \"$tcmd\" for \"glab cluster agent token-cache\"")
+    r.clone()
+}
+
+fn exp_cluster_agent_dispatch(rest: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if rest.len() == 0 { return exp_cluster_agent_help(mut r) }
+    let sub = rest[0].clone()
+    let args: [str] = if rest.len() > 1 { rest[1..rest.len()].clone() } else { [] }
+    if sub == "-h" || sub == "--help" { return exp_cluster_agent_help(mut r) }
+    if sub == "list" || sub == "ls" { return exp_cluster_agent_list(args, cfg, mut r) }
+    if sub == "get-token" { return exp_cluster_agent_get_token(args, cfg, mut r) }
+    if sub == "check-manifest-usage" || sub == "check_manifest_usage" { return exp_cluster_agent_check_manifest(args, cfg, mut r) }
+    if sub == "update-kubeconfig" {
+        if exp_has_help(args) { return exp_cluster_agent_update_kubeconfig_help(mut r) }
+        r.fail("cluster agent update-kubeconfig is not supported by blab: it modifies your kubeconfig with a kubectl exec credential plugin")
+        return r.clone()
+    }
+    if sub == "bootstrap" || sub == "bs" {
+        if exp_has_help(args) { return exp_cluster_agent_bootstrap_help(mut r) }
+        r.fail("cluster agent bootstrap is not supported by blab: it requires the external kubectl and flux binaries")
+        return r.clone()
+    }
+    if sub == "token" { return exp_cluster_token_dispatch(args, cfg, mut r) }
+    if sub == "token-cache" { return exp_cluster_token_cache_dispatch(args, cfg, mut r) }
+    r.fail("unknown command \"$sub\" for \"glab cluster agent\"")
     r.clone()
 }
 
@@ -1925,9 +2077,7 @@ pub fn run_cluster(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult nee
     let rest: [str] = if words.len() > 1 { words[1..words.len()].clone() } else { [] }
     if cmd == "-h" || cmd == "--help" { return exp_cluster_help(mut r) }
     if cmd == "graph" {
-        for w in rest {
-            if w == "-h" || w == "--help" { return exp_cluster_graph_help(mut r) }
-        }
+        if exp_has_help(rest) { return exp_cluster_graph_help(mut r) }
         r.fail("cluster graph is not supported by blab: it starts a local web server and a WebSocket connection to the GitLab Agent server (KAS) proxy using your personal access token")
         return r.clone()
     }
@@ -1935,51 +2085,7 @@ pub fn run_cluster(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult nee
         r.fail("unknown command \"$cmd\" for \"glab cluster\"")
         return r.clone()
     }
-    if rest.len() == 0 { return exp_cluster_agent_help(mut r) }
-    let sub = rest[0].clone()
-    let args: [str] = if rest.len() > 1 { rest[1..rest.len()].clone() } else { [] }
-    if sub == "-h" || sub == "--help" { return exp_cluster_agent_help(mut r) }
-    if sub == "list" || sub == "ls" { return exp_cluster_agent_list(args, cfg, mut r) }
-    if sub == "get-token" { return exp_cluster_agent_get_token(args, cfg, mut r) }
-    if sub == "check-manifest-usage" || sub == "check_manifest_usage" { return exp_cluster_agent_check_manifest(args, cfg, mut r) }
-    if sub == "update-kubeconfig" {
-        for w in args {
-            if w == "-h" || w == "--help" { return exp_cluster_agent_update_kubeconfig_help(mut r) }
-        }
-        let _ = cfg
-        r.fail("cluster agent update-kubeconfig is not supported by blab: it modifies your kubeconfig with a kubectl exec credential plugin")
-        return r.clone()
-    }
-    if sub == "bootstrap" || sub == "bs" {
-        for w in args {
-            if w == "-h" || w == "--help" { return exp_cluster_agent_bootstrap_help(mut r) }
-        }
-        let _ = cfg
-        r.fail("cluster agent bootstrap is not supported by blab: it requires the external kubectl and flux binaries")
-        return r.clone()
-    }
-    if sub == "token" {
-        if args.len() == 0 { return exp_cluster_agent_token_help(mut r) }
-        let tcmd = args[0].clone()
-        let trest: [str] = if args.len() > 1 { args[1..args.len()].clone() } else { [] }
-        if tcmd == "-h" || tcmd == "--help" { return exp_cluster_agent_token_help(mut r) }
-        if tcmd == "list" { return exp_cluster_agent_token_list(trest, cfg, mut r) }
-        if tcmd == "revoke" { return exp_cluster_agent_token_revoke(trest, cfg, mut r) }
-        r.fail("unknown command \"$tcmd\" for \"glab cluster agent token\"")
-        return r.clone()
-    }
-    if sub == "token-cache" {
-        if args.len() == 0 { return exp_cluster_agent_token_cache_help(mut r) }
-        let tcmd = args[0].clone()
-        let trest: [str] = if args.len() > 1 { args[1..args.len()].clone() } else { [] }
-        if tcmd == "-h" || tcmd == "--help" { return exp_cluster_agent_token_cache_help(mut r) }
-        if tcmd == "list" { return exp_cluster_agent_token_cache_list(trest, cfg, mut r) }
-        if tcmd == "clear" { return exp_cluster_agent_token_cache_clear(trest, cfg, mut r) }
-        r.fail("unknown command \"$tcmd\" for \"glab cluster agent token-cache\"")
-        return r.clone()
-    }
-    r.fail("unknown command \"$sub\" for \"glab cluster agent\"")
-    r.clone()
+    exp_cluster_agent_dispatch(rest, cfg, mut r)
 }
 
 // ---------------------------------------------------------------------------
@@ -2115,6 +2221,52 @@ fn exp_pypi_norm(s: str) -> str {
     out.to_str() ?? ""
 }
 
+fn exp_purl_supported(typ: str) -> bool {
+    let supported: [str] = ["npm", "pypi", "maven", "gem", "nuget", "cargo", "golang"]
+    for t in supported {
+        if typ == t { return true }
+    }
+    false
+}
+
+fn exp_purl_before(s: str, marker: str) -> str {
+    let at = s.find(marker) ?? s.len()
+    if at < s.len() { s[0..at].clone() } else { s.clone() }
+}
+
+fn exp_purl_segments(path: str) -> Vec<str> {
+    let segs: Vec<str> = []
+    for raw in path.split("/") {
+        if raw.len() == 0 { continue }
+        segs.push(pct_decode(raw.clone()))
+    }
+    segs
+}
+
+fn exp_purl_join_parts(segs: Vec<str>, end: u64, sep: str) -> str {
+    let parts: Vec<str> = []
+    for i in 0..end { parts.push(segs[i].clone()) }
+    std.text.join(parts, sep)
+}
+
+fn exp_purl_name(typ: str, segs: Vec<str>) -> Option<str> {
+    if typ == "golang" { return .Some(std.text.join(segs, "/")) }
+    if typ == "maven" {
+        if segs.len() < 2 { return .None }
+        let ns = exp_purl_join_parts(segs.clone(), segs.len() - 1, ".")
+        return .Some("${ns}:${segs[segs.len() - 1]}")
+    }
+    let last = segs[segs.len() - 1].clone()
+    if typ == "npm" {
+        if segs.len() < 2 { return .Some(last) }
+        let ns = exp_purl_join_parts(segs, segs.len() - 1, "/")
+        let with_at = if ns.starts_with("@") { ns } else { "@${ns}" }
+        return .Some("${with_at}/${last}")
+    }
+    if typ == "pypi" { return .Some(exp_pypi_norm(ascii_lower(last))) }
+    .Some(last)
+}
+
 fn exp_purl_parse(input: str) -> exp_PurlInfo {
     let out = exp_PurlInfo { ok: false, typ: "", name: "", version: "", err: "" }
     let s = input.trim().clone()
@@ -2123,61 +2275,33 @@ fn exp_purl_parse(input: str) -> exp_PurlInfo {
         out.err = "invalid PURL \"$s\": missing scheme (want pkg:)"
         return out
     }
-    let rest = s[4..s.len()].clone()
-    // Strip subpath and qualifiers.
-    let hash = rest.find("#") ?? rest.len()
-    if hash < rest.len() { rest = rest[0..hash].clone() }
-    let q = rest.find("?") ?? rest.len()
-    if q < rest.len() { rest = rest[0..q].clone() }
+    let rest_raw = s[4..s.len()].clone()
+    let rest_hash = exp_purl_before(rest_raw, "#")
+    let rest = exp_purl_before(rest_hash, "?")
     let slash = rest.find("/") ?? rest.len()
     let typ = ascii_lower(rest[0..slash].clone())
     if typ == "" { out.err = "invalid PURL \"$s\": missing type"; return out }
-    if typ != "npm" && typ != "pypi" && typ != "maven" && typ != "gem" && typ != "nuget" && typ != "cargo" && typ != "golang" {
+    if !exp_purl_supported(typ.clone()) {
         out.err = "PURL type \"$typ\" is not supported by the dependency firewall check (supported: npm, pypi, maven, gem, nuget, cargo, golang)"
         return out
     }
     if slash >= rest.len() { out.err = "invalid PURL \"$s\": missing name"; return out }
-    let path = rest[slash + 1..rest.len()].clone()
-    let at = path.rfind("@") ?? path.len()
-    if at < path.len() {
-        out.version = pct_decode(path[at + 1..path.len()].clone())
-        path = path[0..at].clone()
+    let mut_path = rest[slash + 1..rest.len()].clone()
+    let at = mut_path.rfind("@") ?? mut_path.len()
+    if at < mut_path.len() {
+        out.version = pct_decode(mut_path[at + 1..mut_path.len()].clone())
+        mut_path = mut_path[0..at].clone()
     }
-    // Split path into decoded segments.
-    let segs: Vec<str> = []
-    for raw in path.split("/") {
-        if raw.len() == 0 { continue }
-        segs.push(pct_decode(raw.clone()))
-    }
+    let segs = exp_purl_segments(mut_path)
     if segs.len() == 0 { out.err = "invalid PURL \"$s\": missing name"; return out }
     out.typ = typ.clone()
-    if typ == "golang" {
-        out.name = std.text.join(segs, "/")
-    } else if typ == "maven" {
-        if segs.len() < 2 {
-            out.err = "invalid PURL \"$s\": maven PURLs must include a namespace (the group ID)"
-            return out
-        }
-        let ns_parts: Vec<str> = []
-        for i in 0..segs.len() - 1 { ns_parts.push(segs[i].clone()) }
-        let ns = std.text.join(ns_parts, ".")
-        out.name = "${ns}:${segs[segs.len() - 1]}"
-    } else if typ == "npm" {
-        let last = segs[segs.len() - 1].clone()
-        if segs.len() >= 2 {
-            let ns_parts: Vec<str> = []
-            for i in 0..segs.len() - 1 { ns_parts.push(segs[i].clone()) }
-            let ns = std.text.join(ns_parts, "/")
-            let with_at = if ns.starts_with("@") { ns } else { "@${ns}" }
-            out.name = "${with_at}/${last}"
-        } else {
-            out.name = last
-        }
-    } else if typ == "pypi" {
-        out.name = exp_pypi_norm(ascii_lower(segs[segs.len() - 1].clone()))
-    } else {
-        out.name = segs[segs.len() - 1].clone()
+    let name_opt = exp_purl_name(typ, segs)
+    if name_opt is .None {
+        out.err = "invalid PURL \"$s\": maven PURLs must include a namespace (the group ID)"
+        return out
     }
+    let .Some(name) = name_opt else { return out }
+    out.name = name
     if out.name == "" { out.err = "invalid PURL \"$s\": missing name"; return out }
     out.ok = true
     out
@@ -2303,6 +2427,77 @@ fn exp_df_package(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult need
     r.clone()
 }
 
+struct exp_DfLog {
+    entries: Vec<exp_DfEntry>
+    seen: Vec<str>
+    pauses: u64
+    pause_secs: i64
+    pause_limits: Vec<str>
+    warnings: Vec<str>
+}
+
+fn exp_df_log_entries(root: J, mut log: exp_DfLog) {
+    for item in j_arr(root, "entries") {
+        let pkg = j_str(item, "package")
+        let ver = j_str(item, "version")
+        let verdict = j_str(item, "verdict")
+        let reason = j_str(item, "reason")
+        let key = "${pkg}@${ver}:${verdict}"
+        if !log.seen.contains(key.clone()) {
+            log.seen.push(key)
+            log.entries.push(exp_DfEntry { pkg: pkg, ver: ver, verdict: verdict, reason: reason })
+        }
+    }
+}
+
+fn exp_df_log_pauses(root: J, mut log: exp_DfLog) {
+    for pz in j_arr(root, "rateLimitPauses") {
+        log.pauses += 1
+        log.pause_secs += j_int(pz, "seconds")
+        let lim = j_str(pz, "limit")
+        if lim != "" && !log.pause_limits.contains(lim.clone()) { log.pause_limits.push(lim) }
+    }
+}
+
+fn exp_df_log_warnings(root: J, mut log: exp_DfLog) {
+    for w in j_arr(root, "proxyWarnings") {
+        if w is .Str(s) { log.warnings.push(s.clone()) }
+    }
+}
+
+fn exp_df_load_log(path: str, mut log: exp_DfLog, mut r: CmdResult) -> bool needs { std.sys.Fs } {
+    let txt_opt = read_file_text(path.clone())
+    let .Some(txt) = txt_opt else {
+        r.fail("failed to read Dependency Firewall CI log: could not read $path")
+        return false
+    }
+    let bytes = std.bytes.of_str(txt)
+    let parsed: Option<J> = try { .Some(parse_json(bytes.view_of(), false)?) } catch { BadJson { .. } => .None }
+    let .Some(root) = parsed else {
+        r.fail("failed to read Dependency Firewall CI log: $path: invalid JSON")
+        return false
+    }
+    exp_df_log_entries(root, mut log)
+    exp_df_log_pauses(root, mut log)
+    exp_df_log_warnings(root, mut log)
+    true
+}
+
+fn exp_df_any_blocked(entries: Vec<exp_DfEntry>) -> bool {
+    for e in entries {
+        if e.verdict == "blocked" { return true }
+    }
+    false
+}
+
+fn exp_df_rate_warning(log: exp_DfLog) -> str {
+    let times = if log.pauses == 1 { "once".clone() } else { "${log.pauses} times" }
+    let named = if log.pause_limits.len() == 0 { "".clone() }
+        else if log.pause_limits.len() == 1 { " (limit ${log.pause_limits[0]})" }
+        else { " (limits ${std.text.join(log.pause_limits, ", ")})" }
+    "warning: GitLab rate limited Dependency Firewall checks during this job${named}, pausing them ${times} for ${exp_dur_secs_text(log.pause_secs)} in total. Package downloads waited during each pause. A check that couldn't wait for the limit to reset used the project's unreachable fallback, or was blocked without one; an allow fallback let its package download without a policy check."
+}
+
 fn exp_df_cisummary(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let specs: [FlagSpec] = [sw("help", 'h')]
     let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
@@ -2314,65 +2509,19 @@ fn exp_df_cisummary(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult ne
     let base_dirs: Vec<str> = [cwd.clone()]
     let extra_dir = env_text("GLAB_DF_CI_LOG_DIR")
     if extra_dir != "" && extra_dir != cwd { base_dirs.push(extra_dir) }
-    let entries: Vec<exp_DfEntry> = []
-    let seen: Vec<str> = []
-    let pauses: u64 = 0
-    let pause_secs: i64 = 0
-    let pause_limits: Vec<str> = []
-    let warnings: Vec<str> = []
+    let log = exp_DfLog { entries: [], seen: [], pauses: 0, pause_secs: 0, pause_limits: [], warnings: [] }
     for dir in base_dirs {
         let log_path = "${dir}/.gitlab/df/ci-log.json"
         if !file_exists(log_path.clone()) { continue }
-        let txt_opt = read_file_text(log_path.clone())
-        let .Some(txt) = txt_opt else {
-            r.fail("failed to read Dependency Firewall CI log: could not read $log_path")
-            return r.clone()
-        }
-        let bytes = std.bytes.of_str(txt)
-        let parsed: Option<J> = try { .Some(parse_json(bytes.view_of(), false)?) } catch { BadJson { .. } => .None }
-        let .Some(root) = parsed else {
-            r.fail("failed to read Dependency Firewall CI log: $log_path: invalid JSON")
-            return r.clone()
-        }
-        for item in j_arr(root, "entries") {
-            let pkg = j_str(item, "package")
-            let ver = j_str(item, "version")
-            let verdict = j_str(item, "verdict")
-            let reason = j_str(item, "reason")
-            let key = "${pkg}@${ver}:${verdict}"
-            if !seen.contains(key.clone()) {
-                seen.push(key)
-                entries.push(exp_DfEntry { pkg, ver, verdict, reason })
-            }
-        }
-        for pz in j_arr(root, "rateLimitPauses") {
-            pauses += 1
-            pause_secs += j_int(pz, "seconds")
-            let lim = j_str(pz, "limit")
-            if lim != "" && !pause_limits.contains(lim.clone()) { pause_limits.push(lim) }
-        }
-        for w in j_arr(root, "proxyWarnings") {
-            match w {
-                .Str(s) => warnings.push(s.clone()),
-                _ => (),
-            }
-        }
+        if !exp_df_load_log(log_path, mut log, mut r) { return r.clone() }
     }
-    if entries.len() > 0 || (pauses == 0 && warnings.len() == 0) {
-        let _ = exp_df_render(mut r, entries)
+    if log.entries.len() > 0 || (log.pauses == 0 && log.warnings.len() == 0) {
+        let _ = exp_df_render(mut r, log.entries.clone())
     }
-    if pauses > 0 {
-        let times = if pauses == 1 { "once".clone() } else { "${pauses} times" }
-        let named = if pause_limits.len() == 0 { "".clone() }
-            else if pause_limits.len() == 1 { " (limit ${pause_limits[0]})" }
-            else { " (limits ${std.text.join(pause_limits, ", ")})" }
-        r.errln("warning: GitLab rate limited Dependency Firewall checks during this job${named}, pausing them ${times} for ${exp_dur_secs_text(pause_secs)} in total. Package downloads waited during each pause. A check that couldn't wait for the limit to reset used the project's unreachable fallback, or was blocked without one; an allow fallback let its package download without a policy check.")
+    if log.pauses > 0 {
+        r.errln(exp_df_rate_warning(log.clone()))
     }
-    let any_blocked = false
-    for e in entries {
-        if e.verdict == "blocked" { any_blocked = true }
-    }
-    if any_blocked {
+    if exp_df_any_blocked(log.entries.clone()) {
         r.code = 3
     }
     r.clone()
@@ -2386,6 +2535,29 @@ fn exp_df_pm(pm: str, words: [str], mut r: CmdResult) -> CmdResult {
     r.clone()
 }
 
+fn exp_df_jobproxy_dispatch(rest: [str], mut r: CmdResult) -> CmdResult {
+    if rest.len() == 0 { return exp_df_jobproxy_help(mut r) }
+    let sub = rest[0].clone()
+    let subrest: [str] = if rest.len() > 1 { rest[1..rest.len()].clone() } else { [] }
+    if sub == "-h" || sub == "--help" { return exp_df_jobproxy_help(mut r) }
+    if sub == "start" {
+        if exp_has_help(subrest) { return exp_df_jobproxy_start_help(mut r) }
+        r.fail("dependency-firewall job-proxy start is not supported by blab: it launches a background TLS-inspecting proxy daemon and modifies system trust stores")
+        return r.clone()
+    }
+    if sub == "stop" {
+        if exp_has_help(subrest) { return exp_df_jobproxy_stop_help(mut r) }
+        r.fail("dependency-firewall job-proxy stop is not supported by blab: no managed proxy daemon can be running")
+        return r.clone()
+    }
+    if sub == "serve" {
+        r.fail("dependency-firewall job-proxy serve is not supported by blab: it requires the local TLS-inspecting proxy daemon")
+        return r.clone()
+    }
+    r.fail("unknown command \"$sub\" for \"glab dependency-firewall job-proxy\"")
+    r.clone()
+}
+
 pub fn run_dependency_firewall(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if words.len() == 0 { return exp_df_help(mut r) }
     let cmd = words[0].clone()
@@ -2393,32 +2565,7 @@ pub fn run_dependency_firewall(words: [str], cfg: Config, mut r: CmdResult) -> C
     if cmd == "-h" || cmd == "--help" { return exp_df_help(mut r) }
     if cmd == "package" { return exp_df_package(rest, cfg, mut r) }
     if cmd == "ci-summary" { return exp_df_cisummary(rest, cfg, mut r) }
-    if cmd == "job-proxy" {
-        if rest.len() == 0 { return exp_df_jobproxy_help(mut r) }
-        let sub = rest[0].clone()
-        let subrest: [str] = if rest.len() > 1 { rest[1..rest.len()].clone() } else { [] }
-        if sub == "-h" || sub == "--help" { return exp_df_jobproxy_help(mut r) }
-        if sub == "start" {
-            for w in subrest {
-                if w == "-h" || w == "--help" { return exp_df_jobproxy_start_help(mut r) }
-            }
-            r.fail("dependency-firewall job-proxy start is not supported by blab: it launches a background TLS-inspecting proxy daemon and modifies system trust stores")
-            return r.clone()
-        }
-        if sub == "stop" {
-            for w in subrest {
-                if w == "-h" || w == "--help" { return exp_df_jobproxy_stop_help(mut r) }
-            }
-            r.fail("dependency-firewall job-proxy stop is not supported by blab: no managed proxy daemon can be running")
-            return r.clone()
-        }
-        if sub == "serve" {
-            r.fail("dependency-firewall job-proxy serve is not supported by blab: it requires the local TLS-inspecting proxy daemon")
-            return r.clone()
-        }
-        r.fail("unknown command \"$sub\" for \"glab dependency-firewall job-proxy\"")
-        return r.clone()
-    }
+    if cmd == "job-proxy" { return exp_df_jobproxy_dispatch(rest, mut r) }
     for pm in ["npm", "pnpm", "yarn", "pip", "uv", "twine", "pipenv", "poetry", "maven", "gradle", "gem", "bundle", "cargo", "go"] {
         if cmd == pm { return exp_df_pm(pm, rest, mut r) }
     }
@@ -2759,18 +2906,7 @@ fn exp_repo_for_dir(cfg: Config, dir: str) -> Option<RepoRef> needs { std.sys.En
     let remotes = git_config_remotes(text)
     if remotes.len() == 0 { return .None }
     let want = cfg.global_value("remote_alias")
-    let url = ""
-    if want != "" {
-        for r in remotes { if r.0 == want { url = r.1.clone() } }
-    }
-    if url == "" {
-        for r in remotes { if r.0 == "origin" { url = r.1.clone() } }
-    }
-    if url == "" {
-        let .Some(first) = remotes.get_cloned(0) else { return .None }
-        url = first.1.clone()
-    }
-    parse_git_url(url)
+    parse_git_url(pick_remote_url(remotes, want))
 }
 
 fn exp_govern_policy_fetch(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -2873,57 +3009,65 @@ fn exp_govern_doctor(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult n
     r.clone()
 }
 
+fn exp_govern_setup_dispatch(rest: [str], mut r: CmdResult) -> CmdResult {
+    if exp_has_help(rest) { return exp_govern_setup_help(mut r) }
+    r.fail("govern setup is not supported by blab: installing coding agent hooks and plugins modifies Claude Code, OpenCode, Codex and Cursor configuration and the fallback sync job")
+    r.clone()
+}
+
+fn exp_govern_audit_dispatch(rest: [str], mut r: CmdResult) -> CmdResult {
+    if rest.len() == 0 { return exp_govern_audit_help(mut r) }
+    let sub2 = rest[0].clone()
+    let rest2: [str] = if rest.len() > 1 { rest[1..rest.len()].clone() } else { [] }
+    if sub2 == "-h" || sub2 == "--help" { return exp_govern_audit_help(mut r) }
+    if sub2 == "sync" {
+        if exp_has_help(rest2) { return exp_govern_audit_sync_help(mut r) }
+        r.fail("govern audit sync is not supported by blab: it reads local agent transcripts, redacts secrets and uploads audit events to GitLab")
+        return r.clone()
+    }
+    r.fail("unknown command \"$sub2\" for \"glab govern audit\"")
+    r.clone()
+}
+
+fn exp_govern_policy_dispatch(rest: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if rest.len() == 0 { return exp_govern_policy_help(mut r) }
+    let sub2 = rest[0].clone()
+    let rest2: [str] = if rest.len() > 1 { rest[1..rest.len()].clone() } else { [] }
+    if sub2 == "-h" || sub2 == "--help" { return exp_govern_policy_help(mut r) }
+    if sub2 == "fetch" { return exp_govern_policy_fetch(rest2, cfg, mut r) }
+    if sub2 == "pre-tool-use" {
+        if exp_has_help(rest2) { return exp_govern_policy_pretool_help(mut r) }
+        r.fail("govern policy pre-tool-use is not supported by blab: evaluating agent tool calls against the saved policy snapshot is not implemented")
+        return r.clone()
+    }
+    r.fail("unknown command \"$sub2\" for \"glab govern policy\"")
+    r.clone()
+}
+
+fn exp_govern_session_dispatch(rest: [str], mut r: CmdResult) -> CmdResult {
+    if rest.len() == 0 { return exp_govern_session_help(mut r) }
+    let sub2 = rest[0].clone()
+    let rest2: [str] = if rest.len() > 1 { rest[1..rest.len()].clone() } else { [] }
+    if sub2 == "-h" || sub2 == "--help" { return exp_govern_session_help(mut r) }
+    if sub2 == "start" || sub2 == "end" || sub2 == "attribution-headers" {
+        if exp_has_help(rest2) { return exp_govern_session_cmd_help(sub2.clone(), mut r) }
+        r.fail("govern session $sub2 is not supported by blab: recording Claude Code sessions for the MCP headers helper is not implemented")
+        return r.clone()
+    }
+    r.fail("unknown command \"$sub2\" for \"glab govern session\"")
+    r.clone()
+}
+
 fn exp_govern_dispatch(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if words.len() == 0 { return exp_govern_help(mut r) }
     let sub = words[0].clone()
     let rest: [str] = if words.len() > 1 { words[1..words.len()].clone() } else { [] }
     if sub == "-h" || sub == "--help" { return exp_govern_help(mut r) }
     if sub == "doctor" { return exp_govern_doctor(rest, cfg, mut r) }
-    if sub == "setup" {
-        for w in rest { if w == "-h" || w == "--help" { return exp_govern_setup_help(mut r) } }
-        r.fail("govern setup is not supported by blab: installing coding agent hooks and plugins modifies Claude Code, OpenCode, Codex and Cursor configuration and the fallback sync job")
-        return r.clone()
-    }
-    if sub == "audit" {
-        if rest.len() == 0 { return exp_govern_audit_help(mut r) }
-        let sub2 = rest[0].clone()
-        let rest2: [str] = if rest.len() > 1 { rest[1..rest.len()].clone() } else { [] }
-        if sub2 == "-h" || sub2 == "--help" { return exp_govern_audit_help(mut r) }
-        if sub2 == "sync" {
-            for w in rest2 { if w == "-h" || w == "--help" { return exp_govern_audit_sync_help(mut r) } }
-            r.fail("govern audit sync is not supported by blab: it reads local agent transcripts, redacts secrets and uploads audit events to GitLab")
-            return r.clone()
-        }
-        r.fail("unknown command \"$sub2\" for \"glab govern audit\"")
-        return r.clone()
-    }
-    if sub == "policy" {
-        if rest.len() == 0 { return exp_govern_policy_help(mut r) }
-        let sub2 = rest[0].clone()
-        let rest2: [str] = if rest.len() > 1 { rest[1..rest.len()].clone() } else { [] }
-        if sub2 == "-h" || sub2 == "--help" { return exp_govern_policy_help(mut r) }
-        if sub2 == "fetch" { return exp_govern_policy_fetch(rest2, cfg, mut r) }
-        if sub2 == "pre-tool-use" {
-            for w in rest2 { if w == "-h" || w == "--help" { return exp_govern_policy_pretool_help(mut r) } }
-            r.fail("govern policy pre-tool-use is not supported by blab: evaluating agent tool calls against the saved policy snapshot is not implemented")
-            return r.clone()
-        }
-        r.fail("unknown command \"$sub2\" for \"glab govern policy\"")
-        return r.clone()
-    }
-    if sub == "session" {
-        if rest.len() == 0 { return exp_govern_session_help(mut r) }
-        let sub2 = rest[0].clone()
-        let rest2: [str] = if rest.len() > 1 { rest[1..rest.len()].clone() } else { [] }
-        if sub2 == "-h" || sub2 == "--help" { return exp_govern_session_help(mut r) }
-        if sub2 == "start" || sub2 == "end" || sub2 == "attribution-headers" {
-            for w in rest2 { if w == "-h" || w == "--help" { return exp_govern_session_cmd_help(sub2.clone(), mut r) } }
-            r.fail("govern session $sub2 is not supported by blab: recording Claude Code sessions for the MCP headers helper is not implemented")
-            return r.clone()
-        }
-        r.fail("unknown command \"$sub2\" for \"glab govern session\"")
-        return r.clone()
-    }
+    if sub == "setup" { return exp_govern_setup_dispatch(rest, mut r) }
+    if sub == "audit" { return exp_govern_audit_dispatch(rest, mut r) }
+    if sub == "policy" { return exp_govern_policy_dispatch(rest, cfg, mut r) }
+    if sub == "session" { return exp_govern_session_dispatch(rest, mut r) }
     if sub == "setup-prompt-check" {
         r.fail("govern setup-prompt-check is not supported by blab")
         return r.clone()
@@ -2972,22 +3116,14 @@ fn exp_minder_update_help(mut r: CmdResult) -> CmdResult {
     r.clone()
 }
 
-pub fn run_minder(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    if words.len() == 0 {
-        r.fail("minder requires the external agent-client binary (GitLab Endpoint Agent Platform); blab does not download or run external programs")
-        return r.clone()
-    }
-    let sub = words[0].clone()
-    if sub == "-h" || sub == "--help" { return exp_minder_help(mut r) }
-    if sub == "update" {
-        let rest: [str] = if words.len() > 1 { words[1..words.len()].clone() } else { [] }
-        for w in rest { if w == "-h" || w == "--help" { return exp_minder_update_help(mut r) } }
-        r.fail("minder update is not supported by blab: it downloads and installs the external agent-client binary")
-        return r.clone()
-    }
-    if sub == "audit" || sub == "doctor" || sub == "setup" || sub == "policy" || sub == "session" || sub == "setup-prompt-check" {
-        return exp_govern_dispatch(words, cfg, mut r)
-    }
+fn exp_minder_update(words: [str], mut r: CmdResult) -> CmdResult {
+    let rest: [str] = if words.len() > 1 { words[1..words.len()].clone() } else { [] }
+    if exp_has_help(rest) { return exp_minder_update_help(mut r) }
+    r.fail("minder update is not supported by blab: it downloads and installs the external agent-client binary")
+    r.clone()
+}
+
+fn exp_minder_scan_flags(words: [str], mut r: CmdResult) -> Option<CmdResult> {
     let help_only = false
     let install = false
     let update = false
@@ -2999,14 +3135,32 @@ pub fn run_minder(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult need
         else if w == "--help" || w == "-h" { help_only = true }
         else { forwarded.push(w.clone()) }
     }
-    if help_only && forwarded.len() == 0 { return exp_minder_help(mut r) }
+    if help_only && forwarded.len() == 0 { return .Some(exp_minder_help(mut r)) }
     if install && update {
         r.fail("the --install and --update flags are mutually exclusive")
-        return r.clone()
+        return .Some(r.clone())
     }
     if install || update {
         r.fail("minder install/update is not supported by blab: it downloads, verifies and installs the external agent-client binary")
+        return .Some(r.clone())
+    }
+    .None
+}
+
+pub fn run_minder(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 {
+        r.fail("minder requires the external agent-client binary (GitLab Endpoint Agent Platform); blab does not download or run external programs")
         return r.clone()
+    }
+    let sub = words[0].clone()
+    if sub == "-h" || sub == "--help" { return exp_minder_help(mut r) }
+    if sub == "update" { return exp_minder_update(words, mut r) }
+    if sub == "audit" || sub == "doctor" || sub == "setup" || sub == "policy" || sub == "session" || sub == "setup-prompt-check" {
+        return exp_govern_dispatch(words, cfg, mut r)
+    }
+    match exp_minder_scan_flags(words, mut r) {
+        .Some(done) => return done,
+        .None => (),
     }
     r.fail("minder is not supported by blab for this command: glab forwards it to the external agent-client (GitLab Endpoint Agent Platform) binary, which blab does not download or run")
     r.clone()
@@ -3174,9 +3328,7 @@ fn exp_opentofu_state_list(words: [str], cfg: Config, mut r: CmdResult) -> CmdRe
         return r.clone()
     }
     if p.rest.len() != 0 { r.fail("accepts 0 arg(s), received ${p.rest.len()}"); return r.clone() }
-    let output = p.value("output", "text")
-    let filter = p.value("jq", "")
-    if !exp_validate_output(mut r, output, filter) { return r.clone() }
+    let .Some((output, filter)) = exp_out_filter(p, mut r) else { return r.clone() }
     let repo_flag = p.value("repo", "")
     let rt = exp_repo_and_target(cfg, repo_flag)
     let .Some((t, repo)) = rt else { r.fail("failed to determine the project: no repository found"); return r.clone() }
@@ -3219,6 +3371,35 @@ fn exp_opentofu_state_list(words: [str], cfg: Config, mut r: CmdResult) -> CmdRe
     r.clone()
 }
 
+fn exp_opentofu_state_serial_args(p: Parsed, mut r: CmdResult) -> Option<(str, Option<u64>)> {
+    if p.rest.len() < 1 || p.rest.len() > 2 {
+        r.fail("accepts between 1 and 2 arg(s), received ${p.rest.len()}")
+        return .None
+    }
+    let state_name = p.rest[0].clone()
+    let serial_opt: Option<u64> = .None
+    if p.rest.len() == 2 {
+        let raw_s = p.rest[1].clone()
+        let parsed_s = parse_u64(raw_s.clone())
+        if parsed_s is .None { r.fail("serial must be an integer, got \"$raw_s\""); return .None }
+        let .Some(sn) = parsed_s else { return .None }
+        serial_opt = .Some(sn)
+    }
+    .Some((state_name, serial_opt))
+}
+
+fn exp_opentofu_state_target(p: Parsed, cfg: Config, mut r: CmdResult) -> Option<(str, Target, RepoRef)> needs { std.sys.Env, std.sys.Fs } {
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return .None
+    }
+    let state_name = p.rest[0].clone()
+    let repo_flag = p.value("repo", "")
+    let rt = exp_repo_and_target(cfg, repo_flag)
+    let .Some((t, repo)) = rt else { r.fail("failed to determine the project: no repository found"); return .None }
+    .Some((state_name, t, repo))
+}
+
 fn exp_opentofu_state_download(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let specs: [FlagSpec] = [sw("help", 'h'), val("repo", 'R')]
     let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
@@ -3233,16 +3414,7 @@ fn exp_opentofu_state_download(words: [str], cfg: Config, mut r: CmdResult) -> C
         r.writeln("  -R, --repo  Select another repository.")
         return r.clone()
     }
-    if p.rest.len() < 1 || p.rest.len() > 2 { r.fail("accepts between 1 and 2 arg(s), received ${p.rest.len()}"); return r.clone() }
-    let state_name = p.rest[0].clone()
-    let serial_opt: Option<u64> = .None
-    if p.rest.len() == 2 {
-        let raw_s = p.rest[1].clone()
-        let parsed_s = parse_u64(raw_s.clone())
-        if parsed_s is .None { r.fail("serial must be an integer, got \"$raw_s\""); return r.clone() }
-        let .Some(sn) = parsed_s else { return r.clone() }
-        serial_opt = .Some(sn)
-    }
+    let .Some((state_name, serial_opt)) = exp_opentofu_state_serial_args(p, mut r) else { return r.clone() }
     let repo_flag = p.value("repo", "")
     let rt = exp_repo_and_target(cfg, repo_flag)
     let .Some((t, repo)) = rt else { r.fail("failed to determine the project: no repository found"); return r.clone() }
@@ -3273,11 +3445,7 @@ fn exp_opentofu_state_lock(words: [str], cfg: Config, mut r: CmdResult) -> CmdRe
         r.writeln("  -R, --repo  Select another repository.")
         return r.clone()
     }
-    if p.rest.len() != 1 { r.fail("accepts 1 arg(s), received ${p.rest.len()}"); return r.clone() }
-    let state_name = p.rest[0].clone()
-    let repo_flag = p.value("repo", "")
-    let rt = exp_repo_and_target(cfg, repo_flag)
-    let .Some((t, repo)) = rt else { r.fail("failed to determine the project: no repository found"); return r.clone() }
+    let .Some((state_name, t, repo)) = exp_opentofu_state_target(p, cfg, mut r) else { return r.clone() }
     let path = "projects/${pct_encode(repo.full)}/terraform/state/${pct_encode(state_name)}/lock"
     let .Some(reply) = exp_req(t, "POST", path, Body.None, [], mut r) else { return r.clone() }
     if !exp_check(mut r, reply, "") { return r.clone() }
@@ -3299,11 +3467,7 @@ fn exp_opentofu_state_unlock(words: [str], cfg: Config, mut r: CmdResult) -> Cmd
         r.writeln("  -R, --repo  Select another repository.")
         return r.clone()
     }
-    if p.rest.len() != 1 { r.fail("accepts 1 arg(s), received ${p.rest.len()}"); return r.clone() }
-    let state_name = p.rest[0].clone()
-    let repo_flag = p.value("repo", "")
-    let rt = exp_repo_and_target(cfg, repo_flag)
-    let .Some((t, repo)) = rt else { r.fail("failed to determine the project: no repository found"); return r.clone() }
+    let .Some((state_name, t, repo)) = exp_opentofu_state_target(p, cfg, mut r) else { return r.clone() }
     let path = "projects/${pct_encode(repo.full)}/terraform/state/${pct_encode(state_name)}/lock"
     let .Some(reply) = exp_req(t, "DELETE", path, Body.None, [], mut r) else { return r.clone() }
     if !exp_check(mut r, reply, "") { return r.clone() }
@@ -3326,20 +3490,8 @@ fn exp_opentofu_state_delete(words: [str], cfg: Config, mut r: CmdResult) -> Cmd
         r.writeln("  -R, --repo   Select another repository.")
         return r.clone()
     }
-    if p.rest.len() < 1 || p.rest.len() > 2 { r.fail("accepts between 1 and 2 arg(s), received ${p.rest.len()}"); return r.clone() }
-    let state_name = p.rest[0].clone()
-    let serial_opt: Option<u64> = .None
-    if p.rest.len() == 2 {
-        let raw_s = p.rest[1].clone()
-        let parsed_s = parse_u64(raw_s.clone())
-        if parsed_s is .None { r.fail("serial must be an integer, got \"$raw_s\""); return r.clone() }
-        let .Some(sn) = parsed_s else { return r.clone() }
-        serial_opt = .Some(sn)
-    }
-    if !p.bool_of("force") {
-        r.fail("--force required when not running interactively")
-        return r.clone()
-    }
+    let .Some((state_name, serial_opt)) = exp_opentofu_state_serial_args(p, mut r) else { return r.clone() }
+    if !exp_require_force(p, mut r) { return r.clone() }
     let repo_flag = p.value("repo", "")
     let rt = exp_repo_and_target(cfg, repo_flag)
     let .Some((t, repo)) = rt else { r.fail("failed to determine the project: no repository found"); return r.clone() }
@@ -3358,32 +3510,36 @@ fn exp_opentofu_state_delete(words: [str], cfg: Config, mut r: CmdResult) -> Cmd
     r.clone()
 }
 
+fn exp_opentofu_init_dispatch(rest: [str], mut r: CmdResult) -> CmdResult {
+    let specs: [FlagSpec] = [sw("help", 'h'), val("repo", 'R'), val("binary", 'b'), val("directory", 'd')]
+    let p = try { parse_flags(rest, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
+    if p.help() { return exp_opentofu_init_help(mut r) }
+    if p.rest.len() < 1 { r.fail("requires at least 1 arg(s), only received 0"); return r.clone() }
+    r.fail("opentofu init is not supported by blab: it runs the external OpenTofu or Terraform binary (tofu/terraform), and blab does not execute external programs")
+    r.clone()
+}
+
+fn exp_opentofu_state_dispatch(rest: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if rest.len() == 0 { return exp_opentofu_state_help(mut r) }
+    let sub = rest[0].clone()
+    let args: [str] = if rest.len() > 1 { rest[1..rest.len()].clone() } else { [] }
+    if sub == "-h" || sub == "--help" { return exp_opentofu_state_help(mut r) }
+    if sub == "list" { return exp_opentofu_state_list(args, cfg, mut r) }
+    if sub == "download" { return exp_opentofu_state_download(args, cfg, mut r) }
+    if sub == "lock" { return exp_opentofu_state_lock(args, cfg, mut r) }
+    if sub == "unlock" { return exp_opentofu_state_unlock(args, cfg, mut r) }
+    if sub == "delete" { return exp_opentofu_state_delete(args, cfg, mut r) }
+    r.fail("unknown command \"$sub\" for \"glab opentofu state\"")
+    r.clone()
+}
+
 pub fn run_opentofu(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if words.len() == 0 { return exp_opentofu_help(mut r) }
     let cmd = words[0].clone()
     let rest: [str] = if words.len() > 1 { words[1..words.len()].clone() } else { [] }
     if cmd == "-h" || cmd == "--help" { return exp_opentofu_help(mut r) }
-    if cmd == "init" {
-        let specs: [FlagSpec] = [sw("help", 'h'), val("repo", 'R'), val("binary", 'b'), val("directory", 'd')]
-        let p = try { parse_flags(rest, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
-        if p.help() { return exp_opentofu_init_help(mut r) }
-        if p.rest.len() < 1 { r.fail("requires at least 1 arg(s), only received 0"); return r.clone() }
-        r.fail("opentofu init is not supported by blab: it runs the external OpenTofu or Terraform binary (tofu/terraform), and blab does not execute external programs")
-        return r.clone()
-    }
-    if cmd == "state" {
-        if rest.len() == 0 { return exp_opentofu_state_help(mut r) }
-        let sub = rest[0].clone()
-        let args: [str] = if rest.len() > 1 { rest[1..rest.len()].clone() } else { [] }
-        if sub == "-h" || sub == "--help" { return exp_opentofu_state_help(mut r) }
-        if sub == "list" { return exp_opentofu_state_list(args, cfg, mut r) }
-        if sub == "download" { return exp_opentofu_state_download(args, cfg, mut r) }
-        if sub == "lock" { return exp_opentofu_state_lock(args, cfg, mut r) }
-        if sub == "unlock" { return exp_opentofu_state_unlock(args, cfg, mut r) }
-        if sub == "delete" { return exp_opentofu_state_delete(args, cfg, mut r) }
-        r.fail("unknown command \"$sub\" for \"glab opentofu state\"")
-        return r.clone()
-    }
+    if cmd == "init" { return exp_opentofu_init_dispatch(rest, mut r) }
+    if cmd == "state" { return exp_opentofu_state_dispatch(rest, cfg, mut r) }
     r.fail("unknown command \"$cmd\" for \"glab opentofu\"")
     r.clone()
 }
@@ -3616,14 +3772,86 @@ fn exp_rc_valid_state(state: str) -> bool {
     state == "disabled" || state == "enabled" || state == "dry_run"
 }
 
+fn exp_rc_rest_n(p: Parsed, n: u64, mut r: CmdResult) -> bool {
+    if p.rest.len() != n {
+        r.fail("accepts $n arg(s), received ${p.rest.len()}")
+        return false
+    }
+    true
+}
+
+fn exp_rc_parse_id(raw: str, what: str, mut r: CmdResult) -> Option<i64> {
+    let parsed = parse_i64(raw.clone())
+    if parsed is .None {
+        r.fail("invalid $what: \"$raw\"")
+        return .None
+    }
+    let .Some(id) = parsed else { return .None }
+    .Some(id)
+}
+
+fn exp_rc_plain_cid(p: Parsed, mut r: CmdResult) -> Option<i64> {
+    if !exp_rc_rest_n(p, 1, mut r) { return .None }
+    exp_rc_parse_id(p.rest[0].clone(), "runner controller ID", mut r)
+}
+
+fn exp_rc_out_cid(p: Parsed, mut r: CmdResult) -> Option<(str, str, i64)> {
+    if !exp_rc_rest_n(p, 1, mut r) { return .None }
+    let .Some((output, filter)) = exp_out_filter(p, mut r) else { return .None }
+    let .Some(cid) = exp_rc_parse_id(p.rest[0].clone(), "runner controller ID", mut r) else { return .None }
+    .Some((output, filter, cid))
+}
+
+fn exp_rc_token_pair(p: Parsed, mut r: CmdResult) -> Option<(i64, i64)> {
+    let raw_c = p.rest[0].clone()
+    let raw_t = p.rest[1].clone()
+    let .Some(cid) = exp_rc_parse_id(raw_c, "runner controller ID", mut r) else { return .None }
+    let .Some(tid) = exp_rc_parse_id(raw_t, "token ID", mut r) else { return .None }
+    .Some((cid, tid))
+}
+
+fn exp_rc_scope_kind(p: Parsed, mut r: CmdResult) -> Option<(bool, Vec<str>)> {
+    let instance = p.bool_of("instance")
+    let runner_raws = p.sliced("runner")
+    if instance && runner_raws.len() > 0 {
+        r.fail("if any flags in the group [instance runner] are set none of the others can be")
+        return .None
+    }
+    if !instance && runner_raws.len() == 0 {
+        r.fail("one of the flags in the group [instance runner] is required")
+        return .None
+    }
+    .Some((instance, runner_raws))
+}
+
+fn exp_rc_runner_ids(runner_raws: Vec<str>, mut r: CmdResult) -> Option<Vec<i64>> {
+    let runner_ids: Vec<i64> = []
+    for raw in runner_raws {
+        let pr = parse_i64(raw.clone())
+        if pr is .None { r.fail("invalid runner ID: \"$raw\""); return .None }
+        let .Some(rid) = pr else { return .None }
+        runner_ids.push(rid)
+    }
+    .Some(runner_ids)
+}
+
+fn exp_rc_add_state(p: Parsed, mut pairs: Vec<(str, J)>, mut r: CmdResult) -> bool {
+    if !p.has("state") { return true }
+    let state = p.value("state", "")
+    if !exp_rc_valid_state(state.clone()) {
+        r.fail("invalid argument \"$state\" for \"--state\" flag: must be one of: disabled, enabled, dry_run")
+        return false
+    }
+    pairs.push(("state", .Str(state)))
+    true
+}
+
 fn exp_rc_list(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let specs: [FlagSpec] = [sw("help", 'h'), val("output", 'F'), val("jq", 0), val("page", 'p'), val("per-page", 'P')]
     let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
     if p.help() { return exp_rc_list_help(mut r) }
-    if p.rest.len() != 0 { r.fail("accepts 0 arg(s), received ${p.rest.len()}"); return r.clone() }
-    let output = p.value("output", "text")
-    let filter = p.value("jq", "")
-    if !exp_validate_output(mut r, output, filter) { return r.clone() }
+    if !exp_rc_rest_n(p, 0, mut r) { return r.clone() }
+    let .Some((output, filter)) = exp_out_filter(p, mut r) else { return r.clone() }
     let page = p.value("page", "1")
     let per_page = p.value("per-page", "30")
     let t = target_for(cfg, "", "")
@@ -3648,14 +3876,7 @@ fn exp_rc_get(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { 
     let specs: [FlagSpec] = [sw("help", 'h'), val("output", 'F'), val("jq", 0)]
     let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
     if p.help() { return exp_rc_get_help(mut r) }
-    if p.rest.len() != 1 { r.fail("accepts 1 arg(s), received ${p.rest.len()}"); return r.clone() }
-    let output = p.value("output", "text")
-    let filter = p.value("jq", "")
-    if !exp_validate_output(mut r, output, filter) { return r.clone() }
-    let raw_id = p.rest[0].clone()
-    let parsed_id = parse_i64(raw_id.clone())
-    if parsed_id is .None { r.fail("invalid runner controller ID: \"$raw_id\""); return r.clone() }
-    let .Some(cid) = parsed_id else { return r.clone() }
+    let .Some((output, filter, cid)) = exp_rc_out_cid(p, mut r) else { return r.clone() }
     let t = target_for(cfg, "", "")
     let .Some(reply) = exp_req_ok(t, "GET", "runner_controllers/${cid}", Body.None, [], mut r, "failed to get runner controller") else { return r.clone() }
     if output == "json" { return exp_emit_raw(mut r, reply.body.view_of(), filter) }
@@ -3676,21 +3897,12 @@ fn exp_rc_create(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs
     let specs: [FlagSpec] = [sw("help", 'h'), val("output", 'F'), val("jq", 0), val("description", 'd'), val("state", 0)]
     let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
     if p.help() { return exp_rc_create_help(mut r) }
-    if p.rest.len() != 0 { r.fail("accepts 0 arg(s), received ${p.rest.len()}"); return r.clone() }
-    let output = p.value("output", "text")
-    let filter = p.value("jq", "")
-    if !exp_validate_output(mut r, output, filter) { return r.clone() }
+    if !exp_rc_rest_n(p, 0, mut r) { return r.clone() }
+    let .Some((output, filter)) = exp_out_filter(p, mut r) else { return r.clone() }
     let pairs: Vec<(str, J)> = []
     let desc = p.value("description", "")
     if desc != "" { pairs.push(("description", .Str(desc))) }
-    if p.has("state") {
-        let state = p.value("state", "")
-        if !exp_rc_valid_state(state.clone()) {
-            r.fail("invalid argument \"$state\" for \"--state\" flag: must be one of: disabled, enabled, dry_run")
-            return r.clone()
-        }
-        pairs.push(("state", .Str(state)))
-    }
+    if !exp_rc_add_state(p, mut pairs, mut r) { return r.clone() }
     let t = target_for(cfg, "", "")
     let payload = exp_json_str(exp_obj(pairs))
     let .Some(reply) = exp_req_ok(t, "POST", "runner_controllers", Body.Json { data: payload }, [], mut r, "failed to create runner controller") else { return r.clone() }
@@ -3705,28 +3917,14 @@ fn exp_rc_update(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs
     let specs: [FlagSpec] = [sw("help", 'h'), val("output", 'F'), val("jq", 0), val("description", 'd'), val("state", 0)]
     let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
     if p.help() { return exp_rc_update_help(mut r) }
-    if p.rest.len() != 1 { r.fail("accepts 1 arg(s), received ${p.rest.len()}"); return r.clone() }
-    let output = p.value("output", "text")
-    let filter = p.value("jq", "")
-    if !exp_validate_output(mut r, output, filter) { return r.clone() }
-    let raw_id = p.rest[0].clone()
-    let parsed_id = parse_i64(raw_id.clone())
-    if parsed_id is .None { r.fail("invalid runner controller ID: \"$raw_id\""); return r.clone() }
-    let .Some(cid) = parsed_id else { return r.clone() }
+    let .Some((output, filter, cid)) = exp_rc_out_cid(p, mut r) else { return r.clone() }
     if !p.has("description") && !p.has("state") {
         r.fail("at least one of the flags in the group [description state] is required")
         return r.clone()
     }
     let pairs: Vec<(str, J)> = []
     if p.has("description") { pairs.push(("description", .Str(p.value("description", "")))) }
-    if p.has("state") {
-        let state = p.value("state", "")
-        if !exp_rc_valid_state(state.clone()) {
-            r.fail("invalid argument \"$state\" for \"--state\" flag: must be one of: disabled, enabled, dry_run")
-            return r.clone()
-        }
-        pairs.push(("state", .Str(state)))
-    }
+    if !exp_rc_add_state(p, mut pairs, mut r) { return r.clone() }
     let t = target_for(cfg, "", "")
     let payload = exp_json_str(exp_obj(pairs))
     let .Some(reply) = exp_req_ok(t, "PUT", "runner_controllers/${cid}", Body.Json { data: payload }, [], mut r, "failed to update runner controller") else { return r.clone() }
@@ -3741,15 +3939,8 @@ fn exp_rc_delete(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs
     let specs: [FlagSpec] = [sw("help", 'h'), sw("force", 'f')]
     let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
     if p.help() { return exp_rc_delete_help(mut r) }
-    if p.rest.len() != 1 { r.fail("accepts 1 arg(s), received ${p.rest.len()}"); return r.clone() }
-    let raw_id = p.rest[0].clone()
-    let parsed_id = parse_i64(raw_id.clone())
-    if parsed_id is .None { r.fail("invalid runner controller ID: \"$raw_id\""); return r.clone() }
-    let .Some(cid) = parsed_id else { return r.clone() }
-    if !p.bool_of("force") {
-        r.fail("--force required when not running interactively")
-        return r.clone()
-    }
+    let .Some(cid) = exp_rc_plain_cid(p, mut r) else { return r.clone() }
+    if !exp_require_force(p, mut r) { return r.clone() }
     let t = target_for(cfg, "", "")
     let .Some(reply) = exp_req_ok(t, "DELETE", "runner_controllers/${cid}", Body.None, [], mut r, "failed to delete runner controller") else { return r.clone() }
     let _ = reply
@@ -3761,14 +3952,7 @@ fn exp_rc_scope_list(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult n
     let specs: [FlagSpec] = [sw("help", 'h'), val("output", 'F'), val("jq", 0)]
     let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
     if p.help() { return exp_rc_scope_list_help(mut r) }
-    if p.rest.len() != 1 { r.fail("accepts 1 arg(s), received ${p.rest.len()}"); return r.clone() }
-    let output = p.value("output", "text")
-    let filter = p.value("jq", "")
-    if !exp_validate_output(mut r, output, filter) { return r.clone() }
-    let raw_id = p.rest[0].clone()
-    let parsed_id = parse_i64(raw_id.clone())
-    if parsed_id is .None { r.fail("invalid runner controller ID: \"$raw_id\""); return r.clone() }
-    let .Some(cid) = parsed_id else { return r.clone() }
+    let .Some((output, filter, cid)) = exp_rc_out_cid(p, mut r) else { return r.clone() }
     let t = target_for(cfg, "", "")
     let .Some(reply) = exp_req_ok(t, "GET", "runner_controllers/${cid}/scopes", Body.None, [], mut r, "failed to list runner controller scopes") else { return r.clone() }
     if output == "json" { return exp_emit_raw(mut r, reply.body.view_of(), filter) }
@@ -3794,31 +3978,9 @@ fn exp_rc_scope_create(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult
     let specs: [FlagSpec] = [sw("help", 'h'), val("output", 'F'), val("jq", 0), sw("instance", 0), val("runner", 0)]
     let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
     if p.help() { return exp_rc_scope_create_help(mut r) }
-    if p.rest.len() != 1 { r.fail("accepts 1 arg(s), received ${p.rest.len()}"); return r.clone() }
-    let output = p.value("output", "text")
-    let filter = p.value("jq", "")
-    if !exp_validate_output(mut r, output, filter) { return r.clone() }
-    let raw_id = p.rest[0].clone()
-    let parsed_id = parse_i64(raw_id.clone())
-    if parsed_id is .None { r.fail("invalid runner controller ID: \"$raw_id\""); return r.clone() }
-    let .Some(cid) = parsed_id else { return r.clone() }
-    let instance = p.bool_of("instance")
-    let runner_raws = p.sliced("runner")
-    if instance && runner_raws.len() > 0 {
-        r.fail("if any flags in the group [instance runner] are set none of the others can be")
-        return r.clone()
-    }
-    if !instance && runner_raws.len() == 0 {
-        r.fail("one of the flags in the group [instance runner] is required")
-        return r.clone()
-    }
-    let runner_ids: Vec<i64> = []
-    for raw in runner_raws {
-        let pr = parse_i64(raw.clone())
-        if pr is .None { r.fail("invalid runner ID: \"$raw\""); return r.clone() }
-        let .Some(rid) = pr else { return r.clone() }
-        runner_ids.push(rid)
-    }
+    let .Some((output, filter, cid)) = exp_rc_out_cid(p, mut r) else { return r.clone() }
+    let .Some((instance, runner_raws)) = exp_rc_scope_kind(p, mut r) else { return r.clone() }
+    let .Some(runner_ids) = exp_rc_runner_ids(runner_raws, mut r) else { return r.clone() }
     let t = target_for(cfg, "", "")
     let results: Vec<J> = []
     let msgs: Vec<str> = []
@@ -3846,32 +4008,10 @@ fn exp_rc_scope_delete(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult
     let specs: [FlagSpec] = [sw("help", 'h'), sw("force", 'f'), sw("instance", 0), val("runner", 0)]
     let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
     if p.help() { return exp_rc_scope_delete_help(mut r) }
-    if p.rest.len() != 1 { r.fail("accepts 1 arg(s), received ${p.rest.len()}"); return r.clone() }
-    let raw_id = p.rest[0].clone()
-    let parsed_id = parse_i64(raw_id.clone())
-    if parsed_id is .None { r.fail("invalid runner controller ID: \"$raw_id\""); return r.clone() }
-    let .Some(cid) = parsed_id else { return r.clone() }
-    let instance = p.bool_of("instance")
-    let runner_raws = p.sliced("runner")
-    if instance && runner_raws.len() > 0 {
-        r.fail("if any flags in the group [instance runner] are set none of the others can be")
-        return r.clone()
-    }
-    if !instance && runner_raws.len() == 0 {
-        r.fail("one of the flags in the group [instance runner] is required")
-        return r.clone()
-    }
-    if !p.bool_of("force") {
-        r.fail("--force required when not running interactively")
-        return r.clone()
-    }
-    let runner_ids: Vec<i64> = []
-    for raw in runner_raws {
-        let pr = parse_i64(raw.clone())
-        if pr is .None { r.fail("invalid runner ID: \"$raw\""); return r.clone() }
-        let .Some(rid) = pr else { return r.clone() }
-        runner_ids.push(rid)
-    }
+    let .Some(cid) = exp_rc_plain_cid(p, mut r) else { return r.clone() }
+    let .Some((instance, runner_raws)) = exp_rc_scope_kind(p, mut r) else { return r.clone() }
+    if !exp_require_force(p, mut r) { return r.clone() }
+    let .Some(runner_ids) = exp_rc_runner_ids(runner_raws, mut r) else { return r.clone() }
     let t = target_for(cfg, "", "")
     if instance {
         let .Some(reply) = exp_req_ok(t, "DELETE", "runner_controllers/${cid}/scopes/instance", Body.None, [], mut r, "failed to remove instance-level scope") else { return r.clone() }
@@ -3891,14 +4031,7 @@ fn exp_rc_token_list(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult n
     let specs: [FlagSpec] = [sw("help", 'h'), val("output", 'F'), val("jq", 0), val("page", 'p'), val("per-page", 'P')]
     let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
     if p.help() { return exp_rc_token_list_help(mut r) }
-    if p.rest.len() != 1 { r.fail("accepts 1 arg(s), received ${p.rest.len()}"); return r.clone() }
-    let output = p.value("output", "text")
-    let filter = p.value("jq", "")
-    if !exp_validate_output(mut r, output, filter) { return r.clone() }
-    let raw_id = p.rest[0].clone()
-    let parsed_id = parse_i64(raw_id.clone())
-    if parsed_id is .None { r.fail("invalid runner controller ID: \"$raw_id\""); return r.clone() }
-    let .Some(cid) = parsed_id else { return r.clone() }
+    let .Some((output, filter, cid)) = exp_rc_out_cid(p, mut r) else { return r.clone() }
     let page = p.value("page", "1")
     let per_page = p.value("per-page", "30")
     let t = target_for(cfg, "", "")
@@ -3927,14 +4060,7 @@ fn exp_rc_token_create(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult
     let specs: [FlagSpec] = [sw("help", 'h'), val("output", 'F'), val("jq", 0), val("description", 'd')]
     let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
     if p.help() { return exp_rc_token_create_help(mut r) }
-    if p.rest.len() != 1 { r.fail("accepts 1 arg(s), received ${p.rest.len()}"); return r.clone() }
-    let output = p.value("output", "text")
-    let filter = p.value("jq", "")
-    if !exp_validate_output(mut r, output, filter) { return r.clone() }
-    let raw_id = p.rest[0].clone()
-    let parsed_id = parse_i64(raw_id.clone())
-    if parsed_id is .None { r.fail("invalid runner controller ID: \"$raw_id\""); return r.clone() }
-    let .Some(cid) = parsed_id else { return r.clone() }
+    let .Some((output, filter, cid)) = exp_rc_out_cid(p, mut r) else { return r.clone() }
     let pairs: Vec<(str, J)> = []
     let desc = p.value("description", "")
     if desc != "" { pairs.push(("description", .Str(desc))) }
@@ -3955,19 +4081,9 @@ fn exp_rc_token_revoke(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult
     let specs: [FlagSpec] = [sw("help", 'h'), sw("force", 'f')]
     let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
     if p.help() { return exp_rc_token_revoke_help(mut r) }
-    if p.rest.len() != 2 { r.fail("accepts 2 arg(s), received ${p.rest.len()}"); return r.clone() }
-    let raw_c = p.rest[0].clone()
-    let raw_t = p.rest[1].clone()
-    let pc = parse_i64(raw_c.clone())
-    if pc is .None { r.fail("invalid runner controller ID: \"$raw_c\""); return r.clone() }
-    let pt = parse_i64(raw_t.clone())
-    if pt is .None { r.fail("invalid token ID: \"$raw_t\""); return r.clone() }
-    let .Some(cid) = pc else { return r.clone() }
-    let .Some(tid) = pt else { return r.clone() }
-    if !p.bool_of("force") {
-        r.fail("--force required when not running interactively")
-        return r.clone()
-    }
+    if !exp_rc_rest_n(p, 2, mut r) { return r.clone() }
+    let .Some((cid, tid)) = exp_rc_token_pair(p, mut r) else { return r.clone() }
+    if !exp_require_force(p, mut r) { return r.clone() }
     let t = target_for(cfg, "", "")
     let .Some(reply) = exp_req_ok(t, "DELETE", "runner_controllers/${cid}/tokens/${tid}", Body.None, [], mut r, "failed to revoke runner controller token") else { return r.clone() }
     let _ = reply
@@ -3979,22 +4095,10 @@ fn exp_rc_token_rotate(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult
     let specs: [FlagSpec] = [sw("help", 'h'), sw("force", 'f'), val("output", 'F'), val("jq", 0)]
     let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
     if p.help() { return exp_rc_token_rotate_help(mut r) }
-    if p.rest.len() != 2 { r.fail("accepts 2 arg(s), received ${p.rest.len()}"); return r.clone() }
-    let output = p.value("output", "text")
-    let filter = p.value("jq", "")
-    if !exp_validate_output(mut r, output, filter) { return r.clone() }
-    let raw_c = p.rest[0].clone()
-    let raw_t = p.rest[1].clone()
-    let pc = parse_i64(raw_c.clone())
-    if pc is .None { r.fail("invalid runner controller ID: \"$raw_c\""); return r.clone() }
-    let pt = parse_i64(raw_t.clone())
-    if pt is .None { r.fail("invalid token ID: \"$raw_t\""); return r.clone() }
-    let .Some(cid) = pc else { return r.clone() }
-    let .Some(tid) = pt else { return r.clone() }
-    if !p.bool_of("force") {
-        r.fail("--force required when not running interactively")
-        return r.clone()
-    }
+    if !exp_rc_rest_n(p, 2, mut r) { return r.clone() }
+    let .Some((output, filter)) = exp_out_filter(p, mut r) else { return r.clone() }
+    let .Some((cid, tid)) = exp_rc_token_pair(p, mut r) else { return r.clone() }
+    if !exp_require_force(p, mut r) { return r.clone() }
     let t = target_for(cfg, "", "")
     let .Some(reply) = exp_req_ok(t, "POST", "runner_controllers/${cid}/tokens/${tid}/rotate", Body.None, [], mut r, "failed to rotate runner controller token") else { return r.clone() }
     if output == "json" { return exp_emit_raw(mut r, reply.body.view_of(), filter) }
@@ -4004,6 +4108,31 @@ fn exp_rc_token_rotate(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult
     r.writeln("Token: ${exp_j_text(j_get(tk, "token"))}")
     r.writeln("")
     r.writeln("Warning: Save this token. You cannot view it again.")
+    r.clone()
+}
+
+fn exp_rc_scope_dispatch(rest: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if rest.len() == 0 { return exp_rc_scope_help(mut r) }
+    let sub = rest[0].clone()
+    let args: [str] = if rest.len() > 1 { rest[1..rest.len()].clone() } else { [] }
+    if sub == "-h" || sub == "--help" { return exp_rc_scope_help(mut r) }
+    if sub == "list" { return exp_rc_scope_list(args, cfg, mut r) }
+    if sub == "create" { return exp_rc_scope_create(args, cfg, mut r) }
+    if sub == "delete" { return exp_rc_scope_delete(args, cfg, mut r) }
+    r.fail("unknown command \"$sub\" for \"glab runner-controller scope\"")
+    r.clone()
+}
+
+fn exp_rc_token_dispatch(rest: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if rest.len() == 0 { return exp_rc_token_help(mut r) }
+    let sub = rest[0].clone()
+    let args: [str] = if rest.len() > 1 { rest[1..rest.len()].clone() } else { [] }
+    if sub == "-h" || sub == "--help" { return exp_rc_token_help(mut r) }
+    if sub == "list" { return exp_rc_token_list(args, cfg, mut r) }
+    if sub == "create" { return exp_rc_token_create(args, cfg, mut r) }
+    if sub == "revoke" { return exp_rc_token_revoke(args, cfg, mut r) }
+    if sub == "rotate" { return exp_rc_token_rotate(args, cfg, mut r) }
+    r.fail("unknown command \"$sub\" for \"glab runner-controller token\"")
     r.clone()
 }
 
@@ -4017,29 +4146,8 @@ pub fn run_runner_controller(words: [str], cfg: Config, mut r: CmdResult) -> Cmd
     if cmd == "create" { return exp_rc_create(rest, cfg, mut r) }
     if cmd == "update" { return exp_rc_update(rest, cfg, mut r) }
     if cmd == "delete" { return exp_rc_delete(rest, cfg, mut r) }
-    if cmd == "scope" {
-        if rest.len() == 0 { return exp_rc_scope_help(mut r) }
-        let sub = rest[0].clone()
-        let args: [str] = if rest.len() > 1 { rest[1..rest.len()].clone() } else { [] }
-        if sub == "-h" || sub == "--help" { return exp_rc_scope_help(mut r) }
-        if sub == "list" { return exp_rc_scope_list(args, cfg, mut r) }
-        if sub == "create" { return exp_rc_scope_create(args, cfg, mut r) }
-        if sub == "delete" { return exp_rc_scope_delete(args, cfg, mut r) }
-        r.fail("unknown command \"$sub\" for \"glab runner-controller scope\"")
-        return r.clone()
-    }
-    if cmd == "token" {
-        if rest.len() == 0 { return exp_rc_token_help(mut r) }
-        let sub = rest[0].clone()
-        let args: [str] = if rest.len() > 1 { rest[1..rest.len()].clone() } else { [] }
-        if sub == "-h" || sub == "--help" { return exp_rc_token_help(mut r) }
-        if sub == "list" { return exp_rc_token_list(args, cfg, mut r) }
-        if sub == "create" { return exp_rc_token_create(args, cfg, mut r) }
-        if sub == "revoke" { return exp_rc_token_revoke(args, cfg, mut r) }
-        if sub == "rotate" { return exp_rc_token_rotate(args, cfg, mut r) }
-        r.fail("unknown command \"$sub\" for \"glab runner-controller token\"")
-        return r.clone()
-    }
+    if cmd == "scope" { return exp_rc_scope_dispatch(rest, cfg, mut r) }
+    if cmd == "token" { return exp_rc_token_dispatch(rest, cfg, mut r) }
     r.fail("unknown command \"$cmd\" for \"glab runner-controller\"")
     r.clone()
 }
@@ -4118,15 +4226,20 @@ fn exp_security_project_id(t: Target, repo: RepoRef, mut r: CmdResult) -> Option
     .Some(id)
 }
 
+fn exp_security_target(p: Parsed, cfg: Config, mut r: CmdResult) -> Option<(str, Target, RepoRef)> needs { std.sys.Env, std.sys.Fs } {
+    if !exp_rc_rest_n(p, 1, mut r) { return .None }
+    let profile = p.rest[0].clone()
+    let repo_flag = p.value("repo", "")
+    let rt = exp_repo_and_target(cfg, repo_flag)
+    let .Some((t, repo)) = rt else { r.fail("failed to resolve the project: no repository found"); return .None }
+    .Some((profile, t, repo))
+}
+
 fn exp_security_enable_disable(action: str, words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let specs: [FlagSpec] = [sw("help", 'h'), val("repo", 'R')]
     let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
     if p.help() { return exp_security_cmd_help(action, mut r) }
-    if p.rest.len() != 1 { r.fail("accepts 1 arg(s), received ${p.rest.len()}"); return r.clone() }
-    let profile = p.rest[0].clone()
-    let repo_flag = p.value("repo", "")
-    let rt = exp_repo_and_target(cfg, repo_flag)
-    let .Some((t, repo)) = rt else { r.fail("failed to resolve the project: no repository found"); return r.clone() }
+    let .Some((profile, t, repo)) = exp_security_target(p, cfg, mut r) else { return r.clone() }
     let pid_opt = exp_security_project_id(t, repo, mut r)
     let .Some(pid) = pid_opt else { return r.clone() }
     let mutation = if action == "enable" {
@@ -4175,11 +4288,7 @@ fn exp_security_status(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult
     let specs: [FlagSpec] = [sw("help", 'h'), val("repo", 'R')]
     let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
     if p.help() { return exp_security_cmd_help("status", mut r) }
-    if p.rest.len() != 1 { r.fail("accepts 1 arg(s), received ${p.rest.len()}"); return r.clone() }
-    let profile = p.rest[0].clone()
-    let repo_flag = p.value("repo", "")
-    let rt = exp_repo_and_target(cfg, repo_flag)
-    let .Some((t, repo)) = rt else { r.fail("failed to resolve the project: no repository found"); return r.clone() }
+    let .Some((profile, t, repo)) = exp_security_target(p, cfg, mut r) else { return r.clone() }
     let query = "query($$fullPath: ID!) { project(fullPath: $$fullPath) { scanProfileStatuses { status scanProfile { id name scanType } } } }"
     let variables = exp_obj([("fullPath", .Str(repo.full.clone()))])
     let .Some(reply) = exp_graphql_post(t, query, variables, mut r) else { return r.clone() }

@@ -1,0 +1,697 @@
+/// Resource commands: search, todo, user, work-items, incident, iteration and timelog.
+namespace blab
+
+// ---------- shared helpers ----------
+
+fn res3_quote(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let v: J = .Str(s.clone())
+    write_json(v, .Plain, mut b)
+    b.to_str() ?? "\"\""
+}
+
+fn res3_parse(words: [str], specs: [FlagSpec], mut r: CmdResult) -> Option<Parsed> {
+    res1_parse(words, specs, mut r)
+}
+
+fn res3_json_flag_check(p: Parsed, mut r: CmdResult) -> Option<(str, str)> {
+    res1_json_flag_check(p, mut r)
+}
+
+fn res3_emit_raw(reply: Reply, jq: str, mut r: CmdResult) {
+    res1_emit_json(reply, jq, mut r)
+}
+
+fn res3_emit_value(v: J, jq: str, mut r: CmdResult) {
+    res1_emit_json_value(v, jq, mut r)
+}
+
+fn res3_call(t: Target, method: str, path: str, move body: Body, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    res1_call(t, method, path, move body, mut r)
+}
+
+fn res3_get(t: Target, path: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    res3_call(t, "GET", path, Body.None, mut r)
+}
+
+fn res3_post(t: Target, path: str, json: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    res3_call(t, "POST", path, Body.Json { data: json.clone() }, mut r)
+}
+
+fn res3_put(t: Target, path: str, json: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    res3_call(t, "PUT", path, Body.Json { data: json.clone() }, mut r)
+}
+
+
+fn res3_with_query(path: str, pairs: Vec<(str, str)>) -> str {
+    res1_with_query(path, pairs)
+}
+
+fn res3_j_num_text(v: J, key: str) -> str {
+    res1_j_num_text(v, key)
+}
+
+fn res3_j_int(v: J, key: str) -> i64 {
+    match j_get(v, key) {
+        .Int(n) => n,
+        .Num(x) => x.to_i64(),
+        .Str(s) => parse_i64(s) ?? 0,
+        _ => 0,
+    }
+}
+
+fn res3_j_nested(v: J, outer: str, inner: str) -> J {
+    let o = j_get(v, outer)
+    j_get(o, inner)
+}
+
+fn res3_j_nested_text(v: J, outer: str, inner: str) -> str {
+    let x = res3_j_nested(v, outer, inner)
+    res1_j_value_text(x)
+}
+
+
+fn res3_j_labels(v: J, key: str) -> str {
+    let xs = j_arr(v, key)
+    let out: Vec<str> = []
+    for x in xs {
+        match x {
+            .Str(s) => out.push(s.clone()),
+            _ => (),
+        }
+    }
+    std.text.join(out, ", ")
+}
+
+fn res3_obj_ordered(pairs: Vec<(str, J)>) -> J {
+    res2_obj(pairs)
+}
+
+fn res3_obj_sorted(pairs: Vec<(str, J)>) -> J {
+    let keys: Vec<str> = []
+    for (k, _) in pairs {
+        keys.push(k.clone())
+    }
+    keys.sort_by({ (a: str, b: str) -> std.Ordering => std.bytes.cmp(a, b) })
+    let ps: Vec<Pair> = []
+    for k in keys {
+        for (pk, pv) in pairs {
+            if pk == k {
+                ps.push(Pair { key: pk.clone(), val: pv.clone() })
+            }
+        }
+    }
+    .Obj(ps)
+}
+
+fn res3_stdin_text() -> str needs { std.sys.Stdio } {
+    res1_stdin_text()
+}
+
+fn res3_proj(cfg: Config, repo_flag: str, mut r: CmdResult) -> Option<(Target, str, str)> needs { std.sys.Env, std.sys.Fs } {
+    res1_proj(cfg, repo_flag, mut r)
+}
+
+fn res3_scope(cfg: Config, group: str, repo_flag: str, mut r: CmdResult) -> Option<(Target, str, bool)> needs { std.sys.Env, std.sys.Fs } {
+    if group != "" {
+        let t = target_for(cfg, repo_flag, "")
+        return .Some((t, group.clone(), true))
+    }
+    let repo_opt = resolve_repo(cfg, repo_flag)
+    let .Some(repo) = repo_opt else {
+        r.fail("unable to determine scope: run from within a project, specify --group, or use -R/ --repo flag")
+        return .None
+    }
+    let t = target_for(cfg, repo_flag, "")
+    .Some((t, repo.full.clone(), false))
+}
+
+fn res3_total_header(reply: Reply) -> u64 {
+    res1_total_header(reply)
+}
+
+fn res3_plural(n: u64, word: str) -> str {
+    res1_plural(n, word)
+}
+
+fn res3_is_date_ymd(s: str) -> bool {
+    if s.len() != 10 { return false }
+    let d: [u8] = s
+    if d[4] != '-' || d[7] != '-' { return false }
+    for i in 0..10 {
+        if i == 4 || i == 7 { continue }
+        if d[i] < '0' || d[i] > '9' { return false }
+    }
+    true
+}
+
+fn res3_date_param(s: str) -> str {
+    if res3_is_date_ymd(s) { "${s}T00:00:00Z" } else { s.clone() }
+}
+
+fn res3_parse_rel(s: str) -> Option<(i64, str)> {
+    if s.len() < 2 { return .None }
+    let unit = s[s.len() - 1..s.len()].clone()
+    let unit_name = if unit == "d" { "DAY".clone() }
+        else if unit == "w" { "WEEK".clone() }
+        else if unit == "m" { "MONTH".clone() }
+        else if unit == "y" { "YEAR".clone() }
+        else { return .None }
+    let body = s[0..s.len() - 1].clone()
+    let .Some(n) = parse_i64(body) else { return .None }
+    if n < -9999 || n > 9999 { return .None }
+    .Some((n, unit_name))
+}
+
+fn res3_valid_date_filter(s: str) -> bool {
+    if res3_parse_rel(s) is .Some(_) { return true }
+    if res3_is_date_ymd(s) { return true }
+    if s.len() >= 20 && res3_is_date_ymd(s[0..10].clone()) && s.byte(10) == 'T' { return true }
+    false
+}
+
+fn res3_count_word(n: i64, word: str) -> str {
+    if n == 1 { "1 $word" } else { "$n ${word}s" }
+}
+
+fn res3_now_epoch() -> i64 needs { std.sys.Fs } {
+    let btime: i64 = 0
+    let stat = read_file_text("/proc/stat") ?? ""
+    for line in stat.lines() {
+        if line.starts_with("btime ") {
+            let t = line[6..line.len()].trim().clone()
+            btime = parse_i64(t) ?? 0
+        }
+    }
+    let up = read_file_text("/proc/uptime") ?? ""
+    let sp = up.find(" ") ?? up.len()
+    let dot = up.find(".") ?? sp
+    let cut = if dot < sp { dot } else { sp }
+    let upsecs = parse_i64(up[0..cut].clone()) ?? 0
+    btime + upsecs
+}
+
+fn res3_iso_epoch(s: str) -> i64 {
+    if s.len() < 19 { return 0 }
+    let ymd = s[0..10].clone()
+    let parsed: Option<std.time.Date> = try { .Some(std.time.parse_date(ymd)?) } catch { std.Malformed { .. } => .None }
+    let .Some(d) = parsed else { return 0 }
+    let days = std.time.days_from_civil(d)
+    let h = parse_u64(s[11..13].clone()) ?? 0
+    let m = parse_u64(s[14..16].clone()) ?? 0
+    let sec = parse_u64(s[17..19].clone()) ?? 0
+    days * 86400 + (h * 3600 + m * 60 + sec).to_i64()
+}
+
+fn res3_time_ago(s: str) -> str needs { std.sys.Fs } {
+    let t = res3_iso_epoch(s.clone())
+    if t <= 0 { return s.clone() }
+    let now = res3_now_epoch()
+    let ago = now - t
+    if ago < 60 { return "less than a minute ago".clone() }
+    if ago < 3600 {
+        let n = ago / 60
+        let cw = res3_count_word(n, "minute")
+        return "about $cw ago"
+    }
+    if ago < 86400 {
+        let n = ago / 3600
+        let cw = res3_count_word(n, "hour")
+        return "about $cw ago"
+    }
+    let days = ago / 86400
+    if days < 30 {
+        let cw = res3_count_word(days, "day")
+        return "about $cw ago"
+    }
+    if days < 365 {
+        let n = days / 30
+        let cw = res3_count_word(n, "month")
+        return "about $cw ago"
+    }
+    let years = days / 365
+    let cw = res3_count_word(years, "year")
+    "about $cw ago"
+}
+
+fn res3_norm_time(s: str) -> str {
+    if !s.ends_with("Z") { return s.clone() }
+    let dot = s.find(".") ?? return s.clone()
+    if dot < 19 || dot + 1 >= s.len() { return s.clone() }
+    let frac = s[dot + 1..s.len() - 1].clone()
+    let end = frac.len()
+    while end > 0 && frac.byte(end - 1) == '0' { end -= 1 }
+    let prefix = s[0..dot].clone()
+    if end == 0 { return "${prefix}Z" }
+    let kept = frac[0..end].clone()
+    "${prefix}.${kept}Z"
+}
+
+fn res3_key_allowed(k: str, keys: [str]) -> bool {
+    for x in keys {
+        if x == k { return true }
+    }
+    false
+}
+
+fn res3_copy_allowed(v: J, keys: [str]) -> J {
+    let out: Vec<Pair> = []
+    match v {
+        .Obj(ps) => {
+            for p in ps {
+                if res3_key_allowed(p.key.clone(), keys) {
+                    out.push(Pair { key: p.key.clone(), val: p.val.clone() })
+                }
+            }
+        },
+        _ => (),
+    }
+    .Obj(out)
+}
+
+fn res3_copy_allowed_or_null(v: J, keys: [str]) -> J {
+    if v is .Null { .Null } else { res3_copy_allowed(v, keys) }
+}
+
+fn res3_norm_time_field(val: J) -> J {
+    match val {
+        .Str(s) => .Str(res3_norm_time(s)),
+        _ => val,
+    }
+}
+
+fn res3_norm_created_at_obj(v: J, keys: [str]) -> J {
+    if v is .Null { return .Null }
+    let out: Vec<Pair> = []
+    match v {
+        .Obj(ps) => {
+            for p in ps {
+                let k = p.key.clone()
+                if !res3_key_allowed(k.clone(), keys) { continue }
+                let val: J = if k == "created_at" {
+                    res3_norm_time_field(p.val.clone())
+                } else { p.val.clone() }
+                out.push(Pair { key: k, val })
+            }
+        },
+        _ => (),
+    }
+    .Obj(out)
+}
+
+fn res3_norm_users(v: J, keys: [str]) -> J {
+    let arr: Vec<J> = []
+    match v {
+        .Arr(xs) => {
+            for x in xs { arr.push(res3_norm_created_at_obj(x.clone(), keys.clone())) }
+        },
+        _ => (),
+    }
+    .Arr(arr)
+}
+
+fn res3_norm_user(v: J) -> J {
+    let keys = ["id", "state", "web_url", "name", "avatar_url", "username"]
+    res3_norm_created_at_obj(v, keys)
+}
+
+fn res3_norm_milestone(v: J) -> J {
+    if v is .Null { return .Null }
+    let keys = ["id", "iid", "external_id", "group_id", "project_id", "title", "description", "start_date", "due_date", "state", "web_url", "updated_at", "created_at", "expired"]
+    let out: Vec<Pair> = []
+    match v {
+        .Obj(ps) => {
+            for p in ps {
+                if res3_key_allowed(p.key.clone(), keys) {
+                    let k = p.key.clone()
+                    let val: J = if k == "updated_at" || k == "created_at" {
+                        res3_norm_time_field(p.val.clone())
+                    } else { p.val.clone() }
+                    out.push(Pair { key: k, val })
+                }
+            }
+        },
+        _ => (),
+    }
+    .Obj(out)
+}
+
+fn res3_norm_issue_field(k: str, val: J) -> J {
+    if k == "author" || k == "assignee" || k == "closed_by" {
+        res3_norm_user(val)
+    } else if k == "assignees" {
+        res3_norm_users(val, ["id", "state", "web_url", "name", "avatar_url", "username"])
+    } else if k == "milestone" {
+        res3_norm_milestone(val)
+    } else if k == "references" {
+        res3_copy_allowed(val, ["short", "relative", "full"])
+    } else if k == "time_stats" {
+        res3_copy_allowed_or_null(val, ["human_time_estimate", "human_total_time_spent", "time_estimate", "total_time_spent"])
+    } else if k == "_links" {
+        res3_copy_allowed(val, ["self", "notes", "award_emoji", "project"])
+    } else if k == "task_completion_status" {
+        res3_copy_allowed(val, ["count", "completed_count"])
+    } else if k == "created_at" || k == "updated_at" || k == "closed_at" {
+        res3_norm_time_field(val)
+    } else {
+        val
+    }
+}
+
+fn res3_norm_issue(v: J) -> J {
+    let keys = ["id", "iid", "external_id", "state", "description", "health_status", "author", "milestone", "project_id", "assignees", "updated_at", "closed_at", "closed_by", "title", "created_at", "moved_to_id", "lock_version", "labels", "label_details", "upvotes", "downvotes", "due_date", "web_url", "references", "time_stats", "confidential", "weight", "discussion_locked", "issue_type", "subscribed", "user_notes_count", "_links", "issue_link_id", "merge_requests_count", "epic_issue_id", "epic", "iteration", "task_completion_status", "service_desk_reply_to", "assignee"]
+    let out: Vec<Pair> = []
+    match v {
+        .Obj(ps) => {
+            for p in ps {
+                let k = p.key.clone()
+                if !res3_key_allowed(k.clone(), keys) { continue }
+                let val = res3_norm_issue_field(k.clone(), p.val.clone())
+                out.push(Pair { key: k, val })
+            }
+        },
+        _ => (),
+    }
+    .Obj(out)
+}
+
+fn res3_norm_note_field(k: str, val: J) -> J {
+    if k == "author" || k == "resolved_by" {
+        if val is .Null { J.Obj([]) } else { res3_norm_note_user(val) }
+    } else if k == "created_at" || k == "updated_at" || k == "resolved_at" {
+        res3_norm_time_field(val)
+    } else {
+        val
+    }
+}
+
+fn res3_norm_note(v: J) -> J {
+    let keys = ["id", "type", "body", "attachment", "author", "created_at", "updated_at", "system", "noteable_id", "noteable_type", "project_id", "noteable_iid", "resolvable", "resolved", "resolved_at", "resolved_by", "confidential", "internal", "commands_changes"]
+    let out: Vec<Pair> = []
+    let has_resolved_by = false
+    match v {
+        .Obj(ps) => {
+            for p in ps {
+                let k = p.key.clone()
+                if !res3_key_allowed(k.clone(), keys) { continue }
+                let val = res3_norm_note_field(k.clone(), p.val.clone())
+                if k == "resolved_by" { has_resolved_by = true }
+                out.push(Pair { key: k, val })
+            }
+        },
+        _ => (),
+    }
+    if !has_resolved_by {
+        out.push(Pair { key: "resolved_by".clone(), val: J.Obj([]) })
+    }
+    .Obj(out)
+}
+
+fn res3_norm_todo_user(v: J) -> J {
+    let keys = ["id", "username", "name", "state", "created_at", "avatar_url", "web_url"]
+    res3_norm_created_at_obj(v, keys)
+}
+
+fn res3_norm_todo_project(v: J) -> J {
+    let keys = ["id", "description", "name", "name_with_namespace", "path", "path_with_namespace", "created_at"]
+    res3_norm_created_at_obj(v, keys)
+}
+
+fn res3_norm_todo_group(v: J) -> J {
+    if v is .Null { return .Null }
+    let keys = ["id", "name", "path", "kind", "full_path", "parent_id", "avatar_url", "web_url"]
+    res3_copy_allowed(v, keys)
+}
+
+fn res3_norm_todo_target_field(k: str, val: J) -> J {
+    if k == "author" || k == "assignee" {
+        res3_norm_todo_user(val)
+    } else if k == "assignees" {
+        res3_norm_users(val, ["id", "username", "name", "state", "created_at", "avatar_url", "web_url"])
+    } else if k == "milestone" {
+        res3_norm_milestone(val)
+    } else if k == "created_at" || k == "updated_at" || k == "merged_at" {
+        res3_norm_time_field(val)
+    } else {
+        val
+    }
+}
+
+fn res3_norm_todo_target(v: J) -> J {
+    if v is .Null { return .Null }
+    let keys = ["assignees", "assignee", "author", "created_at", "description", "downvotes", "id", "iid", "labels", "milestone", "project_id", "state", "subscribed", "task_completion_status", "title", "updated_at", "upvotes", "user_notes_count", "web_url", "confidential", "due_date", "has_tasks", "_links", "moved_to_id", "time_stats", "weight", "merged_at", "approvals_before_merge", "force_remove_source_branch", "merge_commit_sha", "merge_when_pipeline_succeeds", "merge_status", "reference", "reviewers", "sha", "should_remove_source_branch", "source_branch", "source_project_id", "squash", "target_branch", "target_project_id", "work_in_progress", "filename", "image_url"]
+    let out: Vec<Pair> = []
+    match v {
+        .Obj(ps) => {
+            for p in ps {
+                let k = p.key.clone()
+                if !res3_key_allowed(k.clone(), keys) { continue }
+                let val = res3_norm_todo_target_field(k.clone(), p.val.clone())
+                out.push(Pair { key: k, val })
+            }
+        },
+        _ => (),
+    }
+    .Obj(out)
+}
+
+fn res3_norm_todo(v: J) -> J {
+    let keys = ["id", "project", "group", "author", "action_name", "target_type", "target", "target_url", "body", "state", "created_at", "updated_at"]
+    let out: Vec<Pair> = []
+    match v {
+        .Obj(ps) => {
+            for p in ps {
+                let k = p.key.clone()
+                if !res3_key_allowed(k.clone(), keys) { continue }
+                let val: J = if k == "project" {
+                    res3_norm_todo_project(p.val.clone())
+                } else if k == "group" {
+                    res3_norm_todo_group(p.val.clone())
+                } else if k == "author" {
+                    res3_norm_todo_user(p.val.clone())
+                } else if k == "target" {
+                    res3_norm_todo_target(p.val.clone())
+                } else if k == "created_at" || k == "updated_at" {
+                    match p.val { .Str(s) => .Str(res3_norm_time(s.clone())), _ => p.val.clone() }
+                } else {
+                    p.val.clone()
+                }
+                out.push(Pair { key: k, val })
+            }
+        },
+        _ => (),
+    }
+    .Obj(out)
+}
+
+fn res3_norm_event_user(v: J) -> J {
+    let keys = ["id", "username", "name", "state", "created_at", "avatar_url", "web_url"]
+    res3_norm_created_at_obj(v, keys)
+}
+
+fn res3_norm_note_user(v: J) -> J {
+    let keys = ["id", "username", "email", "name", "state", "avatar_url", "web_url"]
+    res3_copy_allowed(v, keys)
+}
+
+fn res3_norm_event_note(v: J) -> J {
+    if v is .Null { return .Null }
+    let keys = ["id", "type", "body", "attachment", "title", "file_name", "author", "system", "created_at", "updated_at", "expires_at", "commit_id", "position", "noteable_id", "noteable_type", "project_id", "noteable_iid", "resolvable", "resolved", "resolved_at", "resolved_by", "internal", "confidential"]
+    let out: Vec<Pair> = []
+    let has_author = false
+    let has_resolved_by = false
+    match v {
+        .Obj(ps) => {
+            for p in ps {
+                let k = p.key.clone()
+                if !res3_key_allowed(k.clone(), keys) { continue }
+                let val = res3_norm_note_field(k.clone(), p.val.clone())
+                if k == "author" { has_author = true }
+                if k == "resolved_by" { has_resolved_by = true }
+                out.push(Pair { key: k, val })
+            }
+        },
+        _ => (),
+    }
+    if !has_author { out.push(Pair { key: "author".clone(), val: J.Obj([]) }) }
+    if !has_resolved_by { out.push(Pair { key: "resolved_by".clone(), val: J.Obj([]) }) }
+    .Obj(out)
+}
+
+fn res3_norm_event(v: J) -> J {
+    let keys = ["id", "title", "project_id", "action_name", "target_id", "target_iid", "target_type", "author_id", "target_title", "created_at", "push_data", "note", "author", "wiki_page", "imported", "imported_from", "author_username"]
+    let pkeys = ["commit_count", "action", "ref_type", "commit_from", "commit_to", "ref", "commit_title"]
+    let out: Vec<Pair> = []
+    match v {
+        .Obj(ps) => {
+            for p in ps {
+                let k = p.key.clone()
+                if !res3_key_allowed(k.clone(), keys) { continue }
+                let val: J = if k == "created_at" {
+                    match p.val { .Str(s) => .Str(res3_norm_time(s.clone())), _ => p.val.clone() }
+                } else if k == "author" {
+                    res3_norm_event_user(p.val.clone())
+                } else if k == "push_data" {
+                    if p.val is .Null { J.Obj([]) } else { res3_copy_allowed(p.val.clone(), pkeys) }
+                } else if k == "note" {
+                    res3_norm_event_note(p.val.clone())
+                } else {
+                    p.val.clone()
+                }
+                out.push(Pair { key: k, val })
+            }
+        },
+        _ => (),
+    }
+    .Obj(out)
+}
+
+fn res3_norm_timelog_field(k: str, val: J) -> J {
+    if k == "spentAt" {
+        res3_norm_time_field(val)
+    } else if k == "user" {
+        res3_copy_allowed_or_null(val, ["username"])
+    } else if k == "project" {
+        res3_copy_allowed_or_null(val, ["fullPath"])
+    } else if k == "issue" || k == "mergeRequest" {
+        res3_copy_allowed_or_null(val, ["iid", "title", "webUrl"])
+    } else {
+        val
+    }
+}
+
+fn res3_norm_timelog_node(v: J) -> J {
+    let keys = ["spentAt", "timeSpent", "summary", "user", "project", "issue", "mergeRequest"]
+    let out: Vec<Pair> = []
+    match v {
+        .Obj(ps) => {
+            for p in ps {
+                let k = p.key.clone()
+                if !res3_key_allowed(k.clone(), keys) { continue }
+                let val = res3_norm_timelog_field(k.clone(), p.val.clone())
+                out.push(Pair { key: k, val })
+            }
+        },
+        _ => (),
+    }
+    .Obj(out)
+}
+
+fn res3_fmt2(x: f64) -> str {
+    let c = (x * 100.0 + 0.5).to_i64()
+    let neg = c < 0
+    let a = if neg { 0 - c } else { c }
+    let whole = a / 100
+    let frac = a % 100
+    let frac_s = if frac < 10 { "0$frac" } else { "$frac" }
+    let sign = if neg { "-" } else { "" }
+    "$sign$whole.$frac_s"
+}
+
+fn res3_score_text(v: J) -> str {
+    match j_get(v, "score") {
+        .Num(x) => res3_fmt2(x),
+        .Int(n) => res3_fmt2(n.to_f64()),
+        _ => "0.00",
+    }
+}
+
+fn res3_duration(seconds: i64) -> str {
+    if seconds == 0 { return "0h".clone() }
+    let neg = seconds < 0
+    let s = if neg { 0 - seconds } else { seconds }
+    let units: [i64] = [576000, 144000, 28800, 3600, 60, 1]
+    let names: [str] = ["mo", "w", "d", "h", "m", "s"]
+    let out = std.bytes.Bytes.new()
+    for i in 0..units.len() {
+        let n = s / units[i]
+        if n > 0 {
+            if out.len() > 0 { out.push_str(" ") }
+            out.push_i64(n)
+            out.push_str(names[i].clone())
+            s = s % units[i]
+        }
+    }
+    let res = out.to_str() ?? ""
+    if neg { "-$res" } else { res }
+}
+
+fn res3_gql_errors_text(j: J) -> str {
+    let errs = j_arr(j, "errors")
+    let parts: Vec<str> = []
+    for e in errs {
+        match e {
+            .Obj(_) => {
+                let m = j_str(e, "message")
+                if m != "" { parts.push(m) }
+            },
+            .Str(s) => parts.push(s.clone()),
+            _ => (),
+        }
+    }
+    std.text.join(parts, ", ")
+}
+
+fn res3_graphql(t: Target, query: str, vars: J, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    let pairs: Vec<(str, J)> = []
+    pairs.push(("query", .Str(query.clone())))
+    pairs.push(("variables", vars.clone()))
+    let body = pairs_json(pairs)
+    let url = t.api_base(true)
+    let reply = try { send(t, "POST", url, Body.Json { data: body }, [])? } catch { NetErr { message } => { r.fail(message); return .None } }
+    if !status_ok(reply) {
+        r.fail(reply_error(reply))
+        return .None
+    }
+    .Some(reply)
+}
+
+fn res3_json_reply(reply: Reply, mut r: CmdResult) -> Option<J> {
+    match reply_json(reply) {
+        .Some(j) => .Some(j),
+        .None => {
+            r.fail("invalid JSON response")
+            .None
+        },
+    }
+}
+
+fn res3_user_id_by_name(t: Target, username: str, mut r: CmdResult) -> Option<str> needs { http.Client } {
+    let path = res3_with_query("users", [("per_page", "30".clone()), ("username", username.clone())])
+    let .Some(reply) = res3_get(t, path, mut r) else { return .None }
+    let .Some(j) = res3_json_reply(reply, mut r) else { return .None }
+    let xs = match j { .Arr(v) => v, _ => [] }
+    if xs.len() == 0 {
+        r.fail("failed to find user: $username")
+        return .None
+    }
+    let id = res3_j_num_text(xs[0], "id")
+    if id == "" {
+        r.fail("failed to find user: $username")
+        return .None
+    }
+    .Some(id)
+}
+
+fn res3_me_id(t: Target, mut r: CmdResult) -> Option<str> needs { http.Client } {
+    let .Some(reply) = res3_get(t, "user", mut r) else { return .None }
+    let .Some(j) = res3_json_reply(reply, mut r) else { return .None }
+    let id = res3_j_num_text(j, "id")
+    if id == "" {
+        r.fail("failed to get current user")
+        return .None
+    }
+    .Some(id)
+}
+
+fn res3_read_desc_file(path: str, mut r: CmdResult) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    if path == "-" {
+        return .Some(res3_stdin_text())
+    }
+    let .Some(txt) = read_file_text(path) else {
+        r.fail("failed to read description file: $path")
+        return .None
+    }
+    .Some(txt)
+}
+

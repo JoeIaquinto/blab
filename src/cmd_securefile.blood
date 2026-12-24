@@ -1,0 +1,480 @@
+/// securefile commands.
+namespace blab
+
+// ---------- securefile ----------
+
+const RES2_SECUREFILE_HELP: str = "Manage secure files for a project.\n\nUSAGE\n  glab securefile <command> [flags]\n\nCOMMANDS\n  create <name> <path> [--flags]                         Upload a new secure file to a project.\n  download [<id> | --id <id> | --name <name>] [--flags]  Download one or more secure files from a project.\n  get <id> [--flags]                                     Get details of a secure file by ID.\n  list [--flags]                                         List secure files in a project.\n  remove [<id> | --id <id> | --name <name>] [--flags]    Remove a secure file from a project.\n  update <name> <path> [--flags]                         Update a secure file in a project.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+fn res2_hex_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+fn res2_hex(d: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    for c in d {
+        b.push_byte(res2_hex_digit(c >> 4))
+        b.push_byte(res2_hex_digit(c & 15))
+    }
+    b.to_str() ?? ""
+}
+
+fn res2_sha256_hex(d: [u8]) -> str {
+    let digest = std.crypto.sha256(d)
+    res2_hex(digest)
+}
+
+fn res2_basename(path: str) -> str {
+    let p = path.clone()
+    if p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    let cut = p.rfind("/") ?? p.len()
+    if cut < p.len() { return p[cut + 1..p.len()].clone() }
+    p
+}
+
+fn res2_sf_local(path: str) -> bool {
+    if path.len() == 0 { return false }
+    for comp in path.split("/") {
+        if comp == ".." { return false }
+    }
+    true
+}
+
+fn res2_multipart(name: str, content: [u8]) -> (Vec<u8>, str) {
+    let boundary = "----blabBoundary7MA4YWxkTrZu0gW".clone()
+    let b = std.bytes.Bytes.new()
+    b.push_str("--")
+    b.push_str(boundary.clone())
+    b.push_str("\r\nContent-Disposition: form-data; name=\"file\"; filename=\"")
+    b.push_str(name.clone())
+    b.push_str("\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+    b.push_bytes(content)
+    b.push_str("\r\n--")
+    b.push_str(boundary.clone())
+    b.push_str("\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n")
+    b.push_str(name)
+    b.push_str("\r\n--")
+    b.push_str(boundary.clone())
+    b.push_str("--\r\n")
+    (b.into_vec(), boundary)
+}
+
+fn res2_sf_parse_id(raw: str, mut r: CmdResult) -> Option<u64> {
+    match parse_u64(raw.clone()) {
+        .Some(n) => .Some(n),
+        .None => {
+            r.fail("secure file ID must be an integer: $raw")
+            .None
+        },
+    }
+}
+
+fn res2_sf_by_name(t: Target, pp: str, name: str, mut r: CmdResult) -> Option<J> needs { http.Client } {
+    let path = "$pp/secure_files?page=1&per_page=100"
+    let .Some(reply) = res2_req(t, "GET", path, Body.None, [], mut r) else { return .None }
+    if !status_ok(reply) {
+        r.fail("error fetching secure files: GET ${api_url(t, path)}: ${reply.status}")
+        return .None
+    }
+    let .Some(doc) = reply_json(reply) else { r.fail("error fetching secure files: invalid JSON response"); return .None }
+    let items = res2_json_array(doc)
+    for it in items {
+        if res2_j_text(it.clone(), "name") == name {
+            return .Some(it.clone())
+        }
+    }
+    r.fail("couldn't locate secure file with name $name")
+    .None
+}
+
+fn res2_sf_do_download(t: Target, pp: str, id: u64, dest: str, verify: bool, force: bool, mut r: CmdResult) -> Option<str> needs { http.Client, std.sys.Fs } {
+    if !res2_sf_local(dest.clone()) {
+        return .Some("relative path \"$dest\" escapes the working directory")
+    }
+    let dpath = "$pp/secure_files/$id/download"
+    let .Some(reply) = res2_req(t, "GET", dpath.clone(), Body.None, [], mut r) else { return .Some("error downloading secure file") }
+    if !status_ok(reply) {
+        return .Some("error downloading secure file: GET ${api_url(t, dpath)}: ${reply.status}")
+    }
+    let data = reply.body.clone()
+    if verify {
+        let spath = "$pp/secure_files/$id"
+        let .Some(dreply) = res2_req(t, "GET", spath.clone(), Body.None, [], mut r) else { return .Some("error getting secure file details") }
+        if !status_ok(dreply) {
+            return .Some("error getting secure file details: GET ${api_url(t, spath)}: ${dreply.status}")
+        }
+        let .Some(sdoc) = reply_json(dreply) else { return .Some("error getting secure file details: invalid JSON response") }
+        let expected = res2_j_text(sdoc.clone(), "checksum")
+        let fname = res2_j_text(sdoc, "name")
+        let got = res2_sha256_hex(data.view_of())
+        if got != expected {
+            if force {
+                r.writeln("Checksum verification failed for $fname: expected $expected, got $got")
+                r.writeln("Force-download selected, continuing to download file.")
+            } else {
+                return .Some("checksum verification failed for $fname: expected $expected, got $got")
+            }
+        }
+    }
+    let slash = dest.rfind("/") ?? dest.len()
+    if slash < dest.len() && slash > 0 {
+        let dir = dest[0..slash].clone()
+        if dir != "." {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch { std.sys.IoError { .. } => return .Some("unable to create directory for downloaded file") }
+        }
+    }
+    try {
+        std.sys.Fs.write(dest.clone(), data)?
+    } catch { std.sys.IoError { .. } => return .Some("unable to persist downloaded file contents") }
+    .None
+}
+
+fn res2_sf_post_file(t: Target, pp: str, name: str, content: [u8], mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    let (mp, boundary) = res2_multipart(name.clone(), content)
+    let path = "$pp/secure_files"
+    let extra: Vec<(str, str)> = [("Content-Type", "multipart/form-data; boundary=$boundary")]
+    res2_req(t, "POST", path, Body.Bytes { data: mp }, extra, mut r)
+}
+
+fn res2_sf_create_upload(t: Target, pp: str, name: str, content: [u8], mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    let path = "$pp/secure_files"
+    let reply = match res2_sf_post_file(t, pp, name, content, mut r) { .Some(x) => x, .None => return .None }
+    if !status_ok(reply) {
+        r.fail("error creating secure file: POST ${api_url(t, path)}: ${reply.status}")
+        return .None
+    }
+    .Some(reply)
+}
+
+fn res2_sf_list(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = [val("output", 'F'), val("jq", 0), val("repo", 'R'), val("page", 'p'), val("per-page", 'P')]
+    let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write("USAGE\n  glab securefile list [flags]\n\nFLAGS\n  -h --help      Show help for this command.\n  --jq           Filter JSON output with a jq expression.\n  -F --output    Format output as: text, json. (json)\n  -p --page      Page number. (1)\n  -P --per-page  Number of items to list per page. (30)\n  -R --repo      Select another repository.\n")
+        return
+    }
+    let .Some((out, jq)) = res2_out_check(p, "json", mut r) else { return }
+    if p.rest.len() != 0 {
+        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let .Some((t, pp, _)) = res2_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let q: Vec<(str, str)> = [("page", p.value("page", "1")), ("per_page", p.value("per-page", "30"))]
+    let path = res2_with_query("$pp/secure_files", q)
+    let .Some(reply) = res2_req(t, "GET", path, Body.None, [], mut r) else { return }
+    if !status_ok(reply) {
+        r.fail("error listing secure files: GET ${api_url(t, path)}: ${reply.status}")
+        return
+    }
+    if out == "json" {
+        res2_emit_raw(reply, jq, mut r)
+        return
+    }
+    let .Some(doc) = reply_json(reply) else { r.fail("error listing secure files: invalid JSON response"); return }
+    let items = res2_json_array(doc)
+    let rows: Vec<Vec<str>> = []
+    rows.push(res2_row(["ID".clone(), "Name".clone(), "Checksum".clone(), "Checksum Algorithm".clone(), "Created At".clone()]))
+    for it in items {
+        rows.push(res2_row([
+            res2_j_num_text(it.clone(), "id"),
+            res2_j_text(it.clone(), "name"),
+            res2_j_text(it.clone(), "checksum"),
+            res2_j_text(it.clone(), "checksum_algorithm"),
+            res2_j_text(it, "created_at"),
+        ]))
+    }
+    res2_print_render(rows, mut r)
+}
+
+fn res2_sf_get(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = [val("output", 'F'), val("jq", 0), val("repo", 'R')]
+    let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write("USAGE\n  glab securefile get <id> [flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  -F --output  Format output as: text, json. (json)\n  -R --repo    Select another repository.\n")
+        return
+    }
+    let .Some((out, jq)) = res2_out_check(p, "json", mut r) else { return }
+    if !res2_need_args_exact(p, 1, mut r) { return }
+    let raw_id = p.rest[0].clone()
+    let .Some(fid) = res2_sf_parse_id(raw_id, mut r) else { return }
+    let .Some((t, pp, _)) = res2_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let path = "$pp/secure_files/$fid"
+    let .Some(reply) = res2_req(t, "GET", path.clone(), Body.None, [], mut r) else { return }
+    if !status_ok(reply) {
+        r.fail("error getting secure file: GET ${api_url(t, path)}: ${reply.status}")
+        return
+    }
+    if out == "json" {
+        res2_emit_raw(reply, jq, mut r)
+        return
+    }
+    let .Some(doc) = reply_json(reply) else { r.fail("error getting secure file: invalid JSON response"); return }
+    let rows: Vec<Vec<str>> = []
+    rows.push(res2_row(["ID".clone(), res2_j_num_text(doc.clone(), "id")]))
+    rows.push(res2_row(["Name".clone(), res2_j_text(doc.clone(), "name")]))
+    rows.push(res2_row(["Checksum".clone(), res2_j_text(doc.clone(), "checksum")]))
+    rows.push(res2_row(["Checksum Algorithm".clone(), res2_j_text(doc.clone(), "checksum_algorithm")]))
+    rows.push(res2_row(["Created At".clone(), res2_j_text(doc.clone(), "created_at")]))
+    rows.push(res2_row(["Expires At".clone(), res2_j_text(doc.clone(), "expires_at")]))
+    rows.push(res2_row(["File Extension".clone(), res2_j_text(doc, "file_extension")]))
+    res2_print_render(rows, mut r)
+}
+
+fn res2_sf_create(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = [val("repo", 'R')]
+    let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write("USAGE\n  glab securefile create <name> <path> [flags]\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n")
+        return
+    }
+    if !res2_need_args_exact(p, 2, mut r) { return }
+    let name = p.rest[0].clone()
+    let fpath = p.rest[1].clone()
+    let .Some((t, pp, full)) = res2_proj(cfg, p.value("repo", ""), mut r) else { return }
+    r.writeln("• Creating secure file repo=$full fileName=$name")
+    let content = match res2_read_file_bytes(fpath.clone()) {
+        .Some(d) => d,
+        .None => {
+            r.fail("unable to read file at $fpath: open $fpath: no such file or directory")
+            return
+        },
+    }
+    let .Some(reply) = res2_sf_create_upload(t, pp, name.clone(), content, mut r) else { return }
+    let _ = reply
+    r.writeln("✓ Secure file $name created.")
+}
+
+fn res2_sf_remove_id(p: Parsed, mut r: CmdResult) -> Option<(str, u64)> {
+    let by_name = p.value("name", "")
+    let fid: u64 = 0
+    if by_name != "" { return .Some((by_name, fid)) }
+    let raw = if p.has("id") {
+        p.value("id", "0")
+    } else if p.rest.len() == 0 {
+        r.fail("provide a secure file ID argument, or the --id or --name flag")
+        return .None
+    } else {
+        p.rest[0].clone()
+    }
+    let .Some(n) = res2_sf_parse_id(raw, mut r) else { return .None }
+    .Some((by_name, n))
+}
+
+fn res2_sf_remove(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = [val("repo", 'R'), sw("yes", 'y'), val("id", 0), val("name", 0)]
+    let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write("USAGE\n  glab securefile remove [<id> | --id <id> | --name <name>] [flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  --id         ID of the secure file to remove.\n  --name       Name of the secure file to remove.\n  -R --repo    Select another repository.\n  -y --yes     Skip the confirmation prompt.\n")
+        return
+    }
+    if !res2_need_args_max(p, 1, mut r) { return }
+    if p.rest.len() > 0 && (p.has("id") || p.has("name")) {
+        let arg0 = p.rest[0].clone()
+        r.fail("the secure file ID argument \"$arg0\" cannot be combined with --id or --name")
+        return
+    }
+    let .Some((by_name, fid)) = res2_sf_remove_id(p, mut r) else { return }
+    if !p.bool_of("yes") {
+        r.fail("--yes or -y flag is required when not running interactively")
+        return
+    }
+    let .Some((t, pp, full)) = res2_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let use_id = fid
+    if by_name != "" {
+        let .Some(item) = res2_sf_by_name(t, pp.clone(), by_name.clone(), mut r) else { return }
+        use_id = parse_u64(res2_j_num_text(item, "id")) ?? 0
+    }
+    r.writeln("• Deleting secure file repo=$full fileID=$use_id")
+    let path = "$pp/secure_files/$use_id"
+    let .Some(reply) = res2_req(t, "DELETE", path.clone(), Body.None, [], mut r) else { return }
+    if !status_ok(reply) {
+        r.fail("error removing secure file: DELETE ${api_url(t, path)}: ${reply.status}")
+        return
+    }
+    r.writeln("✓ Secure file $use_id deleted.")
+}
+
+fn res2_sf_download_all(p: Parsed, cfg: Config, verify: bool, force: bool, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if p.rest.len() > 0 && p.rest[0] != "" {
+        r.fail("all flag is not compatible with arguments")
+        return
+    }
+    let outdir = p.value("output-dir", ".")
+    let .Some((t, pp, _)) = res2_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let path = "$pp/secure_files"
+    let .Some(reply) = res2_req(t, "GET", path.clone(), Body.None, [], mut r) else { return }
+    if !status_ok(reply) {
+        r.fail("error fetching secure files: GET ${api_url(t, path)}: ${reply.status}")
+        return
+    }
+    let .Some(doc) = reply_json(reply) else { r.fail("error fetching secure files: invalid JSON response"); return }
+    let items = res2_json_array(doc)
+    for it in items {
+        let fname = res2_j_text(it.clone(), "name")
+        let fid = parse_u64(res2_j_num_text(it.clone(), "id")) ?? 0
+        if !res2_sf_local(fname.clone()) || fname.starts_with("/") || fname == "" {
+            r.fail("error downloading secure file '$fname' (ID: $fid): name would write outside the output directory")
+            return
+        }
+        let dest = if outdir == "." { fname.clone() } else { "$outdir/$fname" }
+        match res2_sf_do_download(t, pp.clone(), fid, dest, verify, force, mut r) {
+            .Some(msg) => {
+                r.fail("error downloading secure file '$fname' (ID: $fid): $msg")
+                return
+            },
+            .None => (),
+        }
+        r.writeln("Downloaded secure file '$fname' (ID: $fid)")
+    }
+}
+
+fn res2_sf_download_by_name(p: Parsed, t: Target, pp: str, nm: str, verify: bool, force: bool, mut r: CmdResult) needs { http.Client, std.sys.Fs } {
+    if p.rest.len() > 0 && p.rest[0] != "" {
+        r.fail("name flag is not compatible with arguments")
+        return
+    }
+    let dest = if !p.has("path") { "./$nm" } else { p.value("path", "./downloaded.tmp") }
+    let .Some(item) = res2_sf_by_name(t, pp.clone(), nm.clone(), mut r) else { return }
+    let fid = parse_u64(res2_j_num_text(item, "id")) ?? 0
+    if !res2_sf_do_download_success(t, pp, fid, dest.clone(), verify, force, mut r) { return }
+    let shown = res2_basename(dest)
+    r.writeln("Downloaded secure file '$shown' (Name: $nm)")
+}
+
+fn res2_sf_do_download_success(t: Target, pp: str, fid: u64, dest: str, verify: bool, force: bool, mut r: CmdResult) -> bool needs { http.Client, std.sys.Fs } {
+    match res2_sf_do_download(t, pp, fid, dest, verify, force, mut r) {
+        .Some(msg) => {
+            r.fail(msg)
+            false
+        },
+        .None => true,
+    }
+}
+
+fn res2_sf_download_by_id(p: Parsed, t: Target, pp: str, verify: bool, force: bool, mut r: CmdResult) needs { http.Client, std.sys.Fs } {
+    let fid: u64 = 0
+    if p.has("id") {
+        let raw = p.value("id", "0")
+        let .Some(n) = res2_sf_parse_id(raw, mut r) else { return }
+        fid = n
+    } else {
+        if p.rest.len() == 0 {
+            r.fail("must provide fileID argument, --id or --name flag")
+            return
+        }
+        let raw = p.rest[0].clone()
+        let .Some(n) = res2_sf_parse_id(raw, mut r) else { return }
+        fid = n
+    }
+    let dest = p.value("path", "./downloaded.tmp")
+    if !res2_sf_do_download_success(t, pp, fid, dest.clone(), verify, force, mut r) { return }
+    let shown = res2_basename(dest)
+    r.writeln("Downloaded secure file '$shown' (ID: $fid)")
+}
+
+fn res2_sf_download(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = [val("repo", 'R'), val("path", 'p'), val("output-dir", 0), val("id", 0), val("name", 0), sw("no-verify", 0), sw("force-download", 0), sw("all", 0)]
+    let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write("USAGE\n  glab securefile download [<id> | --id <id> | --name <name>] [flags]\n\nFLAGS\n  --all            Download all of a project's secure files.\n  --force-download Force download file(s) even if checksum verification fails.\n  -h --help        Show help for this command.\n  --id             ID of the secure file to download.\n  --name           Name of the secure file to download.\n  --no-verify      Do not verify the checksum of the downloaded file(s).\n  --output-dir     Output directory for files downloaded with --all. (.)\n  -F --output      Unused.\n  -p --path        Path to download the secure file to, including filename and extension. (./downloaded.tmp)\n  -R --repo        Select another repository.\n")
+        return
+    }
+    if !res2_mutex(p, ["no-verify".clone(), "force-download".clone()], mut r) { return }
+    if !res2_mutex(p, ["path".clone(), "output-dir".clone()], mut r) { return }
+    if !res2_mutex(p, ["path".clone(), "all".clone()], mut r) { return }
+    if !res2_mutex(p, ["id".clone(), "name".clone(), "all".clone()], mut r) { return }
+    if !res2_need_args_max(p, 1, mut r) { return }
+    let verify = !p.bool_of("no-verify")
+    let force = p.bool_of("force-download")
+    if p.bool_of("all") {
+        res2_sf_download_all(p, cfg, verify, force, mut r)
+        return
+    }
+    if p.has("output-dir") {
+        r.fail("output-dir flag is only compatible with all flag")
+        return
+    }
+    let .Some((t, pp, _)) = res2_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let nm = p.value("name", "")
+    if nm != "" {
+        res2_sf_download_by_name(p, t, pp, nm, verify, force, mut r)
+        return
+    }
+    res2_sf_download_by_id(p, t, pp, verify, force, mut r)
+}
+
+fn res2_sf_update(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = [val("repo", 'R'), sw("yes", 'y')]
+    let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write("USAGE\n  glab securefile update <name> <path> [flags]\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n  -y --yes    Skip the confirmation prompt.\n")
+        return
+    }
+    if !res2_need_args_exact(p, 2, mut r) { return }
+    let name = p.rest[0].clone()
+    let fpath = p.rest[1].clone()
+    if !p.bool_of("yes") {
+        r.fail("--yes or -y flag is required when not running interactively")
+        return
+    }
+    let content = match res2_read_file_bytes(fpath.clone()) {
+        .Some(d) => d,
+        .None => {
+            r.fail("unable to read file at $fpath: open $fpath: no such file or directory")
+            return
+        },
+    }
+    let .Some((t, pp, full)) = res2_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let .Some(item) = res2_sf_by_name(t, pp.clone(), name.clone(), mut r) else { return }
+    let old_id = parse_u64(res2_j_num_text(item.clone(), "id")) ?? 0
+    let alg = res2_j_text(item.clone(), "checksum_algorithm")
+    if alg == "sha256" {
+        let expected = res2_j_text(item, "checksum")
+        let got = res2_sha256_hex(content.view_of())
+        if got == expected {
+            r.writeln("✓ Secure file $name is already up to date.")
+            return
+        }
+    }
+    r.writeln("• Updating secure file repo=$full fileName=$name")
+    let dpath = "$pp/secure_files/$old_id"
+    let .Some(dreply) = res2_req(t, "DELETE", dpath.clone(), Body.None, [], mut r) else { return }
+    if !status_ok(dreply) {
+        r.fail("error removing secure file: DELETE ${api_url(t, dpath)}: ${dreply.status}")
+        return
+    }
+    let upath = "$pp/secure_files"
+    let upreply = match res2_sf_post_file(t, pp, name.clone(), content.view_of(), mut r) { .Some(x) => x, .None => return }
+    if !status_ok(upreply) {
+        r.fail("the existing secure file \"$name\" was removed but the new version could not be uploaded, so it must be re-created manually: POST ${api_url(t, upath)}: ${upreply.status}")
+        return
+    }
+    let reply = upreply
+    let .Some(ndoc) = reply_json(reply) else { r.fail("the existing secure file \"$name\" was removed but the new version could not be uploaded, so it must be re-created manually"); return }
+    let new_id = res2_j_num_text(ndoc, "id")
+    r.writeln("✓ Secure file $name updated.")
+    r.writeln("! The secure file ID changed to $new_id. Any scripts using `securefile download --id` must be updated, or switch to `securefile download --name $name`.")
+}
+
+fn res2_run_securefile(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 || words[0] == "--help" || words[0] == "-h" || words[0] == "help" {
+        r.write(RES2_SECUREFILE_HELP)
+        return
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    if sub == "list" || sub == "ls" { res2_sf_list(args, cfg, mut r); return }
+    if sub == "get" || sub == "show" { res2_sf_get(args, cfg, mut r); return }
+    if sub == "create" || sub == "upload" { res2_sf_create(args, cfg, mut r); return }
+    if sub == "remove" || sub == "rm" || sub == "delete" { res2_sf_remove(args, cfg, mut r); return }
+    if sub == "download" { res2_sf_download(args, cfg, mut r); return }
+    if sub == "update" || sub == "overwrite" { res2_sf_update(args, cfg, mut r); return }
+    r.fail("unknown command \"$sub\" for \"glab securefile\"")
+}
+
+pub fn run_securefile(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    res2_run_securefile(words, cfg, mut r)
+    r.clone()
+}

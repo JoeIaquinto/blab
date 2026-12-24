@@ -2,26 +2,55 @@
 /// emit and trims timestamp fractions the way Go's time.Time parser/printer does.
 namespace blab
 
+fn norm_time_key(k: str) -> bool {
+    k.ends_with("_at") || k == "authored_date" || k == "committed_date" || k == "last_activity_on"
+}
+
+fn norm_ts_fraction_ok(s: str, dot: u64) -> bool {
+    if dot >= s.len() - 1 || dot < 10 { return false }
+    let b = s.byte(dot + 1)
+    b >= '0' && b <= '9'
+}
+
+fn norm_strip_trailing_zeros(frac_in: str) -> str {
+    let frac = frac_in.clone()
+    while frac.len() > 0 && frac.byte(frac.len() - 1) == '0' {
+        frac = frac[0..frac.len() - 1].clone()
+    }
+    frac
+}
+
 fn norm_trim_ts(s: str) -> str {
     if !s.ends_with("Z") { return s.clone() }
     let dot = s.find(".") ?? s.len()
-    if dot >= s.len() - 1 || dot < 10 { return s.clone() }
-    if s.byte(dot + 1) < '0' || s.byte(dot + 1) > '9' { return s.clone() }
+    if !norm_ts_fraction_ok(s, dot) { return s.clone() }
     let head = s[0..dot].clone()
-    let frac = s[dot + 1..s.len() - 1].clone()
-    let done = false
-    while !done && frac.len() > 0 {
-        if frac.byte(frac.len() - 1) == '0' {
-            frac = frac[0..frac.len() - 1].clone()
-        } else {
-            done = true
-        }
-    }
+    let frac = norm_strip_trailing_zeros(s[dot + 1..s.len() - 1].clone())
     if frac.len() == 0 { "${head}Z" } else { "$head.${frac}Z" }
 }
 
-fn norm_time_key(k: str) -> bool {
-    k.ends_with("_at") || k == "authored_date" || k == "committed_date" || k == "last_activity_on"
+fn norm_skip_field(k: str, nv: J) -> bool {
+    if k == "locked" {
+        if nv is .Bool(false) { return true }
+    } else if k == "commands_changes" {
+        if nv is .Obj(zs) {
+            if zs.len() == 0 { return true }
+        }
+    }
+    false
+}
+
+fn norm_append_field(mut out: Vec<Pair>, k: str, nv: J) {
+    match nv {
+        .Str(s) => {
+            if norm_time_key(k) {
+                out.push(Pair { key: k.clone(), val: J.Str(norm_trim_ts(s)) })
+            } else {
+                out.push(Pair { key: k.clone(), val: J.Str(s.clone()) })
+            }
+        },
+        other => out.push(Pair { key: k.clone(), val: other.clone() }),
+    }
 }
 
 fn norm_generic(v: J) -> J {
@@ -36,25 +65,8 @@ fn norm_generic(v: J) -> J {
             for p in ps {
                 let k = p.key.clone()
                 let nv = norm_generic(p.val.clone())
-                let skip = false
-                if k == "locked" {
-                    if nv is .Bool(false) { skip = true }
-                } else if k == "commands_changes" {
-                    if nv is .Obj(zs) {
-                        if zs.len() == 0 { skip = true }
-                    }
-                }
-                if !skip {
-                    match nv {
-                        .Str(s) => {
-                            if norm_time_key(k.clone()) {
-                                out.push(Pair { key: k, val: J.Str(norm_trim_ts(s)) })
-                            } else {
-                                out.push(Pair { key: k, val: J.Str(s) })
-                            }
-                        },
-                        other => out.push(Pair { key: k, val: other }),
-                    }
+                if !norm_skip_field(k.clone(), nv.clone()) {
+                    norm_append_field(mut out, k, nv)
                 }
             }
             .Obj(out)
@@ -76,25 +88,8 @@ fn norm_release(v: J) -> J {
                 let k = p.key.clone()
                 if k == "merge_requests_url" { continue }
                 let nv = norm_release(p.val.clone())
-                let skip = false
-                if k == "locked" {
-                    if nv is .Bool(false) { skip = true }
-                } else if k == "commands_changes" {
-                    if nv is .Obj(zs) {
-                        if zs.len() == 0 { skip = true }
-                    }
-                }
-                if !skip {
-                    match nv {
-                        .Str(s) => {
-                            if norm_time_key(k.clone()) {
-                                out.push(Pair { key: k, val: J.Str(norm_trim_ts(s)) })
-                            } else {
-                                out.push(Pair { key: k, val: J.Str(s) })
-                            }
-                        },
-                        other => out.push(Pair { key: k, val: other }),
-                    }
+                if !norm_skip_field(k.clone(), nv.clone()) {
+                    norm_append_field(mut out, k, nv)
                 }
             }
             .Obj(out)
@@ -111,16 +106,7 @@ fn norm_repo(v: J) -> J {
                 let k = p.key.clone()
                 if k == "description_html" { continue }
                 let nv = norm_generic(p.val.clone())
-                match nv {
-                    .Str(s) => {
-                        if norm_time_key(k.clone()) {
-                            out.push(Pair { key: k, val: J.Str(norm_trim_ts(s)) })
-                        } else {
-                            out.push(Pair { key: k, val: J.Str(s) })
-                        }
-                    },
-                    other => out.push(Pair { key: k, val: other }),
-                }
+                norm_append_field(mut out, k, nv)
             }
             .Obj(out)
         },

@@ -1,0 +1,396 @@
+/// skills commands.
+namespace blab
+
+// ---------------------------------------------------------------------------
+// skills
+// ---------------------------------------------------------------------------
+
+const RES4_SKILL_DESC_GLAB: str = "GitLab CLI (glab) for working with GitLab from the command line. Read this skill before running any `glab` or GitLab API command — it applies to every GitLab operation, whether reading or writing (for example merge requests, issues, work items, discussions and threaded replies, comments, CI/CD pipelines, releases, packages, members, and project settings). Whenever a task touches GitLab in any way, consult this skill first so you use the correct, safe command on the first try. Prefer glab over raw API calls for all GitLab operations."
+const RES4_SKILL_DESC_STACK: str = "Manage stacked diffs and merge requests with the GitLab CLI. Use when the user wants to create, save, amend, sync, navigate, reorder, or infer from commits a stack of dependent merge requests. Triggers on tasks involving stacked diffs, stacked MRs, dependent merge requests, or incremental code review workflows using `glab stack`."
+const RES4_SKILL_DESC_ORBIT: str = "Use the `glab orbit` CLI for questions about code structure, blast radius, cross-project links, and relationships across GitLab entities, and to build a repo map. It works on hosted or local data. Skip it for single-entity lookups or writes that `glab` already handles."
+
+fn res4_skill_info(name: str) -> Option<(str, str, str)> {
+    if name == "glab" {
+        return .Some(("gitlab-org/cli".clone(), "v1.141.0".clone(), "internal/commands/skills/bundled/assets/glab".clone()))
+    }
+    if name == "glab-stack" {
+        return .Some(("gitlab-org/cli".clone(), "v1.141.0".clone(), "internal/commands/skills/bundled/assets/glab-stack".clone()))
+    }
+    if name == "orbit" {
+        return .Some(("gitlab-org/orbit/knowledge-graph".clone(), "latest".clone(), "skills/orbit-wrapper".clone()))
+    }
+    .None
+}
+
+fn res4_skill_source(name: str) -> str {
+    if name == "orbit" { "remote".clone() } else { "bundled".clone() }
+}
+
+fn res4_skill_desc(name: str) -> str {
+    if name == "glab" { RES4_SKILL_DESC_GLAB.clone() }
+    else if name == "glab-stack" { RES4_SKILL_DESC_STACK.clone() }
+    else if name == "orbit" { RES4_SKILL_DESC_ORBIT.clone() }
+    else { "".clone() }
+}
+
+fn res4_git_root() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let cwd = env_text("PWD")
+    let start = if cwd != "" { cwd } else { ".".clone() }
+    let dir = start.clone()
+    let done = false
+    while !done {
+        if file_exists("$dir/.git") { return .Some(dir) }
+        let parent = std.path.parent(dir.clone()) ?? return .None
+        if parent == dir || parent.len() == 0 { return .None }
+        dir = parent
+    }
+    .None
+}
+
+fn res4_skill_fetch_files(cfg: Config, name: str, mut r: CmdResult) -> Option<Vec<(str, Vec<u8>)>> needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let .Some((project, ref0, path)) = res4_skill_info(name.clone()) else {
+        r.fail("unknown skill \"$name\". Run 'glab skills list' to see available skills")
+        return .None
+    }
+    let t = res4_update_target(cfg)
+    let ref = ref0.clone()
+    if ref == "latest" {
+        let meta_path = "projects/${pct_encode(project.clone())}"
+        let .Some(meta) = res4_get(t, meta_path, "resolving 'latest' for $project", mut r) else { return .None }
+        match reply_json(meta) {
+            .Some(v) => {
+                let db = res4_j_text(v, "default_branch")
+                if db != "" { ref = db } else {
+                    r.fail("project $project has no default_branch")
+                    return .None
+                }
+            },
+            .None => {
+                r.fail("resolving 'latest' for $project: invalid JSON response")
+                return .None
+            },
+        }
+    }
+    let q: Vec<(str, str)> = []
+    q.push(("path", path.clone()))
+    q.push(("ref", ref.clone()))
+    q.push(("recursive", "true"))
+    q.push(("per_page", "100"))
+    let tree_path = res4_with_query("projects/${pct_encode(project.clone())}/repository/tree", q)
+    let .Some(tree_reply) = res4_get(t, tree_path, "listing $project@$ref:$path", mut r) else { return .None }
+    let .Some(tv) = reply_json(tree_reply) else {
+        r.fail("listing $project@$ref:$path: invalid JSON response")
+        return .None
+    }
+    let entries = res4_json_array(tv)
+    let prefix = "$path/"
+    let out: Vec<(str, Vec<u8>)> = []
+    for entry in entries {
+        if res4_j_text(entry.clone(), "type") != "blob" { continue }
+        let full = res4_j_text(entry, "path")
+        if !full.starts_with(prefix.clone()) { continue }
+        let rel = full[prefix.len()..full.len()].clone()
+        let url = "https://gitlab.com/$project/-/raw/$ref/$full"
+        let .Some(rep) = res4_req(t, "GET", url, Body.None, mut r) else { return .None }
+        if !status_ok(rep) {
+            r.fail("fetching $full: ${reply_error(rep)}")
+            return .None
+        }
+        out.push((rel, rep.body.clone()))
+    }
+    if out.len() == 0 {
+        r.fail("remote skill \"$name\" at $project@$ref:$path has no files")
+        return .None
+    }
+    .Some(out)
+}
+
+fn res4_skill_write_files(dir: str, files: Vec<(str, Vec<u8>)>, mut r: CmdResult) -> bool needs { std.sys.Fs } {
+    for (rel, data) in files {
+        let dest = std.path.join(dir.clone(), rel.clone())
+        let parent = std.path.parent(dest.clone()) ?? ""
+        if parent != "" && parent != "." {
+            let made = try {
+                std.sys.Fs.make_dir_all(parent.clone())?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            if !made {
+                r.fail("creating directory for $dest")
+                return false
+            }
+        }
+        let wrote = try {
+            std.sys.Fs.write_atomic(dest.clone(), data)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !wrote {
+            r.fail("writing $dest")
+            return false
+        }
+    }
+    true
+}
+
+fn res4_skills_list(args: [str], mut r: CmdResult) needs { std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_SKILLS_LIST_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() > 0 {
+        r.fail("unknown command \"${p.rest[0]}\" for \"glab skills list\"")
+        return
+    }
+    let names = ["glab", "glab-stack", "orbit"]
+    if out == "json" {
+        let items: Vec<J> = []
+        for n in names {
+            let nm = n.clone()
+            let pairs: Vec<(str, J)> = []
+            pairs.push(("name", .Str(nm.clone())))
+            pairs.push(("source", .Str(res4_skill_source(nm.clone()))))
+            pairs.push(("description", .Str(res4_skill_desc(nm))))
+            items.push(res4_json_obj(pairs))
+        }
+        res4_emit_value(.Arr(items), jq, mut r)
+        return
+    }
+    r.writeln("Name\tSource\tDescription")
+    for n in names {
+        let nm = n.clone()
+        let src = res4_skill_source(nm.clone())
+        let desc = res4_skill_desc(nm.clone())
+        r.writeln("$nm\t$src\t$desc")
+    }
+}
+
+fn res4_skills_get(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_SKILLS_GET_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() == 0 {
+        r.fail("skill name is required; available bundled skills: glab, glab-stack")
+        return
+    }
+    if p.rest.len() > 2 {
+        r.fail("accepts at most 2 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let name = p.rest[0].clone()
+    if name != "glab" && name != "glab-stack" {
+        r.fail("unknown skill \"$name\"; only bundled skills can be printed (available: glab, glab-stack), and remote skills from 'glab skills list' can be installed with 'glab skills install <name>'")
+        return
+    }
+    let path = if p.rest.len() == 2 { p.rest[1].clone() } else { "SKILL.md".clone() }
+    if path.contains("..") {
+        r.fail("unknown path \"$path\" for bundled skill \"$name\"")
+        return
+    }
+    let t = res4_update_target(cfg)
+    let url = "https://gitlab.com/gitlab-org/cli/-/raw/v1.141.0/internal/commands/skills/bundled/assets/$name/$path"
+    let .Some(rep) = res4_req(t, "GET", url, Body.None, mut r) else { return }
+    if rep.status == 404 {
+        r.fail("unknown path \"$path\" for bundled skill \"$name\"")
+        return
+    }
+    if !status_ok(rep) {
+        r.fail("failed to fetch skill file: ${reply_error(rep)}")
+        return
+    }
+    if out == "json" {
+        let content = std.text.from_utf8_lossy(rep.body.view_of())
+        let pairs: Vec<(str, J)> = []
+        pairs.push(("name", .Str(name.clone())))
+        pairs.push(("path", .Str(path.clone())))
+        pairs.push(("content", .Str(content)))
+        res4_emit_value(res4_json_obj(pairs), jq, mut r)
+        return
+    }
+    r.write_bytes(rep.body.view_of())
+}
+
+fn res4_skills_install(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(sw("global", 'g'))
+    specs.push(val("path", 0))
+    specs.push(sw("force", 'f'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_SKILLS_INSTALL_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let global = p.bool_of("global")
+    let custom = p.value("path", "")
+    if global && custom != "" {
+        r.fail("if any flags in the group [global path] are set none of the others can be; [global path] were all set")
+        return
+    }
+    let name = if p.rest.len() == 1 { p.rest[0].clone() } else { "glab".clone() }
+    if res4_skill_info(name.clone()) is .None {
+        r.fail("unknown skill \"$name\". Run 'glab skills list' to see available skills")
+        return
+    }
+    let target = if custom != "" {
+        custom.clone()
+    } else if global {
+        "${home_dir()}/.agents/skills"
+    } else {
+        match res4_git_root() {
+            .Some(root) => "$root/.agents/skills",
+            .None => {
+                r.fail("not in a Git repository. Use --global or --path to specify a target")
+                return
+            },
+        }
+    }
+    let skill_dir = std.path.join(target.clone(), name.clone())
+    let skill_md = "$skill_dir/SKILL.md"
+    let exists = file_exists(skill_md.clone())
+    if exists && !p.bool_of("force") {
+        r.errln("! $skill_md already exists. Use --force to overwrite.")
+        return
+    }
+    let .Some(files) = res4_skill_fetch_files(cfg, name.clone(), mut r) else { return }
+    if !res4_skill_write_files(skill_dir.clone(), files, mut r) { return }
+    if out == "json" {
+        let pairs: Vec<(str, J)> = []
+        pairs.push(("name", .Str(name.clone())))
+        pairs.push(("path", .Str(skill_dir.clone())))
+        pairs.push(("installed", .Bool(true)))
+        pairs.push(("overwritten", .Bool(exists)))
+        res4_emit_value(res4_json_obj(pairs), jq, mut r)
+        return
+    }
+    if exists {
+        r.writeln("✓ Overwrote $skill_dir")
+    } else {
+        r.writeln("✓ Installed $skill_dir")
+    }
+}
+
+fn res4_skills_installed_targets(requested: str) -> Vec<(str, str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let targets: Vec<(str, str, str)> = []
+    let names = ["glab", "glab-stack", "orbit"]
+    let locations: Vec<(str, str)> = []
+    match res4_git_root() {
+        .Some(root) => locations.push(("project".clone(), "$root/.agents/skills")),
+        .None => (),
+    }
+    locations.push(("global".clone(), "${home_dir()}/.agents/skills"))
+    for (scope, base) in locations {
+        for n in names {
+            let nm = n.clone()
+            if requested != "" && nm != requested { continue }
+            let dir = std.path.join(base.clone(), nm.clone())
+            if res4_is_dir(dir.clone()) {
+                targets.push((nm.clone(), dir, scope.clone()))
+            }
+        }
+    }
+    targets
+}
+
+fn res4_skills_update(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(sw("all", 0))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_SKILLS_UPDATE_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let all = p.bool_of("all")
+    let requested = if p.rest.len() == 1 { p.rest[0].clone() } else { "".clone() }
+    if requested == "" && !all {
+        r.fail("pass a skill name or use --all")
+        return
+    }
+    if requested != "" && all {
+        r.fail("cannot combine a skill name with --all")
+        return
+    }
+    let targets = res4_skills_installed_targets(requested.clone())
+    if targets.len() == 0 {
+        if requested != "" {
+            r.fail("skill \"$requested\" is not installed in any known location. Run 'glab skills install $requested' first")
+        } else if out == "json" {
+            res4_emit_value(.Arr([]), jq, mut r)
+        } else {
+            r.errln("No installed skills found.")
+        }
+        return
+    }
+    let updated: Vec<J> = []
+    for (nm, dir, scope) in targets {
+        let .Some(files) = res4_skill_fetch_files(cfg, nm.clone(), mut r) else { return }
+        if !res4_skill_write_files(dir, files, mut r) { return }
+        if out == "json" {
+            let pairs: Vec<(str, J)> = []
+            pairs.push(("name", .Str(nm.clone())))
+            pairs.push(("scope", .Str(scope.clone())))
+            pairs.push(("updated", .Bool(true)))
+            updated.push(res4_json_obj(pairs))
+        } else {
+            r.writeln("✓ Updated $nm ($scope).")
+        }
+    }
+    if out == "json" {
+        res4_emit_value(.Arr(updated), jq, mut r)
+    }
+}
+
+pub fn run_skills(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 {
+        r.write(RES4_SKILLS_HELP)
+        return r.clone()
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    if sub == "-h" || sub == "--help" {
+        r.write(RES4_SKILLS_HELP)
+        return r.clone()
+    }
+    if sub == "list" || sub == "ls" {
+        res4_skills_list(args, mut r)
+        return r.clone()
+    }
+    if sub == "get" {
+        res4_skills_get(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "install" {
+        res4_skills_install(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "update" {
+        res4_skills_update(args, cfg, mut r)
+        return r.clone()
+    }
+    r.fail("unknown command \"$sub\" for \"glab skills\"")
+    r.clone()
+}
+

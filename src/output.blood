@@ -106,10 +106,6 @@ fn CmdResult.fail_glab(mut r: CmdResult, message: str) {
     r.code = 1
 }
 
-fn json_compact(v: J, style: Style, mut b: std.bytes.Bytes) {
-    write_json(v, style, mut b)
-    b.push_byte('\n')
-}
 
 /// Formats the outputs of a jq filter as glab does: strings raw, everything else compact JSON,
 /// each on its own line.
@@ -128,9 +124,6 @@ fn format_jq_outputs(outs: [J], mut b: std.bytes.Bytes) {
     }
 }
 
-fn jq_trouble_text(why: str) -> str {
-    "$why"
-}
 
 /// Applies a jq expression to raw JSON bytes and appends the formatted results to `b`.
 /// Returns an error message when parsing or running the filter fails.

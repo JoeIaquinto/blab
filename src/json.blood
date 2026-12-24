@@ -31,14 +31,6 @@ pub fn parse_json(d: [u8], sorted: bool) -> J fails { BadJson } {
     v
 }
 
-/// Reads a GraphQL reply for `at`: every object ends with an unnamed null.
-fn parse_reply(d: [u8]) -> J fails { BadJson } {
-    let r = Reader { sorted: false, ended: true }
-    let v = r.value(d, 0)?
-    r.space(d)
-    if r.at != d.len() { fail BadJson { at: r.at } }
-    v
-}
 
 fn Reader.space(mut r: Reader, d: [u8]) {
     while r.at < d.len() {
@@ -56,61 +48,70 @@ fn Reader.word(mut r: Reader, d: [u8], w: str) fails { BadJson } {
     r.at += w.len()
 }
 
+fn Reader.object_entry(mut r: Reader, d: [u8], depth: u64) -> Pair fails { BadJson } {
+    r.space(d)
+    if r.at >= d.len() || d[r.at] != '"' { fail BadJson { at: r.at } }
+    let key = r.text(d)?
+    r.space(d)
+    if r.at >= d.len() || d[r.at] != ':' { fail BadJson { at: r.at } }
+    r.at += 1
+    let val = r.value(d, depth + 1)?
+    Pair { key, val }
+}
+
+fn Reader.object(mut r: Reader, d: [u8], depth: u64) -> J fails { BadJson } {
+    r.at += 1
+    let out: Vec<Pair> = []
+    r.space(d)
+    if r.at < d.len() && d[r.at] == '}' {
+        r.at += 1
+        if r.ended { out.push(Pair { key: "", val: .Null }) }
+        return .Obj(out)
+    }
+    loop {
+        let pair = r.object_entry(d, depth)?
+        out.push(pair)
+        r.space(d)
+        if r.at >= d.len() { fail BadJson { at: r.at } }
+        let e = d[r.at]
+        r.at += 1
+        if e == '}' { break }
+        if e != ',' { fail BadJson { at: r.at - 1 } }
+    }
+    if r.ended { out.push(Pair { key: "", val: .Null }) }
+    if r.sorted { return .Obj(sort_pairs(move out)) }
+    .Obj(out)
+}
+
+fn Reader.array(mut r: Reader, d: [u8], depth: u64) -> J fails { BadJson } {
+    r.at += 1
+    let out: Vec<J> = []
+    r.space(d)
+    if r.at < d.len() && d[r.at] == ']' {
+        r.at += 1
+        return .Arr(out)
+    }
+    loop {
+        let v = r.value(d, depth + 1)?
+        out.push(v)
+        r.space(d)
+        if r.at >= d.len() { fail BadJson { at: r.at } }
+        let e = d[r.at]
+        r.at += 1
+        if e == ']' { break }
+        if e != ',' { fail BadJson { at: r.at - 1 } }
+    }
+    .Arr(out)
+}
+
 fn Reader.value(mut r: Reader, d: [u8], depth: u64) -> J fails { BadJson } {
     if depth > MAX_DEPTH { fail BadJson { at: r.at } }
     r.space(d)
     if r.at >= d.len() { fail BadJson { at: r.at } }
     let c = d[r.at]
     if c == '"' { return .Str(r.text(d)?) }
-    if c == '{' {
-        r.at += 1
-        let out: Vec<Pair> = []
-        r.space(d)
-        if r.at < d.len() && d[r.at] == '}' {
-            r.at += 1
-            if r.ended { out.push(Pair { key: "", val: .Null }) }
-            return .Obj(out)
-        }
-        loop {
-            r.space(d)
-            if r.at >= d.len() || d[r.at] != '"' { fail BadJson { at: r.at } }
-            let key = r.text(d)?
-            r.space(d)
-            if r.at >= d.len() || d[r.at] != ':' { fail BadJson { at: r.at } }
-            r.at += 1
-            let val = r.value(d, depth + 1)?
-            out.push(Pair { key, val })
-            r.space(d)
-            if r.at >= d.len() { fail BadJson { at: r.at } }
-            let e = d[r.at]
-            r.at += 1
-            if e == '}' { break }
-            if e != ',' { fail BadJson { at: r.at - 1 } }
-        }
-        if r.ended { out.push(Pair { key: "", val: .Null }) }
-        if r.sorted { return .Obj(sort_pairs(move out)) }
-        return .Obj(out)
-    }
-    if c == '[' {
-        r.at += 1
-        let out: Vec<J> = []
-        r.space(d)
-        if r.at < d.len() && d[r.at] == ']' {
-            r.at += 1
-            return .Arr(out)
-        }
-        loop {
-            let v = r.value(d, depth + 1)?
-            out.push(v)
-            r.space(d)
-            if r.at >= d.len() { fail BadJson { at: r.at } }
-            let e = d[r.at]
-            r.at += 1
-            if e == ']' { break }
-            if e != ',' { fail BadJson { at: r.at - 1 } }
-        }
-        return .Arr(out)
-    }
+    if c == '{' { return r.object(d, depth)? }
+    if c == '[' { return r.array(d, depth)? }
     if c == 't' {
         r.word(d, "true")?
         return .Bool(true)
@@ -180,10 +181,57 @@ pub fn push_scalar(mut b: std.bytes.Bytes, c: u32) {
     }
 }
 
+fn Reader.skip_text_plain(mut r: Reader, d: [u8]) {
+    while r.at < d.len() && d[r.at] != '"' && d[r.at] != '\\' && d[r.at] >= 0x20 { r.at += 1 }
+}
+
+fn simple_escape_byte(e: u8) -> Option<u8> {
+    if e == 'n' { return .Some(10) }
+    if e == 't' { return .Some(9) }
+    if e == 'r' { return .Some(13) }
+    if e == 'b' { return .Some(8) }
+    if e == 'f' { return .Some(12) }
+    if e == '"' || e == '\\' || e == '/' { return .Some(e) }
+    .None
+}
+
+fn escape_unicode(mut r: Reader, d: [u8], hi: u32, mut b: std.bytes.Bytes) {
+    if hi < 0xD800 || hi > 0xDFFF {
+        push_scalar(mut b, hi)
+        return
+    }
+    // A pair makes one scalar; half a pair becomes U+FFFD, and what follows is read again.
+    if hi < 0xDC00 && r.at + 6 <= d.len() && d[r.at] == '\\' && d[r.at + 1] == 'u' {
+        if hex4(d, r.at + 2) is .Some(lo) {
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                r.at += 6
+                push_scalar(mut b, 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00))
+                return
+            }
+        }
+    }
+    push_scalar(mut b, 0xFFFD)
+}
+
+fn Reader.escape(mut r: Reader, d: [u8], mut b: std.bytes.Bytes) fails { BadJson } {
+    r.at += 1
+    if r.at >= d.len() { fail BadJson { at: r.at } }
+    let e = d[r.at]
+    r.at += 1
+    if simple_escape_byte(e) is .Some(ch) {
+        b.push_byte(ch)
+        return
+    }
+    if e != 'u' { fail BadJson { at: r.at - 1 } }
+    let .Some(hi) = hex4(d, r.at) else { fail BadJson { at: r.at } }
+    r.at += 4
+    escape_unicode(mut r, d, hi, mut b)
+}
+
 fn Reader.text(mut r: Reader, d: [u8]) -> str fails { BadJson } {
     r.at += 1
     let from = r.at
-    while r.at < d.len() && d[r.at] != '"' && d[r.at] != '\\' && d[r.at] >= 0x20 { r.at += 1 }
+    r.skip_text_plain(d)
     if r.at >= d.len() { fail BadJson { at: r.at } }
     if d[r.at] == '"' {
         let s = std.text.from_utf8_slice(d[from..r.at]) ?? fail BadJson { at: from }
@@ -202,33 +250,11 @@ fn Reader.text(mut r: Reader, d: [u8]) -> str fails { BadJson } {
         if c < 0x20 { fail BadJson { at: r.at } }
         if c != '\\' {
             let s = r.at
-            while r.at < d.len() && d[r.at] != '"' && d[r.at] != '\\' && d[r.at] >= 0x20 { r.at += 1 }
+            r.skip_text_plain(d)
             b.push_bytes(d[s..r.at])
             continue
         }
-        r.at += 1
-        if r.at >= d.len() { fail BadJson { at: r.at } }
-        let e = d[r.at]
-        r.at += 1
-        if e == 'n' { b.push_byte(10) } else if e == 't' { b.push_byte(9) } else if e == 'r' { b.push_byte(13) } else if e == 'b' { b.push_byte(8) } else if e == 'f' { b.push_byte(12) } else if e == '"' || e == '\\' || e == '/' { b.push_byte(e) } else if e == 'u' {
-            let .Some(hi) = hex4(d, r.at) else { fail BadJson { at: r.at } }
-            r.at += 4
-            if hi < 0xD800 || hi > 0xDFFF {
-                push_scalar(mut b, hi)
-                continue
-            }
-            // A pair makes one scalar; half a pair becomes U+FFFD, and what follows is read again.
-            if hi < 0xDC00 && r.at + 6 <= d.len() && d[r.at] == '\\' && d[r.at + 1] == 'u' {
-                if hex4(d, r.at + 2) is .Some(lo) {
-                    if lo >= 0xDC00 && lo <= 0xDFFF {
-                        r.at += 6
-                        push_scalar(mut b, 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00))
-                        continue
-                    }
-                }
-            }
-            push_scalar(mut b, 0xFFFD)
-        } else { fail BadJson { at: r.at - 1 } }
+        r.escape(d, mut b)?
     }
     b.to_str() ?? fail BadJson { at: from }
 }

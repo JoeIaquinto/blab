@@ -21,24 +21,8 @@ fn home_dir() -> str needs { std.sys.Env } {
     "/"
 }
 
-fn xdg_config_home() -> str needs { std.sys.Env } {
-    let x = env_text("XDG_CONFIG_HOME")
-    if x != "" { return x }
-    "$(home_dir())/.config"
-}
 
-fn xdg_cache_home() -> str needs { std.sys.Env } {
-    let x = env_text("XDG_CACHE_HOME")
-    if x != "" { return x }
-    "$(home_dir())/.cache"
-}
 
-fn utf8_ok(d: [u8]) -> bool {
-    try {
-        let _ = std.text.from_utf8_slice(d)?
-        true
-    } catch { std.Malformed { .. } => false }
-}
 
 fn hex_of(c: u8) -> u8 {
     if c < 10 { '0' + c } else { 'a' + (c - 10) }
@@ -46,6 +30,14 @@ fn hex_of(c: u8) -> u8 {
 
 fn is_unreserved(c: u8) -> bool {
     (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+}
+
+/// Distinct keys of `pairs`, ordered as Go's `url.Values.Encode` sorts them.
+fn sorted_pair_keys(pairs: [(str, str)]) -> Vec<str> {
+    let keys: Vec<str> = []
+    for (k, _) in pairs { if !keys.contains(k.clone()) { keys.push(k.clone()) } }
+    keys.sort_by({ (a: str, b: str) -> std.Ordering => std.bytes.cmp(a, b) })
+    keys
 }
 
 /// Percent-encodes every byte outside RFC 3986 unreserved.
@@ -163,39 +155,14 @@ fn file_exists(path: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(path) ?? false
 }
 
-fn write_stdout(s: str) -> bool needs { std.sys.Stdio } {
-    try {
-        std.sys.Stdio.write_out(s)?
-        true
-    } catch { std.sys.IoError { .. } => false }
-}
 
-fn write_stdout_bytes(d: [u8]) -> bool needs { std.sys.Stdio } {
-    try {
-        std.sys.Stdio.write_out(d)?
-        true
-    } catch { std.sys.IoError { .. } => false }
-}
 
-fn write_stderr(s: str) -> bool needs { std.sys.Stdio } {
-    try {
-        std.sys.Stdio.write_err_bytes(s)?
-        true
-    } catch { std.sys.IoError { .. } => false }
-}
 
-fn bytes_to_str(b: std.bytes.Bytes) -> str {
-    b.to_str() ?? ""
-}
 
 fn slice_to_str(d: [u8]) -> str {
     std.text.from_utf8_lossy(d)
 }
 
-fn starts_ci(s: str, prefix: str) -> bool {
-    if s.len() < prefix.len() { return false }
-    ascii_lower(s[0..prefix.len()].clone()) == ascii_lower(prefix)
-}
 
 fn repeat(s: str, n: u64) -> str {
     let out = std.bytes.Bytes.new()

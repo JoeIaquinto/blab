@@ -1,0 +1,268 @@
+/// schedule commands.
+namespace blab
+
+// ---------- schedule ----------
+
+const res1_schedule_help: str = "Work with GitLab CI/CD schedules.\n\nUSAGE\n  glab schedule <command> [flags]\n\nCOMMANDS\n  create          Create a new pipeline schedule.\n  delete          Delete a pipeline schedule by ID.\n  list            List pipeline schedules in a project.\n  run             Trigger a pipeline schedule to run immediately.\n  take-ownership  Take ownership of a pipeline schedule.\n  update          Update a pipeline schedule.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+fn res1_schedule_specs_common() -> Vec<FlagSpec> {
+    resx_specs_out_jq_repo()
+}
+
+fn resx_schedule_fields_specs() -> Vec<FlagSpec> {
+    let specs = res1_schedule_specs_common()
+    specs.push(val("description", 'd'))
+    specs.push(val("ref", 'r'))
+    specs.push(val("cron", 'c'))
+    specs.push(val("cron-timezone", 0))
+    specs.push(val("cronTimeZone", 0))
+    specs.push(sw("active", 0))
+    specs
+}
+
+fn res1_collect_pairs(p: Parsed, flag: str, label: str, mut r: CmdResult) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = []
+    for raw in p.all(flag) {
+        for part in raw.split(",") {
+            let item = part.trim().clone()
+            if item.len() == 0 { continue }
+            let piece = split_once(item.clone(), ":")
+            match piece {
+                .Some(x) => out.push(x),
+                .None => {
+                    r.fail("invalid format for $label: $item")
+                    return .None
+                },
+            }
+        }
+    }
+    .Some(out)
+}
+
+fn res1_plain_list(p: Parsed, flag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in p.all(flag) {
+        for part in raw.split(",") {
+            let item = part.trim().clone()
+            if item.len() != 0 { out.push(item) }
+        }
+    }
+    out
+}
+
+fn res1_schedule_tz(p: Parsed, fallback: str) -> str {
+    if p.has("cron-timezone") { return p.value("cron-timezone", fallback) }
+    if p.has("cronTimeZone") { return p.value("cronTimeZone", fallback) }
+    fallback.clone()
+}
+
+fn resx_schedule_id_target(cfg: Config, p: Parsed, mut r: CmdResult) -> Option<(Target, str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(id) = resx_one_arg(p, mut r) else { return .None }
+    let .Some((t, pp, _)) = res1_proj(cfg, p.value("repo", ""), mut r) else { return .None }
+    .Some((t, pp, id))
+}
+
+fn resx_schedule_list(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res1_schedule_specs_common()
+    specs.push(val("page", 'p'))
+    specs.push(val("per-page", 'P'))
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab schedule list [flags]\n\nFLAGS\n  -h --help        Show help for this command.\n  --jq             Filter JSON output with a jq expression.\n  -F --output      Format output as: text, json. (text)\n  -p --page        Page number. (1)\n  -P --per-page    Number of items to list per page. (30)\n  -R --repo        Select another repository.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let repo_flag = p.value("repo", "")
+    let .Some((t, pp, full)) = res1_proj(cfg, repo_flag, mut r) else { return }
+    let q = res1_page_params(p, "1", "30")
+    let path = res1_with_query("$pp/pipeline_schedules", q)
+    let .Some((reply, items)) = resx_get_items(t, path, out, jq, mut r) else { return }
+    let count = items.len()
+    let total = res1_total_header(reply)
+    let page = p.u64_of("page", 1)
+    let title = res1_list_title("schedule", full, page, count, total)
+    r.write(title)
+    r.writeln("")
+    if count > 0 {
+        let rows: Vec<Vec<str>> = []
+        rows.push(["ID".clone(), "Description".clone(), "Cron".clone(), "Owner".clone(), "Active".clone()])
+        for item in items {
+            let row: Vec<str> = []
+            row.push(res1_j_num_text(item, "id"))
+            row.push(res1_j_text(item, "description"))
+            row.push(res1_j_text(item, "cron"))
+            let owner = j_get(item, "owner")
+            row.push(res1_j_text(owner, "username"))
+            row.push(res1_bool_text(j_bool(item, "active")))
+            rows.push(row)
+        }
+        r.writeln(res1_table_str(rows))
+    } else {
+        r.writeln("")
+    }
+}
+
+fn resx_schedule_create(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = resx_schedule_fields_specs()
+    specs.push(val("variable", 0))
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab schedule create [flags]\n\nFLAGS\n  --active           Whether or not the schedule is active. (true)\n  -c --cron          Cron interval pattern.\n  --cronTimeZone     Cron timezone. (UTC)\n  --cron-timezone    Cron timezone. (UTC)\n  -d --description   Description of the schedule.\n  -h --help          Show help for this command.\n  -F --output        Format output as: text, json.\n  --jq               Filter JSON output with a jq expression.\n  -r --ref           Target branch or tag.\n  -R --repo          Select another repository.\n  --variable         Pass variables to schedule in the format <key>:<value>.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    if !p.has("cron") || !p.has("ref") || !p.has("description") {
+        let missing: Vec<str> = []
+        if !p.has("cron") { missing.push("cron".clone()) }
+        if !p.has("description") { missing.push("description".clone()) }
+        if !p.has("ref") { missing.push("ref".clone()) }
+        let ms = std.text.join(missing, ", ")
+        r.fail("required flag(s) $ms not set")
+        return
+    }
+    let .Some(vars) = res1_collect_pairs(p, "variable", "--variable", mut r) else { return }
+    let .Some((t, pp, _)) = res1_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let active = if p.has("active") { p.bool_of("active") } else { true }
+    let tz = res1_schedule_tz(p, "UTC")
+    let pairs: Vec<(str, J)> = []
+    pairs.push(("description", .Str(p.value("description", ""))))
+    pairs.push(("ref", .Str(p.value("ref", ""))))
+    pairs.push(("cron", .Str(p.value("cron", ""))))
+    pairs.push(("cron_timezone", .Str(tz)))
+    pairs.push(("active", .Bool(active)))
+    let .Some(reply) = res1_post(t, "$pp/pipeline_schedules", pairs_json(pairs), mut r) else { return }
+    let parsed = reply_json(reply)
+    let sid = match parsed { .Some(v) => res1_j_num_text(v, "id"), .None => "".clone() }
+    if sid == "" {
+        r.fail("failed to create schedule")
+        return
+    }
+    for (k, v) in vars {
+        let vp: Vec<(str, J)> = [("key", .Str(k.clone())), ("value", .Str(v.clone()))]
+        let .Some(_vr) = res1_post(t, "$pp/pipeline_schedules/$sid/variables", pairs_json(vp), mut r) else { return }
+    }
+    if resx_json_emit(out, jq, reply, mut r) { return }
+    r.writeln("Created schedule with ID $sid")
+}
+
+fn resx_schedule_update(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = resx_schedule_fields_specs()
+    specs.push(val("create-variable", 0))
+    specs.push(val("update-variable", 0))
+    specs.push(val("delete-variable", 0))
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab schedule update <id> [flags]\n\nFLAGS\n  --active              Whether or not the schedule is active.\n  -c --cron             Cron interval pattern.\n  --create-variable     Pass new variables in format <key>:<value>.\n  --cronTimeZone        Cron timezone.\n  --cron-timezone       Cron timezone.\n  --delete-variable     Pass variables to delete (key).\n  -d --description      Description of the schedule.\n  -h --help             Show help for this command.\n  -F --output           Format output as: text, json.\n  --jq                  Filter JSON output with a jq expression.\n  -r --ref              Target branch or tag.\n  -R --repo             Select another repository.\n  --update-variable     Pass updated variables in format <key>:<value>.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let .Some(id) = resx_one_arg(p, mut r) else { return }
+    let .Some(vcreate) = res1_collect_pairs(p, "create-variable", "--create-variable", mut r) else { return }
+    let .Some(vupdate) = res1_collect_pairs(p, "update-variable", "--update-variable", mut r) else { return }
+    let vdelete = res1_plain_list(p, "delete-variable")
+    let .Some((t, pp, _)) = res1_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let pairs: Vec<(str, J)> = []
+    if p.has("description") { pairs.push(("description", .Str(p.value("description", "")))) }
+    if p.has("ref") { pairs.push(("ref", .Str(p.value("ref", "")))) }
+    if p.has("cron") { pairs.push(("cron", .Str(p.value("cron", "")))) }
+    if p.has("cron-timezone") || p.has("cronTimeZone") { pairs.push(("cron_timezone", .Str(res1_schedule_tz(p, "UTC")))) }
+    if p.has("active") { pairs.push(("active", .Bool(p.bool_of("active")))) }
+    let emitted = false
+    if pairs.len() > 0 {
+        let .Some(reply) = res1_put(t, "$pp/pipeline_schedules/$id", pairs_json(pairs), mut r) else { return }
+        if resx_json_emit(out, jq.clone(), reply, mut r) { emitted = true }
+    }
+    for (k, v) in vcreate {
+        let vp: Vec<(str, J)> = [("key", .Str(k.clone())), ("value", .Str(v.clone()))]
+        let .Some(_vr) = res1_post(t, "$pp/pipeline_schedules/$id/variables", pairs_json(vp), mut r) else { return }
+    }
+    for (k, v) in vupdate {
+        let vp: Vec<(str, J)> = [("value", .Str(v.clone()))]
+        let .Some(_vr) = res1_put(t, "$pp/pipeline_schedules/$id/variables/${pct_encode(k.clone())}", pairs_json(vp), mut r) else { return }
+    }
+    for k in vdelete {
+        let .Some(_vr) = res1_delete(t, "$pp/pipeline_schedules/$id/variables/${pct_encode(k.clone())}", mut r) else { return }
+    }
+    if out == "json" {
+        if !emitted { r.writeln("null") }
+        return
+    }
+    r.writeln("Updated schedule with ID $id")
+}
+
+fn resx_schedule_delete(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res1_schedule_specs_common()
+    specs.push(sw("yes", 'y'))
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab schedule delete <id> [flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json.\n  --jq         Filter JSON output with a jq expression.\n  -R --repo    Select another repository.\n  -y --yes     Skip confirmation prompt.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let .Some((t, pp, id)) = resx_schedule_id_target(cfg, p, mut r) else { return }
+    let .Some(reply) = res1_delete(t, "$pp/pipeline_schedules/${pct_encode(id.clone())}", mut r) else { return }
+    if resx_json_emit(out, jq, reply, mut r) { return }
+    r.writeln("Deleted schedule with ID $id")
+}
+
+fn resx_schedule_run(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res1_schedule_specs_common()
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab schedule run <id> [flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json.\n  --jq         Filter JSON output with a jq expression.\n  -R --repo    Select another repository.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let .Some((t, pp, id)) = resx_schedule_id_target(cfg, p, mut r) else { return }
+    let .Some(reply) = res1_call(t, "POST", "$pp/pipeline_schedules/${pct_encode(id.clone())}/play", Body.None, mut r) else { return }
+    if resx_json_emit(out, jq, reply, mut r) { return }
+    r.writeln("Started schedule with ID $id")
+}
+
+fn resx_schedule_ownership(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res1_schedule_specs_common()
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab schedule take-ownership <id> [flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json.\n  --jq         Filter JSON output with a jq expression.\n  -R --repo    Select another repository.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let .Some((t, pp, id)) = resx_schedule_id_target(cfg, p, mut r) else { return }
+    let .Some(reply) = res1_call(t, "POST", "$pp/pipeline_schedules/${pct_encode(id.clone())}/take_ownership", Body.None, mut r) else { return }
+    if resx_json_emit(out, jq, reply, mut r) { return }
+    r.writeln("Took ownership of schedule with ID $id")
+}
+
+fn res1_run_schedule(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some((sub, args)) = resx_sub_args(words, res1_schedule_help, mut r) else { return }
+    if sub == "list" || sub == "ls" {
+        resx_schedule_list(args, cfg, mut r)
+        return
+    }
+    if sub == "create" || sub == "new" {
+        resx_schedule_create(args, cfg, mut r)
+        return
+    }
+    if sub == "update" || sub == "edit" {
+        resx_schedule_update(args, cfg, mut r)
+        return
+    }
+    if sub == "delete" || sub == "rm" || sub == "remove" {
+        resx_schedule_delete(args, cfg, mut r)
+        return
+    }
+    if sub == "run" || sub == "play" {
+        resx_schedule_run(args, cfg, mut r)
+        return
+    }
+    if sub == "take-ownership" || sub == "take_ownership" || sub == "takeownership" {
+        resx_schedule_ownership(args, cfg, mut r)
+        return
+    }
+    r.fail("unknown command \"$sub\" for \"glab schedule\"")
+}
+
+pub fn run_schedule(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    res1_run_schedule(words, cfg, mut r)
+    r.clone()
+}

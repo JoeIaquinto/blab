@@ -6,14 +6,7 @@ namespace blab
 const AC_VERSION_COMMIT: str = "891223a45"
 
 fn ac_stdin_text() -> str needs { std.sys.Stdio } {
-    let b = std.bytes.Bytes.new()
-    let done = false
-    while !done {
-        let n = try { std.sys.Stdio.read_in(mut b)? } catch { std.sys.IoError { .. } => { done = true; 0 } }
-        if n == 0 { done = true }
-    }
-    let s = b.to_str() ?? ""
-    s.trim().clone()
+    exp_read_stdin().trim().clone()
 }
 
 fn ac_config_dir(cfg: Config) -> str needs { std.sys.Env, std.sys.Fs } {
@@ -43,45 +36,35 @@ fn ac_write_text(path: str, text: str) -> Option<str> needs { std.sys.Fs } {
     } catch { std.sys.IoError { .. } => .Some("could not write $path") }
 }
 
+fn ac_yaml_start_special(c: u8) -> bool {
+    if c == ' ' || c == '!' || c == '&' || c == '*' || c == '#' || c == '{' || c == '[' || c == ']' || c == '}' || c == ',' || c == '|' || c == '>' || c == '@' || c == '`' || c == '"' || c == '\'' || c == '%' || c == '?' || c == ':' {
+        return true
+    }
+    false
+}
+
+fn ac_yaml_body_special(c: u8) -> bool {
+    if c == '\n' || c == '\r' || c == '\t' || c == '"' || c == '\'' || c == '\\' || c == '#' || c == '{' || c == '}' || c == '[' || c == ']' || c == '&' || c == '*' || c == '!' || c == '|' || c == '>' || c == '%' || c == '@' || c == '`' {
+        return true
+    }
+    false
+}
+
 fn ac_yaml_scalar(s: str) -> str {
     let n = s.len()
     if n == 0 { return "".clone() }
     let d: [u8] = s
     let c0 = d[0]
-    let need = false
-    if c0 == ' ' || c0 == '!' || c0 == '&' || c0 == '*' || c0 == '#' || c0 == '{' || c0 == '[' || c0 == ']' || c0 == '}' || c0 == ',' || c0 == '|' || c0 == '>' || c0 == '@' || c0 == '`' || c0 == '"' || c0 == '\'' || c0 == '%' || c0 == '?' || c0 == ':' {
-        need = true
-    }
-    if c0 == '-' {
-        if n == 1 || d[1] == ' ' { need = true }
-    }
+    if ac_yaml_start_special(c0) { return exp_yaml_quote(s) }
+    if c0 == '-' && (n == 1 || d[1] == ' ') { return exp_yaml_quote(s) }
     let i: u64 = 0
     while i < n {
         let c = d[i]
-        if c == '\n' || c == '\r' || c == '\t' || c == '"' || c == '\'' || c == '\\' || c == '#' || c == '{' || c == '}' || c == '[' || c == ']' || c == '&' || c == '*' || c == '!' || c == '|' || c == '>' || c == '%' || c == '@' || c == '`' {
-            need = true
-        }
-        if c == ':' {
-            if i + 1 == n || d[i + 1] == ' ' { need = true }
-        }
+        if ac_yaml_body_special(c) { return exp_yaml_quote(s) }
+        if c == ':' && (i + 1 == n || d[i + 1] == ' ') { return exp_yaml_quote(s) }
         i += 1
     }
-    if !need { return s.clone() }
-    let out = std.bytes.Bytes.new()
-    out.push_byte('"')
-    i = 0
-    while i < n {
-        let c = d[i]
-        if c == '"' { out.push_str("\\\"") }
-        else if c == '\\' { out.push_str("\\\\") }
-        else if c == '\n' { out.push_str("\\n") }
-        else if c == '\r' { out.push_str("\\r") }
-        else if c == '\t' { out.push_str("\\t") }
-        else { out.push_byte(c) }
-        i += 1
-    }
-    out.push_byte('"')
-    out.to_str() ?? s.clone()
+    s.clone()
 }
 
 fn ac_alias_scalar(s: str) -> str {
@@ -105,75 +88,72 @@ fn ac_alias_scalar(s: str) -> str {
     ac_yaml_scalar(s)
 }
 
-fn ac_render_config(entries: [Setting]) -> str {
-    let out = std.bytes.Bytes.new()
-    let i: u64 = 0
-    while i < entries.len() {
-        let p = entries[i].path.clone()
-        if !p.contains("\n") && p != "hosts" {
-            out.push_str(p.clone())
-            out.push_byte(':')
-            if entries[i].value.len() > 0 {
-                out.push_byte(' ')
-                out.push_str(ac_yaml_scalar(entries[i].value.clone()))
-            }
-            out.push_byte('\n')
-        }
-        i += 1
+fn ac_render_kv(mut out: std.bytes.Bytes, indent: str, key: str, value: str) {
+    out.push_str(indent)
+    out.push_str(key)
+    out.push_byte(':')
+    if value.len() > 0 {
+        out.push_byte(' ')
+        out.push_str(ac_yaml_scalar(value))
     }
+    out.push_byte('\n')
+}
+
+fn ac_render_hosts_list(entries: [Setting]) -> Vec<str> {
     let hosts: Vec<str> = []
-    i = 0
-    while i < entries.len() {
-        let p = entries[i].path.clone()
+    for e in entries {
+        let p = e.path.clone()
         if p.starts_with("hosts\n") {
             let rest = p[6..p.len()].clone()
             let cut = rest.find("\n") ?? rest.len()
             let h = rest[0..cut].clone()
             if h.len() > 0 && !hosts.contains(h.clone()) { hosts.push(h) }
         }
-        i += 1
     }
-    if hosts.len() > 0 {
-        out.push_str("hosts:\n")
-        let hi: u64 = 0
-        while hi < hosts.len() {
-            let h = hosts[hi].clone()
-            let prefix = "hosts\n$h\n"
-            let has_children = false
-            i = 0
-            while i < entries.len() {
-                if entries[i].path.starts_with(prefix.clone()) { has_children = true }
-                i += 1
+    hosts
+}
+
+fn ac_host_has_children(entries: [Setting], prefix: str) -> bool {
+    for e in entries {
+        if e.path.starts_with(prefix.clone()) { return true }
+    }
+    false
+}
+
+fn ac_render_host(mut out: std.bytes.Bytes, entries: [Setting], h: str) {
+    let prefix = "hosts\n${h}\n"
+    if !ac_host_has_children(entries, prefix.clone()) {
+        out.push_str("    ")
+        out.push_str(h)
+        out.push_str(":\n")
+        return
+    }
+    out.push_str("    ")
+    out.push_str(ac_yaml_scalar(h))
+    out.push_str(":\n")
+    for e in entries {
+        let p = e.path.clone()
+        if p.starts_with(prefix.clone()) {
+            let key = p[prefix.len()..p.len()].clone()
+            if !key.contains("\n") {
+                ac_render_kv(mut out, "        ", key, e.value.clone())
             }
-            if has_children {
-                out.push_str("    ")
-                out.push_str(ac_yaml_scalar(h.clone()))
-                out.push_str(":\n")
-                i = 0
-                while i < entries.len() {
-                    let p = entries[i].path.clone()
-                    if p.starts_with(prefix.clone()) {
-                        let key = p[prefix.len()..p.len()].clone()
-                        if !key.contains("\n") {
-                            out.push_str("        ")
-                            out.push_str(key.clone())
-                            out.push_byte(':')
-                            if entries[i].value.len() > 0 {
-                                out.push_byte(' ')
-                                out.push_str(ac_yaml_scalar(entries[i].value.clone()))
-                            }
-                            out.push_byte('\n')
-                        }
-                    }
-                    i += 1
-                }
-            } else {
-                out.push_str("    ")
-                out.push_str(h.clone())
-                out.push_str(":\n")
-            }
-            hi += 1
         }
+    }
+}
+
+fn ac_render_config(entries: [Setting]) -> str {
+    let out = std.bytes.Bytes.new()
+    for e in entries {
+        if !e.path.contains("\n") && e.path != "hosts" {
+            ac_render_kv(mut out, "", e.path.clone(), e.value.clone())
+        }
+    }
+    let hosts = ac_render_hosts_list(entries)
+    if hosts.len() == 0 { return out.to_str() ?? "" }
+    out.push_str("hosts:\n")
+    for h in hosts {
+        ac_render_host(mut out, entries, h)
     }
     out.to_str() ?? ""
 }
@@ -306,7 +286,7 @@ fn ac_default_value(k: str) -> str {
     "".clone()
 }
 
-fn ac_env_value(k: str) -> str needs { std.sys.Env } {
+fn ac_env_value_a(k: str) -> str needs { std.sys.Env } {
     if k == "git_protocol" { return env_first(["GLAB_GIT_PROTOCOL", "GIT_PROTOCOL"]) }
     if k == "debug" { return env_first(["GLAB_DEBUG"]) }
     if k == "glamour_style" { return env_first(["GLAB_GLAMOUR_STYLE", "GLAMOUR_STYLE"]) }
@@ -320,6 +300,10 @@ fn ac_env_value(k: str) -> str needs { std.sys.Env } {
     if k == "api_host" { return env_first(["GITLAB_API_HOST"]) }
     if k == "subfolder" { return env_first(["GITLAB_SUBFOLDER"]) }
     if k == "ssh_host" { return env_first(["GITLAB_SSH_HOST"]) }
+    "".clone()
+}
+
+fn ac_env_value_b(k: str) -> str needs { std.sys.Env } {
     if k == "check_update" { return env_first(["GLAB_CHECK_UPDATE", "CHECK_UPDATE"]) }
     if k == "no_prompt" { return env_first(["GLAB_NO_PROMPT", "NO_PROMPT", "PROMPT_DISABLED"]) }
     if k == "telemetry" { return env_first(["GLAB_SEND_TELEMETRY"]) }
@@ -334,6 +318,12 @@ fn ac_env_value(k: str) -> str needs { std.sys.Env } {
     if k == "branch_prefix" { return env_first(["GLAB_BRANCH_PREFIX", "BRANCH_PREFIX"]) }
     if k == "remote_alias" { return env_first(["GLAB_REMOTE_ALIAS", "GIT_REMOTE_URL_VAR", "GIT_REMOTE_ALIAS", "REMOTE_ALIAS", "REMOTE_NICKNAME", "GIT_REMOTE_NICKNAME"]) }
     "".clone()
+}
+
+fn ac_env_value(k: str) -> str needs { std.sys.Env } {
+    let v = ac_env_value_a(k.clone())
+    if v != "" { return v }
+    ac_env_value_b(k)
 }
 
 fn ac_get_value(cfg: Config, host: str, key_in: str) -> str needs { std.sys.Env, std.sys.Fs } {
@@ -377,39 +367,53 @@ const AC_AUTH_LOGIN_HELP: str = "USAGE\n  glab auth login [flags]\n\nFLAGS\n  -a
 
 const AC_AUTH_LOGOUT_HELP: str = "USAGE\n  glab auth logout [flags]\n\nFLAGS\n  -h --help     Show help for this command.\n  --hostname    The hostname of the GitLab instance.\n"
 
-fn ac_auth_status(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let specs: [FlagSpec] = [val("hostname", 0), sw("show-token", 't'), sw("all", 'a'), val("output", 'F'), val("jq", 0)]
-    let p = try { parse_flags(args, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
-    if p.help() {
-        r.write(AC_AUTH_STATUS_HELP)
-        return r.clone()
-    }
+struct ac_StatusRow {
+    host: str
+    git_protocol: str
+    api_protocol: str
+    subfolder: str
+    ssh_host: str
+    api_base: str
+    gql_base: str
+    token: str
+    token_source: str
+    src_label: str
+    ok: bool
+    username: str
+    api_err: str
+}
+
+fn ac_status_opts(p: Parsed, mut r: CmdResult) -> Option<(bool, bool, str, str)> {
     let show_token = p.bool_of("show-token")
     let all = p.bool_of("all")
     let out_fmt = p.value("output", "text")
     let jq = p.value("jq", "")
     if out_fmt != "text" && out_fmt != "json" {
         r.fail("invalid output format: $out_fmt")
-        return r.clone()
+        return .None
     }
     if p.has("jq") && out_fmt != "json" {
         r.fail("using --jq requires --output=json (got \"$out_fmt\")")
-        return r.clone()
+        return .None
     }
     if show_token && out_fmt == "json" {
         r.fail("--show-token cannot be used with --output json")
-        return r.clone()
+        return .None
     }
     if all && p.has("hostname") {
         r.fail("if any flags in the group [all hostname] are set none of the others can be; [all hostname] were all set")
-        return r.clone()
+        return .None
     }
+    .Some((show_token, all, out_fmt, jq))
+}
+
+fn ac_status_hosts(cfg: Config, p: Parsed, all: bool, mut r: CmdResult) -> Option<(Vec<str>, str)> {
     let hosts: Vec<str> = []
     for h in cfg.hosts { hosts.push(h.clone()) }
     if hosts.len() == 0 && cfg.default_host != "" { hosts.push(cfg.default_host.clone()) }
     if hosts.len() == 0 {
         r.fail("no GitLab instances have been authenticated with glab; run `glab auth login` to authenticate")
-        return r.clone()
+        return .None
     }
     let want_host = p.value("hostname", "")
     if want_host == "" && !all {
@@ -417,90 +421,127 @@ fn ac_auth_status(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs
     }
     if want_host != "" && !hosts.contains(want_host.clone()) {
         r.fail("${want_host} has not been authenticated with glab; run `glab auth login --hostname ${want_host}` to authenticate")
+        return .None
+    }
+    .Some((hosts, want_host))
+}
+
+fn ac_status_row(cfg: Config, host: str) -> ac_StatusRow needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let hk = host_key_for(cfg, host.clone())
+    let t = cfg.target(host.clone(), .None)
+    let git_proto = ac_cfg_host_value(cfg, host.clone(), "git_protocol")
+    let git_proto_final = if git_proto != "" { git_proto } else {
+        let gp = ac_cfg_global_value(cfg, "git_protocol")
+        if gp != "" { gp } else { "ssh".clone() }
+    }
+    let api_proto = ac_cfg_host_value(cfg, host.clone(), "api_protocol")
+    let api_proto_final = if api_proto != "" { api_proto } else { "https".clone() }
+    let subfolder = t.subfolder.clone()
+    let ssh_host = cfg.host_value(hk.clone(), "ssh_host")
+    let api_base = t.api_base(false)
+    let gql_base = t.api_base(true)
+    let file_token = cfg.host_value(hk.clone(), "token")
+    let tok = "".clone()
+    let token_source = "none".clone()
+    let src_label = "".clone()
+    if cfg.env_token != "" && cfg.is_trusted_host(host.clone()) {
+        tok = cfg.env_token.clone()
+        token_source = "environment".clone()
+        src_label = cfg.env_token_source.clone()
+    } else if file_token != "" {
+        tok = file_token.clone()
+        token_source = "config_file".clone()
+        src_label = "${ac_config_file(cfg)}"
+    }
+    let (ok, username, api_err) = ac_fetch_user(t)
+    ac_StatusRow {
+        host: host.clone(),
+        git_protocol: git_proto_final,
+        api_protocol: api_proto_final,
+        subfolder: subfolder,
+        ssh_host: ssh_host,
+        api_base: api_base,
+        gql_base: gql_base,
+        token: tok,
+        token_source: token_source,
+        src_label: src_label,
+        ok: ok,
+        username: username,
+        api_err: api_err,
+    }
+}
+
+fn ac_status_print_text(row: ac_StatusRow, show_token: bool, mut r: CmdResult) {
+    let host = row.host.clone()
+    r.errln(host.clone())
+    if row.ok {
+        r.errln("  ✓ Logged in to $host as ${row.username} (${row.src_label})")
+    } else {
+        r.errln("  x $host: API call failed: ${row.api_err}")
+    }
+    if row.git_protocol != "" {
+        r.errln("  ✓ Git operations for $host configured to use ${row.git_protocol} protocol.")
+    }
+    if row.api_protocol != "" {
+        r.errln("  ✓ API calls for $host are made over ${row.api_protocol} protocol.")
+        r.errln("  ✓ REST API Endpoint: ${row.api_base}/")
+        r.errln("  ✓ GraphQL Endpoint: ${row.gql_base}/")
+    }
+    if row.subfolder != "" {
+        r.errln("  ✓ Subfolder: ${row.subfolder}")
+    }
+    if row.ssh_host != "" {
+        r.errln("  ✓ SSH Host: ${row.ssh_host}")
+    }
+    if row.token_source != "none" {
+        let display = if show_token { row.token.clone() } else { "**************************".clone() }
+        if row.token_source == "environment" {
+            r.errln("  ✓ Token found in environment variable ${row.src_label}: $display")
+        } else {
+            r.errln("  ✓ Token found in configuration file (plaintext): $display")
+            r.errln("  ! To store this token more securely, run glab auth login --hostname $host to move it into the operating system keyring.")
+        }
+    } else {
+        r.errln("  ! No token found (checked config file, keyring, and environment variables).")
+    }
+}
+
+fn ac_status_json(row: ac_StatusRow) -> J {
+    let ps: Vec<Pair> = []
+    ps.push(Pair { key: "host".clone(), val: .Str(row.host.clone()) })
+    let state = if row.ok { "success".clone() } else { "error".clone() }
+    ps.push(Pair { key: "state".clone(), val: .Str(state) })
+    if row.ok { ps.push(Pair { key: "user".clone(), val: .Str(row.username.clone()) }) }
+    if !row.ok { ps.push(Pair { key: "error".clone(), val: .Str(row.api_err.clone()) }) }
+    ps.push(Pair { key: "token_source".clone(), val: .Str(row.token_source.clone()) })
+    if row.git_protocol != "" { ps.push(Pair { key: "git_protocol".clone(), val: .Str(row.git_protocol.clone()) }) }
+    if row.api_protocol != "" { ps.push(Pair { key: "api_protocol".clone(), val: .Str(row.api_protocol.clone()) }) }
+    ps.push(Pair { key: "api_endpoint".clone(), val: .Str("${row.api_base}/".clone()) })
+    ps.push(Pair { key: "graphql_endpoint".clone(), val: .Str("${row.gql_base}/".clone()) })
+    if row.subfolder != "" { ps.push(Pair { key: "subfolder".clone(), val: .Str(row.subfolder.clone()) }) }
+    if row.ssh_host != "" { ps.push(Pair { key: "ssh_host".clone(), val: .Str(row.ssh_host.clone()) }) }
+    .Obj(ps)
+}
+
+fn ac_auth_status(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [val("hostname", 0), sw("show-token", 't'), sw("all", 'a'), val("output", 'F'), val("jq", 0)]
+    let p = try { parse_flags(args, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
+    if p.help() {
+        r.write(AC_AUTH_STATUS_HELP)
         return r.clone()
     }
+    let .Some((show_token, all, out_fmt, jq)) = ac_status_opts(p, mut r) else { return r.clone() }
+    let .Some((hosts, want_host)) = ac_status_hosts(cfg, p, all, mut r) else { return r.clone() }
     let results: Vec<J> = []
     let failed = false
-    let di = 0
-    while di < hosts.len() {
-        let host = hosts[di].clone()
-        di += 1
+    for host in hosts {
         if want_host != "" && host != want_host { continue }
-        let hk = host_key_for(cfg, host.clone())
-        let t = cfg.target(host.clone(), .None)
-        let git_proto = ac_cfg_host_value(cfg, host.clone(), "git_protocol")
-        let git_proto_final = if git_proto != "" { git_proto } else {
-            let gp = ac_cfg_global_value(cfg, "git_protocol")
-            if gp != "" { gp } else { "ssh".clone() }
-        }
-        let api_proto = ac_cfg_host_value(cfg, host.clone(), "api_protocol")
-        let api_proto_final = if api_proto != "" { api_proto } else { "https".clone() }
-        let subfolder = t.subfolder.clone()
-        let ssh_host = cfg.host_value(hk.clone(), "ssh_host")
-        let api_base = t.api_base(false)
-        let gql_base = t.api_base(true)
-        let file_token = cfg.host_value(hk.clone(), "token")
-        let tok = "".clone()
-        let token_source = "none".clone()
-        let src_label = "".clone()
-        if cfg.env_token != "" && cfg.is_trusted_host(host.clone()) {
-            tok = cfg.env_token.clone()
-            token_source = "environment".clone()
-            src_label = cfg.env_token_source.clone()
-        } else if file_token != "" {
-            tok = file_token.clone()
-            token_source = "config_file".clone()
-            src_label = "${ac_config_file(cfg)}"
-        }
-        let (ok, username, api_err) = ac_fetch_user(t)
-        let state = if ok { "success".clone() } else { "error".clone() }
-        if !ok { failed = true }
+        let row = ac_status_row(cfg, host)
+        if !row.ok { failed = true }
         if out_fmt == "text" {
-            r.errln(host.clone())
-            if ok {
-                r.errln("  ✓ Logged in to $host as $username ($src_label)")
-            } else {
-                r.errln("  x $host: API call failed: $api_err")
-            }
-            if git_proto_final != "" {
-                r.errln("  ✓ Git operations for $host configured to use $git_proto_final protocol.")
-            }
-            if api_proto_final != "" {
-                r.errln("  ✓ API calls for $host are made over $api_proto_final protocol.")
-                r.errln("  ✓ REST API Endpoint: ${api_base}/")
-                r.errln("  ✓ GraphQL Endpoint: ${gql_base}/")
-            }
-            if subfolder != "" {
-                r.errln("  ✓ Subfolder: $subfolder")
-            }
-            if ssh_host != "" {
-                r.errln("  ✓ SSH Host: $ssh_host")
-            }
-            if token_source != "none" {
-                let display = if show_token { tok.clone() } else { "**************************".clone() }
-                if token_source == "environment" {
-                    r.errln("  ✓ Token found in environment variable $src_label: $display")
-                } else {
-                    r.errln("  ✓ Token found in configuration file (plaintext): $display")
-                    r.errln("  ! To store this token more securely, run glab auth login --hostname $host to move it into the operating system keyring.")
-                }
-            } else {
-                r.errln("  ! No token found (checked config file, keyring, and environment variables).")
-            }
+            ac_status_print_text(row, show_token, mut r)
         } else {
-            let ps: Vec<Pair> = []
-            ps.push(Pair { key: "host".clone(), val: .Str(host.clone()) })
-            ps.push(Pair { key: "state".clone(), val: .Str(state.clone()) })
-            if ok { ps.push(Pair { key: "user".clone(), val: .Str(username.clone()) }) }
-            if !ok { ps.push(Pair { key: "error".clone(), val: .Str(api_err.clone()) }) }
-            ps.push(Pair { key: "token_source".clone(), val: .Str(token_source.clone()) })
-            if git_proto_final != "" { ps.push(Pair { key: "git_protocol".clone(), val: .Str(git_proto_final.clone()) }) }
-            if api_proto_final != "" { ps.push(Pair { key: "api_protocol".clone(), val: .Str(api_proto_final.clone()) }) }
-            ps.push(Pair { key: "api_endpoint".clone(), val: .Str("${api_base}/".clone()) })
-            ps.push(Pair { key: "graphql_endpoint".clone(), val: .Str("${gql_base}/".clone()) })
-            if subfolder != "" { ps.push(Pair { key: "subfolder".clone(), val: .Str(subfolder.clone()) }) }
-            if ssh_host != "" { ps.push(Pair { key: "ssh_host".clone(), val: .Str(ssh_host.clone()) }) }
-            results.push(.Obj(ps))
+            results.push(ac_status_json(row))
         }
     }
     if out_fmt == "text" {
@@ -526,40 +567,32 @@ fn ac_auth_status(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs
     r.clone()
 }
 
-fn ac_auth_login(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let specs: [FlagSpec] = [val("hostname", 0), val("token", 't'), val("job-token", 'j'), sw("stdin", 0), sw("use-keyring", 0), sw("insecure-storage", 0), sw("web", 0), sw("device", 0), val("api-host", 'a'), val("api-protocol", 'p'), val("git-protocol", 'g'), val("ssh-hostname", 0), val("container-registry-domains", 0), sw("setup-git-credential-helper", 0)]
-    let p = try { parse_flags(args, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
-    if p.help() {
-        r.write(AC_AUTH_LOGIN_HELP)
-        return r.clone()
-    }
-    if p.rest.len() != 0 {
-        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
-        return r.clone()
-    }
+fn ac_login_flags_ok(p: Parsed, mut r: CmdResult) -> bool {
     let chosen: u64 = 0
-    if p.has("token") { chosen += 1 }
-    if p.has("stdin") { chosen += 1 }
-    if p.has("job-token") { chosen += 1 }
-    if p.has("web") { chosen += 1 }
-    if p.has("device") { chosen += 1 }
+    for name in ["token", "stdin", "job-token", "web", "device"] {
+        if p.has(name) { chosen += 1 }
+    }
     if chosen > 1 {
         r.fail("if any flags in the group [token stdin job-token web device] are set none of the others can be; [token stdin job-token web device] were all set")
-        return r.clone()
+        return false
     }
     let web = p.bool_of("web")
     let device = p.bool_of("device")
     if web || device {
         r.fail("interactive login requires a browser and is not supported by blab; use --token or --stdin")
-        return r.clone()
+        return false
     }
+    true
+}
+
+fn ac_login_token(p: Parsed, cfg: Config, mut r: CmdResult) -> Option<(str, str)> needs { std.sys.Env, std.sys.Stdio } {
     let token = p.value("token", "")
     let job = p.value("job-token", "")
     if p.bool_of("stdin") {
         let got = ac_stdin_text()
         if got == "" {
             r.fail("'--stdin' received an empty token")
-            return r.clone()
+            return .None
         }
         token = got
     }
@@ -572,9 +605,13 @@ fn ac_auth_login(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs 
             } else {
                 r.fail("'--stdin', '--token', '--job-token', '--web', or '--device' required when not running interactively")
             }
-            return r.clone()
+            return .None
         }
     }
+    .Some((token, job))
+}
+
+fn ac_login_host(p: Parsed, cfg: Config, mut r: CmdResult) -> Option<(str, str)> needs { std.sys.Env, std.sys.Fs } {
     let raw_host = p.value("hostname", "")
     let host = "".clone()
     let sub = "".clone()
@@ -585,7 +622,7 @@ fn ac_auth_login(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs 
         sub = s
         if host == "" {
             r.fail("error parsing '--hostname': hostname cannot be empty")
-            return r.clone()
+            return .None
         }
     } else {
         match resolve_repo(cfg, "") {
@@ -601,47 +638,40 @@ fn ac_auth_login(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs 
     }
     if host == "" {
         r.fail("hostname cannot be empty")
-        return r.clone()
+        return .None
     }
-    let api_host_flag = p.value("api-host", "")
-    if api_host_flag.contains("://") {
-        r.fail("error parsing '--api-host': value must be a hostname, not a URL. Use \"${api_host_flag}\" instead")
-        return r.clone()
-    }
-    let api_proto_flag = ascii_lower(p.value("api-protocol", ""))
-    let git_proto_flag = ascii_lower(p.value("git-protocol", ""))
-    let ssh_host_flag = p.value("ssh-hostname", "")
-    let cr_flag = p.value("container-registry-domains", "")
-    let entries0 = ac_load_entries(cfg)
-    let hkey = ac_existing_host_key(entries0, host.clone())
-    let entries = entries0
+    .Some((host, sub))
+}
+
+fn ac_login_build_entries(entries: Vec<Setting>, host: str, sub: str, hkey: str, token: str, job: str, api_host_flag: str, api_proto_flag: str, git_proto_flag: str, ssh_host_flag: str, cr_flag: str) -> Vec<Setting> {
+    let out = entries.clone()
     let auth_keys: [str] = ["token", "job_token", "is_oauth2", "oauth2_refresh_token", "oauth2_expiry_date", "oauth2_issuing_client_id"]
     for ak in auth_keys {
-        entries = ac_set_setting(entries, "hosts\n$hkey\n$ak", "")
+        out = ac_set_setting(out, "hosts\n$hkey\n$ak", "")
     }
-    entries = ac_set_setting(entries, "hosts\n$hkey\nuse_keyring", "false")
+    out = ac_set_setting(out, "hosts\n$hkey\nuse_keyring", "false")
     if job != "" {
-        entries = ac_set_setting(entries, "hosts\n$hkey\njob_token", job.clone())
+        out = ac_set_setting(out, "hosts\n$hkey\njob_token", job.clone())
     } else {
-        entries = ac_set_setting(entries, "hosts\n$hkey\ntoken", token.clone())
+        out = ac_set_setting(out, "hosts\n$hkey\ntoken", token.clone())
     }
     if api_host_flag != "" {
         let (_, ah, _) = host_parts(api_host_flag.clone())
-        entries = ac_set_setting(entries, "hosts\n$hkey\napi_host", ah)
+        out = ac_set_setting(out, "hosts\n$hkey\napi_host", ah)
     }
     if sub != "" {
-        entries = ac_set_setting(entries, "hosts\n$hkey\nsubfolder", sub.clone())
+        out = ac_set_setting(out, "hosts\n$hkey\nsubfolder", sub.clone())
     }
     if api_proto_flag != "" {
-        entries = ac_set_setting(entries, "hosts\n$hkey\napi_protocol", api_proto_flag.clone())
+        out = ac_set_setting(out, "hosts\n$hkey\napi_protocol", api_proto_flag.clone())
     }
     if git_proto_flag != "" {
-        entries = ac_set_setting(entries, "hosts\n$hkey\ngit_protocol", git_proto_flag.clone())
+        out = ac_set_setting(out, "hosts\n$hkey\ngit_protocol", git_proto_flag.clone())
     }
     if ssh_host_flag != "" && ssh_host_flag != hkey {
-        entries = ac_set_setting(entries, "hosts\n$hkey\nssh_host", ssh_host_flag.clone())
+        out = ac_set_setting(out, "hosts\n$hkey\nssh_host", ssh_host_flag.clone())
     }
-    let saved_domains = ac_entries_get(entries, "hosts\n$hkey\ncontainer_registry_domains")
+    let saved_domains = ac_entries_get(out, "hosts\n$hkey\ncontainer_registry_domains")
     let domains = if cr_flag != "" {
         cr_flag.clone()
     } else if saved_domains != "" {
@@ -651,7 +681,10 @@ fn ac_auth_login(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs 
     } else {
         "$host,${host}:443,registry.$host"
     }
-    entries = ac_set_setting(entries, "hosts\n$hkey\ncontainer_registry_domains", domains)
+    ac_set_setting(out, "hosts\n$hkey\ncontainer_registry_domains", domains)
+}
+
+fn ac_login_target(cfg: Config, host: str, hkey: str, sub: str, api_host_flag: str, api_proto_flag: str, job: str, token: str) -> Target {
     let scheme = if api_proto_flag != "" {
         api_proto_flag.clone()
     } else {
@@ -659,7 +692,7 @@ fn ac_auth_login(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs 
         if sv != "" { sv } else { "https".clone() }
     }
     let api_host = if api_host_flag != "" {
-        let (_, ah, _) = host_parts(api_host_flag.clone())
+        let (_, ah, _) = host_parts(api_host_flag)
         ah
     } else {
         let sav = cfg.host_value(hkey.clone(), "api_host")
@@ -671,18 +704,88 @@ fn ac_auth_login(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs 
         cfg.host_value(hkey.clone(), "subfolder")
     }
     let lookup_token = if job != "" { job.clone() } else { token.clone() }
-    let target = Target { host: host.clone(), scheme, api_host, subfolder: subfolder_val, token: lookup_token, bearer: false, repo: .None }
-    let username = "".clone()
-    if job == "" {
-        let (ok, user, err) = ac_fetch_user(target)
-        if ok {
-            username = user.clone()
-            entries = ac_set_setting(entries, "hosts\n$hkey\nuser", username.clone())
-            r.errln("✓ Logged in as $username")
-        } else {
-            r.errln("WARNING: Could not look up the username for this token: $err")
-        }
+    Target { host: host.clone(), scheme: scheme, api_host: api_host, subfolder: subfolder_val, token: lookup_token, bearer: false, repo: .None }
+}
+
+fn ac_login_store_user(entries: Vec<Setting>, hkey: str, job: str, target: Target, mut r: CmdResult) -> Vec<Setting> needs { http.Client } {
+    if job != "" { return entries.clone() }
+    let (ok, user, err) = ac_fetch_user(target)
+    if ok {
+        let out = ac_set_setting(entries, "hosts\n$hkey\nuser", user.clone())
+        r.errln("✓ Logged in as $user")
+        return out
     }
+    r.errln("WARNING: Could not look up the username for this token: $err")
+    entries.clone()
+}
+
+fn ac_login_fix_default_host(entries: Vec<Setting>, dir: str, cur: str, hkey: str, mut r: CmdResult) -> bool needs { std.sys.Fs } {
+    if normal_host(cur.clone()) != normal_host(hkey.clone()) {
+        if normal_host(cur.clone()) == "gitlab.com" {
+            let gh = ac_existing_host_key(entries, "gitlab.com".clone())
+            let gt = ac_entries_get(entries, "hosts\n$gh\ntoken")
+            let gj = ac_entries_get(entries, "hosts\n$gh\njob_token")
+            if gt == "" && gj == "" {
+                let entries2 = ac_set_setting(entries, "host", hkey.clone())
+                match ac_save_config_file(dir, entries2) {
+                    .None => {
+                        r.errln("✓ Default host set to $hkey")
+                    },
+                    .Some(msg) => {
+                        r.fail(msg)
+                        return false
+                    },
+                }
+                return true
+            }
+        }
+        r.errln("WARNING: Outside a Git repository, glab uses the default host $cur. To use $hkey instead, run: glab config set --global host $hkey")
+    }
+    true
+}
+
+fn ac_login_maybe_default_host(job: str, entries: Vec<Setting>, dir: str, host: str, hkey: str, mut r: CmdResult) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if job != "" { return true }
+    let env_host = env_first(["GITLAB_HOST", "GITLAB_URI", "GL_HOST"])
+    if env_host != "" { return true }
+    let cur_raw = ac_entries_get(entries, "host")
+    let cur = if cur_raw != "" {
+        let (_, ch, _) = host_parts(cur_raw)
+        ch
+    } else {
+        "gitlab.com".clone()
+    }
+    ac_login_fix_default_host(entries, dir, cur, hkey, mut r)
+}
+
+fn ac_auth_login(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [val("hostname", 0), val("token", 't'), val("job-token", 'j'), sw("stdin", 0), sw("use-keyring", 0), sw("insecure-storage", 0), sw("web", 0), sw("device", 0), val("api-host", 'a'), val("api-protocol", 'p'), val("git-protocol", 'g'), val("ssh-hostname", 0), val("container-registry-domains", 0), sw("setup-git-credential-helper", 0)]
+    let p = try { parse_flags(args, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
+    if p.help() {
+        r.write(AC_AUTH_LOGIN_HELP)
+        return r.clone()
+    }
+    if p.rest.len() != 0 {
+        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+        return r.clone()
+    }
+    if !ac_login_flags_ok(p, mut r) { return r.clone() }
+    let .Some((token, job)) = ac_login_token(p, cfg, mut r) else { return r.clone() }
+    let .Some((host, sub)) = ac_login_host(p, cfg, mut r) else { return r.clone() }
+    let api_host_flag = p.value("api-host", "")
+    if api_host_flag.contains("://") {
+        r.fail("error parsing '--api-host': value must be a hostname, not a URL. Use \"${api_host_flag}\" instead")
+        return r.clone()
+    }
+    let api_proto_flag = ascii_lower(p.value("api-protocol", ""))
+    let git_proto_flag = ascii_lower(p.value("git-protocol", ""))
+    let ssh_host_flag = p.value("ssh-hostname", "")
+    let cr_flag = p.value("container-registry-domains", "")
+    let entries0 = ac_load_entries(cfg)
+    let hkey = ac_existing_host_key(entries0, host.clone())
+    let entries = ac_login_build_entries(entries0, host.clone(), sub.clone(), hkey.clone(), token.clone(), job.clone(), api_host_flag.clone(), api_proto_flag.clone(), git_proto_flag, ssh_host_flag, cr_flag)
+    let target = ac_login_target(cfg, host.clone(), hkey.clone(), sub, api_host_flag, api_proto_flag, job.clone(), token)
+    let entries = ac_login_store_user(entries, hkey.clone(), job.clone(), target, mut r)
     let dir = ac_config_dir(cfg)
     match ac_save_config_file(dir.clone(), entries.clone()) {
         .None => (),
@@ -692,41 +795,7 @@ fn ac_auth_login(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs 
         },
     }
     r.errln("✓ Stored your credentials in the configuration file.")
-    if job == "" {
-        let env_host = env_first(["GITLAB_HOST", "GITLAB_URI", "GL_HOST"])
-        if env_host == "" {
-            let cur_raw = ac_entries_get(entries, "host")
-            let cur = if cur_raw != "" {
-                let (_, ch, _) = host_parts(cur_raw)
-                ch
-            } else {
-                "gitlab.com".clone()
-            }
-            if normal_host(cur.clone()) != normal_host(host.clone()) {
-                if normal_host(cur.clone()) == "gitlab.com" {
-                    let gh = ac_existing_host_key(entries, "gitlab.com".clone())
-                    let gt = ac_entries_get(entries, "hosts\n$gh\ntoken")
-                    let gj = ac_entries_get(entries, "hosts\n$gh\njob_token")
-                    if gt == "" && gj == "" {
-                        let entries2 = ac_set_setting(entries, "host", hkey.clone())
-                        match ac_save_config_file(dir.clone(), entries2) {
-                            .None => {
-                                r.errln("✓ Default host set to $hkey")
-                            },
-                            .Some(msg) => {
-                                r.fail(msg)
-                                return r.clone()
-                            },
-                        }
-                    } else {
-                        r.errln("WARNING: Outside a Git repository, glab uses the default host $cur. To use $hkey instead, run: glab config set --global host $hkey")
-                    }
-                } else {
-                    r.errln("WARNING: Outside a Git repository, glab uses the default host $cur. To use $hkey instead, run: glab config set --global host $hkey")
-                }
-            }
-        }
-    }
+    if !ac_login_maybe_default_host(job, entries, dir, host, hkey, mut r) { return r.clone() }
     r.clone()
 }
 

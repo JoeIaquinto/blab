@@ -1,0 +1,276 @@
+/// search commands.
+namespace blab
+
+// ---------- search ----------
+
+const RES3_SEARCH_HELP: str = "Search a GitLab project for code and other resources.\n\nUSAGE\n  glab search <command> [flags]\n\nCOMMANDS\n  semantic    Search project code using natural language.\n  projects    Search projects.\n  issues      Search issues.\n  mrs         Search merge requests.\n  code        Search code.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+const RES3_SEARCH_SEMANTIC_HELP: str = "Search project code using natural language (semantic similarity).\n\nUSAGE\n  glab search semantic [flags]\n\nFLAGS\n  -d --directory-path  Restrict search to files under this path (e.g. app/services/).\n  -h --help            Show help for this command.\n  --jq                 Filter JSON output with a jq expression.\n  --knn                Nearest neighbours to retrieve (1–100). Defaults to 64 server-side.\n  -l --limit           Maximum number of results (1–100). Defaults to 20 server-side.\n  -F --output          Format output as: text, json. (text)\n  -q --query           Natural language search query.\n  -R --repo            Select another repository.\n"
+
+// ---------- shared helpers for the resource command modules ----------
+
+fn res3_aux_push_io(specs_in: Vec<FlagSpec>) -> Vec<FlagSpec> {
+    let specs = specs_in.clone()
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs
+}
+
+fn res3_aux_scope_specs() -> Vec<FlagSpec> {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("group", 'g'))
+    specs.push(val("repo", 'R'))
+    res3_aux_push_io(specs)
+}
+
+fn res3_aux_append_page_io(specs_in: Vec<FlagSpec>) -> Vec<FlagSpec> {
+    let specs = specs_in.clone()
+    specs.push(val("page", 'p'))
+    specs.push(val("per-page", 'P'))
+    let out = res3_aux_push_io(specs)
+    out.push(val("repo", 'R'))
+    out
+}
+
+fn res3_aux_page_pair(p: Parsed, def_page: str, def_per: str, mut r: CmdResult) -> Option<(u64, u64)> {
+    let page_raw = p.value("page", def_page)
+    let .Some(page) = parse_u64(page_raw.clone()) else {
+        r.fail("invalid argument \"$page_raw\" for \"--page\" flag")
+        return .None
+    }
+    let pp_raw = p.value("per-page", def_per)
+    let .Some(per_page) = parse_u64(pp_raw.clone()) else {
+        r.fail("invalid argument \"$pp_raw\" for \"--per-page\" flag")
+        return .None
+    }
+    .Some((page, per_page))
+}
+
+fn res3_aux_per_page_range(p: Parsed, default: str, mut r: CmdResult) -> Option<u64> {
+    let raw = p.value("per-page", default)
+    let .Some(per_page) = parse_u64(raw.clone()) else {
+        r.fail("invalid argument \"$raw\" for \"--per-page\" flag")
+        return .None
+    }
+    if per_page < 1 || per_page > 100 {
+        r.fail("--per-page must be between 1 and 100")
+        return .None
+    }
+    .Some(per_page)
+}
+
+fn res3_aux_one_arg(p: Parsed, mut r: CmdResult) -> Option<str> {
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return .None
+    }
+    .Some(p.rest[0].clone())
+}
+
+fn res3_aux_group_repo(p: Parsed, mut r: CmdResult) -> Option<(str, str)> {
+    let group = p.value("group", "")
+    let repo_flag = p.value("repo", "")
+    if group != "" && repo_flag != "" {
+        r.fail("if any flags in the group [group repo] are set none of the others can be")
+        return .None
+    }
+    .Some((group, repo_flag))
+}
+
+fn res3_aux_get_json(t: Target, path: str, out: str, jq: str, mut r: CmdResult) -> Option<J> needs { http.Client } {
+    let .Some(reply) = res3_get(t, path, mut r) else { return .None }
+    if out == "json" {
+        res3_emit_raw(reply, jq, mut r)
+        return .None
+    }
+    res3_json_reply(reply, mut r)
+}
+
+fn res3_search_known(sub: str) -> bool {
+    if sub == "projects" || sub == "issues" || sub == "mrs" || sub == "merge-requests" || sub == "merge_requests" { return true }
+    if sub == "code" || sub == "blobs" || sub == "commits" || sub == "notes" || sub == "milestones" { return true }
+    if sub == "users" || sub == "members" || sub == "wiki" || sub == "wiki_blobs" { return true }
+    false
+}
+
+fn res3_search_scope_name(sub: str) -> str {
+    if sub == "mrs" || sub == "merge-requests" || sub == "merge_requests" { return "merge_requests".clone() }
+    if sub == "code" || sub == "blobs" { return "blobs".clone() }
+    if sub == "users" || sub == "members" { return "users".clone() }
+    if sub == "wiki" { return "wiki_blobs".clone() }
+    if sub == "projects" || sub == "issues" || sub == "commits" || sub == "notes" || sub == "milestones" || sub == "wiki_blobs" { return sub.clone() }
+    "blobs".clone()
+}
+
+fn res3_search_pos_int(p: Parsed, flag: str, qname: str, q_in: Vec<(str, str)>, mut r: CmdResult) -> Option<Vec<(str, str)>> {
+    let q = q_in.clone()
+    if !p.has(flag.clone()) { return .Some(q) }
+    let raw = p.value(flag.clone(), "")
+    let .Some(n) = parse_i64(raw.clone()) else {
+        r.fail("invalid argument \"$raw\" for \"--$flag\" flag")
+        return .None
+    }
+    if n != 0 && (n < 1 || n > 100) {
+        r.fail("--$flag must be between 1 and 100, got $n")
+        return .None
+    }
+    if n != 0 { q.push((qname.clone(), "$n")) }
+    .Some(q)
+}
+
+fn res3_search_semantic_query(p: Parsed, mut r: CmdResult) -> Option<Vec<(str, str)>> {
+    if !p.has("query") {
+        r.fail("required flag(s) \"query\" not set")
+        return .None
+    }
+    let q: Vec<(str, str)> = []
+    q.push(("q", p.value("query", "")))
+    let dir = p.value("directory-path", "")
+    if dir != "" { q.push(("directory_path", dir)) }
+    let .Some(q1) = res3_search_pos_int(p, "knn", "knn", q, mut r) else { return .None }
+    res3_search_pos_int(p, "limit", "limit", q1, mut r)
+}
+
+fn res3_search_semantic_print(j: J, mut r: CmdResult) {
+    let conf = j_str(j, "confidence")
+    r.writeln("Confidence: $conf")
+    let results = j_arr(j, "results")
+    if results.len() == 0 {
+        r.writeln("")
+        r.writeln("No results found.")
+        return
+    }
+    r.writeln("")
+    for res in results {
+        let rpath = j_str(res, "path")
+        let score = res3_score_text(res)
+        r.writeln("$rpath  (score: $score)")
+        let chunks = j_arr(res, "snippet_ranges")
+        for chunk in chunks {
+            let s1 = res3_j_num_text(chunk, "start_line")
+            let s2 = res3_j_num_text(chunk, "end_line")
+            r.writeln("  Lines $s1–$s2:")
+            let content = j_str(chunk, "content")
+            for line in content.split("\n") {
+                r.writeln("    $line")
+            }
+        }
+        r.writeln("")
+    }
+}
+
+fn res3_search_semantic(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("query", 'q'))
+    specs.push(val("directory-path", 'd'))
+    specs.push(val("knn", 0))
+    specs.push(val("limit", 'l'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(val("repo", 'R'))
+    let p = match res3_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(RES3_SEARCH_SEMANTIC_HELP)
+        return
+    }
+    let .Some((out, jq)) = res3_json_flag_check(p, mut r) else { return }
+    let .Some(q) = res3_search_semantic_query(p, mut r) else { return }
+    let query = p.value("query", "")
+    let .Some((t, _path, full)) = res3_proj(cfg, p.value("repo", ""), mut r) else { return }
+    if out != "json" {
+        r.writeln("Searching for ${res3_quote(query)} in $full...")
+    }
+    let path = res3_with_query("projects/${pct_encode(full)}/search/semantic", q)
+    let .Some(j) = res3_aux_get_json(t, path, out, jq, mut r) else { return }
+    res3_search_semantic_print(j, mut r)
+}
+
+fn res3_search_rest(args: [str], default_scope: str, cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(val("repo", 'R'))
+    specs.push(val("group", 'g'))
+    specs.push(val("page", 'p'))
+    specs.push(val("per-page", 'P'))
+    specs.push(val("search", 0))
+    specs.push(val("scope", 0))
+    specs.push(val("state", 0))
+    specs.push(val("order-by", 0))
+    specs.push(val("sort", 0))
+    specs.push(val("ref", 0))
+    let p = match res3_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write("Search a GitLab project for code and other resources.\n\nUSAGE\n  glab search [<scope>] <query> [flags]\n\nFLAGS\n  -F --output      Format output as: text, json. (text)\n  -g --group       Search in a group.\n  -h --help        Show help for this command.\n  --jq             Filter JSON output with a jq expression.\n  -p --page        Page number. (1)\n  -P --per-page    Number of items per page. (20)\n  -R --repo        Select another repository.\n  --scope          Search scope.\n  --search         Search query.\n")
+        return
+    }
+    let .Some((out, jq)) = res3_json_flag_check(p, mut r) else { return }
+    let scope = p.value("scope", default_scope)
+    let search = p.value("search", "")
+    let rest_join = std.text.join(p.rest.clone(), " ")
+    let qtext = if search != "" { search } else { rest_join.trim().clone() }
+    if qtext == "" {
+        r.fail("search query is required")
+        return
+    }
+    let q: Vec<(str, str)> = []
+    q.push(("scope", scope))
+    q.push(("search", qtext))
+    if p.has("page") { q.push(("page", p.value("page", "1"))) }
+    if p.has("per-page") { q.push(("per_page", p.value("per-page", "20"))) }
+    if p.value("state", "") != "" { q.push(("state", p.value("state", ""))) }
+    if p.value("order-by", "") != "" { q.push(("order_by", p.value("order-by", ""))) }
+    if p.value("sort", "") != "" { q.push(("sort", p.value("sort", ""))) }
+    if p.value("ref", "") != "" { q.push(("ref", p.value("ref", ""))) }
+    let group = p.value("group", "")
+    let repo_flag = p.value("repo", "")
+    let base = ""
+    let t: Target = if group != "" {
+        let tg = target_for(cfg, "", "")
+        base = res3_with_query("groups/${pct_encode(group)}/search", q)
+        tg
+    } else if repo_flag != "" {
+        let .Some((tg, _pp, full)) = res3_proj(cfg, repo_flag, mut r) else { return }
+        base = res3_with_query("projects/${pct_encode(full)}/search", q)
+        tg
+    } else {
+        let tg = target_for(cfg, "", "")
+        base = res3_with_query("search", q)
+        tg
+    }
+    let .Some(j) = res3_aux_get_json(t, base, out, jq, mut r) else { return }
+    let items = match j { .Arr(xs) => xs, _ => [] }
+    for item in items {
+        let line = j_str(item, "path")
+        let title = j_str(item, "title")
+        let name = j_str(item, "name")
+        let username = j_str(item, "username")
+        let desc = j_str(item, "description")
+        let disp = if line != "" { line } else if title != "" { title } else if name != "" { name } else if username != "" { username } else { desc }
+        if disp != "" { r.writeln(disp) }
+    }
+}
+
+pub fn run_search(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    res3_do_search(words, cfg, mut r)
+    r.clone()
+}
+
+fn res3_do_search(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 || words[0] == "-h" || words[0] == "--help" {
+        r.write(RES3_SEARCH_HELP)
+    } else {
+        let sub = words[0].clone()
+        let args: Vec<str> = []
+        for i in 1..words.len() { args.push(words[i].clone()) }
+        if sub == "semantic" {
+            res3_search_semantic(args, cfg, mut r)
+        } else if res3_search_known(sub.clone()) {
+            res3_search_rest(args, res3_search_scope_name(sub), cfg, mut r)
+        } else {
+            // Unknown words are treated as a global search query.
+            res3_search_rest(words, "blobs".clone(), cfg, mut r)
+        }
+    }
+}
+

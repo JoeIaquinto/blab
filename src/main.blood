@@ -46,60 +46,96 @@ fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client }
     deliver(res)
 }
 
+fn dispatch_group_core(top: str, words: [str], cfg: Config, mut r: CmdResult) -> Option<CmdResult> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } {
+    if top == "api" { return .Some(run_api(words, cfg, mut r)) }
+    if top == "mr" { return .Some(run_mr(words, cfg, mut r)) }
+    if top == "issue" { return .Some(run_issue(words, cfg, mut r)) }
+    if top == "ci" { return .Some(run_ci(words, cfg, mut r)) }
+    if top == "job" { return .Some(run_job(words, cfg, mut r)) }
+    if top == "release" { return .Some(run_release(words, cfg, mut r)) }
+    if top == "repo" || top == "project" { return .Some(run_repo(words, cfg, mut r)) }
+    if top == "auth" { return .Some(run_auth(words, cfg, mut r)) }
+    if top == "config" { return .Some(run_config(words, cfg, mut r)) }
+    if top == "alias" { return .Some(run_alias(words, cfg, mut r)) }
+    .None
+}
+
+fn dispatch_group_utility(top: str, words: [str], cfg: Config, mut r: CmdResult) -> Option<CmdResult> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } {
+    if top == "version" { return .Some(run_version(words, cfg, mut r)) }
+    if top == "completion" { return .Some(run_completion(words, cfg, mut r)) }
+    if top == "help" { return .Some(run_help(words, cfg, mut r)) }
+    if top == "check-update" || top == "update" { return .Some(run_check_update(words, cfg, mut r)) }
+    if top == "whatsnew" { return .Some(run_whatsnew(words, cfg, mut r)) }
+    if top == "changelog" { return .Some(run_changelog(words, cfg, mut r)) }
+    if top == "label" { return .Some(run_label(words, cfg, mut r)) }
+    if top == "milestone" { return .Some(run_milestone(words, cfg, mut r)) }
+    if top == "variable" { return .Some(run_variable(words, cfg, mut r)) }
+    if top == "schedule" { return .Some(run_schedule(words, cfg, mut r)) }
+    .None
+}
+
+fn dispatch_group_repo_assets(top: str, words: [str], cfg: Config, mut r: CmdResult) -> Option<CmdResult> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } {
+    if top == "snippet" { return .Some(run_snippet(words, cfg, mut r)) }
+    if top == "deploy-key" { return .Some(run_deploy_key(words, cfg, mut r)) }
+    if top == "deploy-token" { return .Some(run_deploy_token(words, cfg, mut r)) }
+    if top == "ssh-key" { return .Some(run_ssh_key(words, cfg, mut r)) }
+    if top == "gpg-key" { return .Some(run_gpg_key(words, cfg, mut r)) }
+    if top == "token" { return .Some(run_token(words, cfg, mut r)) }
+    if top == "runner" { return .Some(run_runner(words, cfg, mut r)) }
+    if top == "securefile" { return .Some(run_securefile(words, cfg, mut r)) }
+    if top == "search" { return .Some(run_search(words, cfg, mut r)) }
+    if top == "todo" { return .Some(run_todo(words, cfg, mut r)) }
+    .None
+}
+
+fn dispatch_group_work(top: str, words: [str], cfg: Config, mut r: CmdResult) -> Option<CmdResult> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } {
+    if top == "user" { return .Some(run_user(words, cfg, mut r)) }
+    if top == "work-items" { return .Some(run_work_items(words, cfg, mut r)) }
+    if top == "incident" { return .Some(run_incident(words, cfg, mut r)) }
+    if top == "iteration" { return .Some(run_iteration(words, cfg, mut r)) }
+    if top == "timelog" { return .Some(run_timelog(words, cfg, mut r)) }
+    if top == "container-registry" { return .Some(run_container_registry(words, cfg, mut r)) }
+    if top == "packages" { return .Some(run_packages(words, cfg, mut r)) }
+    if top == "service-account" { return .Some(run_service_account(words, cfg, mut r)) }
+    if top == "skills" { return .Some(run_skills(words, cfg, mut r)) }
+    if top == "stack" { return .Some(run_stack(words, cfg, mut r)) }
+    .None
+}
+
+fn dispatch_group_platform(top: str, words: [str], cfg: Config, mut r: CmdResult) -> Option<CmdResult> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } {
+    if top == "analytics" { return .Some(run_analytics(words, cfg, mut r)) }
+    if top == "artifact-central" || top == "artifactcentral" { return .Some(run_artifact_central(words, cfg, mut r)) }
+    if top == "attestation" { return .Some(run_attestation(words, cfg, mut r)) }
+    if top == "autoflow" { return .Some(run_autoflow(words, cfg, mut r)) }
+    if top == "cluster" { return .Some(run_cluster(words, cfg, mut r)) }
+    if top == "dependency-firewall" || top == "df" { return .Some(run_dependency_firewall(words, cfg, mut r)) }
+    if top == "duo" { return .Some(run_duo(words, cfg, mut r)) }
+    if top == "govern" { return .Some(run_govern(words, cfg, mut r)) }
+    if top == "minder" { return .Some(run_minder(words, cfg, mut r)) }
+    .None
+}
+
+fn dispatch_group_extras(top: str, words: [str], cfg: Config, mut r: CmdResult) -> Option<CmdResult> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } {
+    if top == "opentofu" { return .Some(run_opentofu(words, cfg, mut r)) }
+    if top == "orbit" { return .Some(run_orbit(words, cfg, mut r)) }
+    if top == "runner-controller" { return .Some(run_runner_controller(words, cfg, mut r)) }
+    if top == "security" { return .Some(run_security(words, cfg, mut r)) }
+    .None
+}
+
 fn dispatch(top: str, words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } {
-    if top == "api" { return run_api(words, cfg, mut r) }
-    if top == "mr" { return run_mr(words, cfg, mut r) }
-    if top == "issue" { return run_issue(words, cfg, mut r) }
-    if top == "ci" { return run_ci(words, cfg, mut r) }
-    if top == "job" { return run_job(words, cfg, mut r) }
-    if top == "release" { return run_release(words, cfg, mut r) }
-    if top == "repo" || top == "project" { return run_repo(words, cfg, mut r) }
-    if top == "auth" { return run_auth(words, cfg, mut r) }
-    if top == "config" { return run_config(words, cfg, mut r) }
-    if top == "alias" { return run_alias(words, cfg, mut r) }
-    if top == "version" { return run_version(words, cfg, mut r) }
-    if top == "completion" { return run_completion(words, cfg, mut r) }
-    if top == "help" { return run_help(words, cfg, mut r) }
-    if top == "check-update" || top == "update" { return run_check_update(words, cfg, mut r) }
-    if top == "whatsnew" { return run_whatsnew(words, cfg, mut r) }
-    if top == "changelog" { return run_changelog(words, cfg, mut r) }
-    if top == "label" { return run_label(words, cfg, mut r) }
-    if top == "milestone" { return run_milestone(words, cfg, mut r) }
-    if top == "variable" { return run_variable(words, cfg, mut r) }
-    if top == "schedule" { return run_schedule(words, cfg, mut r) }
-    if top == "snippet" { return run_snippet(words, cfg, mut r) }
-    if top == "deploy-key" { return run_deploy_key(words, cfg, mut r) }
-    if top == "deploy-token" { return run_deploy_token(words, cfg, mut r) }
-    if top == "ssh-key" { return run_ssh_key(words, cfg, mut r) }
-    if top == "gpg-key" { return run_gpg_key(words, cfg, mut r) }
-    if top == "token" { return run_token(words, cfg, mut r) }
-    if top == "runner" { return run_runner(words, cfg, mut r) }
-    if top == "securefile" { return run_securefile(words, cfg, mut r) }
-    if top == "search" { return run_search(words, cfg, mut r) }
-    if top == "todo" { return run_todo(words, cfg, mut r) }
-    if top == "user" { return run_user(words, cfg, mut r) }
-    if top == "work-items" { return run_work_items(words, cfg, mut r) }
-    if top == "incident" { return run_incident(words, cfg, mut r) }
-    if top == "iteration" { return run_iteration(words, cfg, mut r) }
-    if top == "timelog" { return run_timelog(words, cfg, mut r) }
-    if top == "container-registry" { return run_container_registry(words, cfg, mut r) }
-    if top == "packages" { return run_packages(words, cfg, mut r) }
-    if top == "service-account" { return run_service_account(words, cfg, mut r) }
-    if top == "skills" { return run_skills(words, cfg, mut r) }
-    if top == "stack" { return run_stack(words, cfg, mut r) }
-    if top == "analytics" { return run_analytics(words, cfg, mut r) }
-    if top == "artifact-central" || top == "artifactcentral" { return run_artifact_central(words, cfg, mut r) }
-    if top == "attestation" { return run_attestation(words, cfg, mut r) }
-    if top == "autoflow" { return run_autoflow(words, cfg, mut r) }
-    if top == "cluster" { return run_cluster(words, cfg, mut r) }
-    if top == "dependency-firewall" || top == "df" { return run_dependency_firewall(words, cfg, mut r) }
-    if top == "duo" { return run_duo(words, cfg, mut r) }
-    if top == "govern" { return run_govern(words, cfg, mut r) }
-    if top == "minder" { return run_minder(words, cfg, mut r) }
-    if top == "opentofu" { return run_opentofu(words, cfg, mut r) }
-    if top == "orbit" { return run_orbit(words, cfg, mut r) }
-    if top == "runner-controller" { return run_runner_controller(words, cfg, mut r) }
-    if top == "security" { return run_security(words, cfg, mut r) }
+    let core = dispatch_group_core(top, words, cfg, mut r)
+    if core is .Some(res) { return res }
+    let utility = dispatch_group_utility(top, words, cfg, mut r)
+    if utility is .Some(res) { return res }
+    let assets = dispatch_group_repo_assets(top, words, cfg, mut r)
+    if assets is .Some(res) { return res }
+    let work = dispatch_group_work(top, words, cfg, mut r)
+    if work is .Some(res) { return res }
+    let platform = dispatch_group_platform(top, words, cfg, mut r)
+    if platform is .Some(res) { return res }
+    let extras = dispatch_group_extras(top, words, cfg, mut r)
+    if extras is .Some(res) { return res }
     if top.starts_with("-") {
         r.fail_usage("unknown flag: $top")
     } else {

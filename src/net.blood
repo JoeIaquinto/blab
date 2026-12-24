@@ -91,40 +91,6 @@ pub fn send(t: Target, method: str, url: str, move body: Body, extra: Vec<(str, 
     Reply { status: resp.status, headers: resp.headers, body: resp.body, url: resp.url }
 }
 
-/// A GET or HEAD may follow redirects; this variant also does for other methods when asked.
-pub fn send_follow(t: Target, method: str, url: str, move body: Body, extra: Vec<(str, str)>) -> Reply needs { http.Client } fails { NetErr } {
-    let m = http_method(method)
-    let req0 = http.ClientRequest.new(m, url)
-    let req = req0
-    req = with_header_or_err(move req, "User-Agent", "glab/1.141.0 (linux, amd64)")?
-    req = with_header_or_err(move req, "Accept", "application/json")?
-    if t.token.len() > 0 {
-        if t.bearer {
-            req = with_header_or_err(move req, "Authorization", "Bearer ${t.token}")?
-        } else {
-            req = with_header_or_err(move req, "PRIVATE-TOKEN", t.token.clone())?
-        }
-    }
-    for h in extra {
-        req = with_header_or_err(move req, h.0.clone(), h.1.clone())?
-    }
-    match move body {
-        Body.None => (),
-        Body.Json { data } => {
-            if req.headers.get("Content-Type") is .None {
-                req = with_header_or_err(move req, "Content-Type", "application/json; charset=utf-8")?
-            }
-            req = req.with_json_body(data)
-        },
-        Body.Text { data } => { req = req.with_text_body(data) },
-        Body.Bytes { data } => { req = req.with_bytes_body(move data) },
-    }
-    req = req.with_max_response_bytes(134_217_728)
-    let resp = try {
-        http.execute_with_redirects(req, http.RedirectConfig {})?
-    } catch { err => fail NetErr { message: err_text(err) } }
-    Reply { status: resp.status, headers: resp.headers, body: resp.body, url: resp.url }
-}
 
 /// Parses a `Link` header and returns the URL whose rel is `next`.
 fn link_next(link: str) -> Option<str> {
@@ -153,9 +119,6 @@ fn link_next(link: str) -> Option<str> {
     .None
 }
 
-fn header_first(headers: http.ClientHeaders, name: str) -> str {
-    headers.get(name) ?? ""
-}
 
 /// Joins a base URL and an API path with exactly one slash.
 fn url_join(base: str, path: str) -> str {

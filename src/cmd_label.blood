@@ -1,0 +1,326 @@
+/// label commands.
+namespace blab
+
+// ---------- label ----------
+
+const res1_label_help: str = "Manage project and group labels.\n\nUSAGE\n  glab label <command> [flags]\n\nCOMMANDS\n  create    Create a label in a project.\n  delete    Delete a label from a project.\n  edit      Edit a label in a project.\n  get       Get information about a single label by ID.\n  list      List labels in a project or group.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+fn resx_sub_args(words: [str], help: str, mut r: CmdResult) -> Option<(str, Vec<str>)> {
+    if words.len() == 0 {
+        r.write(help)
+        return .None
+    }
+    if words[0] == "-h" || words[0] == "--help" || words[0] == "help" {
+        r.write(help)
+        return .None
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    .Some((sub, args))
+}
+
+fn resx_specs_out_jq_repo() -> Vec<FlagSpec> {
+    let s: Vec<FlagSpec> = []
+    s.push(val("output", 'F'))
+    s.push(val("jq", 0))
+    s.push(val("repo", 'R'))
+    s
+}
+
+fn resx_specs_out_jq_repo_group() -> Vec<FlagSpec> {
+    let s = resx_specs_out_jq_repo()
+    s.push(val("group", 'g'))
+    s
+}
+
+fn resx_json_emit(out: str, jq: str, reply: Reply, mut r: CmdResult) -> bool {
+    if out == "json" {
+        res1_emit_json(reply, jq, mut r)
+        return true
+    }
+    false
+}
+
+fn resx_get_items(t: Target, path: str, out: str, jq: str, mut r: CmdResult) -> Option<(Reply, Vec<J>)> needs { http.Client } {
+    let .Some(reply) = res1_get(t, path, mut r) else { return .None }
+    if resx_json_emit(out, jq, reply, mut r) { return .None }
+    let .Some(j) = reply_json(reply) else { return .None }
+    let items: Vec<J> = match j { .Arr(xs) => xs.clone(), _ => [] }
+    .Some((reply, items))
+}
+
+fn resx_one_arg(p: Parsed, mut r: CmdResult) -> Option<str> {
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return .None
+    }
+    .Some(p.rest[0].clone())
+}
+
+fn res1_label_specs_common() -> Vec<FlagSpec> {
+    resx_specs_out_jq_repo_group()
+}
+
+fn res1_label_base(cfg: Config, group: str, repo: str, mut r: CmdResult) -> Option<(Target, str)> needs { std.sys.Env, std.sys.Fs } {
+    if group != "" {
+        let (t, gp) = res1_group_target(cfg, group)
+        return .Some((t, gp))
+    }
+    let .Some((t, pp, _)) = res1_proj(cfg, repo, mut r) else { return .None }
+    .Some((t, pp))
+}
+
+fn resx_label_list(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res1_label_specs_common()
+    specs.push(val("page", 'p'))
+    specs.push(val("per-page", 'P'))
+    specs.push(val("search", 0))
+    specs.push(val("sort", 0))
+    specs.push(val("order", 0))
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab label list [flags]\n\nFLAGS\n  -g --group       List labels for a group.\n  -h --help        Show help for this command.\n  --jq             Filter JSON output with a jq expression.\n  -F --output      Format output as: text, json. (text)\n  -p --page        Page number. (1)\n  -P --per-page    Number of items to list per page. (30)\n  -R --repo        Select another repository.\n  --search         Search labels by name or description.\n  --sort           Sort labels by a field.\n  --order          Sort direction or field.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let group = p.value("group", "")
+    let repo_flag = p.value("repo", "")
+    let .Some((t, base)) = res1_label_base(cfg, group.clone(), repo_flag.clone(), mut r) else { return }
+    let q = res1_page_params(p, "1", "30")
+    q.push(("with_counts", "true"))
+    let search = p.value("search", "")
+    if search != "" { q.push(("search", search)) }
+    let sort = p.value("sort", "")
+    if sort != "" { q.push(("sort", sort)) }
+    let order = p.value("order", "")
+    if order != "" { q.push(("order_by", order)) }
+    let path = res1_with_query("$base/labels", q)
+    let .Some((reply, items)) = resx_get_items(t, path, out, jq, mut r) else { return }
+    let count = items.len()
+    let total = res1_total_header(reply)
+    let page = p.u64_of("page", 1)
+    let name_for_title = if group != "" { group.clone() } else {
+        let .Some((_, _, full)) = res1_proj(cfg, repo_flag, mut r) else { return }
+        full
+    }
+    let title = res1_list_title("label", name_for_title, page, count, total)
+    r.writeln(title)
+    if count > 0 {
+        let rows: Vec<Vec<str>> = []
+        rows.push(["ID".clone(), "Name".clone(), "Description".clone(), "Color".clone()])
+        for item in items {
+            let row: Vec<str> = []
+            row.push(res1_j_num_text(item, "id"))
+            row.push(res1_j_text(item, "name"))
+            row.push(res1_j_text(item, "description"))
+            row.push(res1_j_text(item, "color"))
+            rows.push(row)
+        }
+        r.writeln(res1_table_str(rows))
+    } else {
+        r.writeln("")
+    }
+}
+
+fn resx_label_create(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res1_label_specs_common()
+    specs.push(val("name", 'n'))
+    specs.push(val("color", 'c'))
+    specs.push(val("description", 'd'))
+    specs.push(val("priority", 'p'))
+    specs.push(sw("archived", 0))
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab label create [flags]\n\nFLAGS\n  -c --color        Color of the label, in plain or HEX code. (#428BCA)\n  -d --description  Label description.\n  -g --group        Create the label in a group.\n  -h --help         Show help for this command.\n  -n --name         Name of the label.\n  -p --priority     Label priority.\n  -R --repo         Select another repository.\n  --archived        Mark the label as archived.\n  -F --output       Format output as: text, json.\n  --jq              Filter JSON output with a jq expression.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    if !p.has("name") {
+        r.fail("required flag(s) \"name\" not set")
+        return
+    }
+    let name = p.value("name", "")
+    let color = p.value("color", "#428BCA")
+    let .Some((t, base)) = res1_label_base(cfg, p.value("group", ""), p.value("repo", ""), mut r) else { return }
+    let pairs: Vec<(str, J)> = []
+    pairs.push(("name", .Str(name.clone())))
+    pairs.push(("color", .Str(color.clone())))
+    let desc = p.value("description", "")
+    if p.has("description") { pairs.push(("description", .Str(desc.clone()))) }
+    if p.has("priority") {
+        let pv = parse_i64(p.value("priority", "0")) ?? {
+            r.fail("invalid argument for --priority: ${p.value("priority", "")}")
+            return
+        }
+        pairs.push(("priority", .Int(pv)))
+    }
+    if p.has("archived") { pairs.push(("archived", .Bool(p.bool_of("archived")))) }
+    let body = pairs_json(pairs)
+    let .Some(reply) = res1_post(t, "$base/labels", body, mut r) else { return }
+    if resx_json_emit(out, jq, reply, mut r) { return }
+    let .Some(j) = reply_json(reply) else {
+        r.write("Created label: $name\nWith color: $color\n")
+        return
+    }
+    r.write("Created label: ${res1_j_text(j, "name")}\nWith color: ${res1_j_text(j, "color")}\n")
+}
+
+fn resx_label_get(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res1_label_specs_common()
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab label get <label-id> [flags]\n\nFLAGS\n  -g --group   Get the label from a group.\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json.\n  --jq         Filter JSON output with a jq expression.\n  -R --repo    Select another repository.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let .Some(name) = resx_one_arg(p, mut r) else { return }
+    let .Some((t, base)) = res1_label_base(cfg, p.value("group", ""), p.value("repo", ""), mut r) else { return }
+    let path = "$base/labels/${pct_encode(name)}"
+    let .Some(reply) = res1_get(t, path, mut r) else { return }
+    if resx_json_emit(out, jq, reply, mut r) { return }
+    let .Some(j) = reply_json(reply) else { return }
+    let rows: Vec<Vec<str>> = []
+    rows.push(["Label ID".clone(), res1_j_num_text(j, "id")])
+    rows.push(["Name".clone(), res1_j_text(j, "name")])
+    rows.push(["Description".clone(), res1_j_text(j, "description")])
+    rows.push(["Color".clone(), res1_j_text(j, "color")])
+    if res1_j_present(j, "priority") {
+        rows.push(["Priority".clone(), res1_j_num_text(j, "priority")])
+    }
+    r.writeln(res1_table_str(rows))
+}
+
+fn resx_label_edit(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res1_label_specs_common()
+    specs.push(val("label-id", 'l'))
+    specs.push(val("new-name", 'n'))
+    specs.push(val("name", 0))
+    specs.push(val("color", 'c'))
+    specs.push(val("description", 'd'))
+    specs.push(val("priority", 'p'))
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab label edit [<name>] [flags]\n\nFLAGS\n  -c --color        The color of the label given in 6-digit hex notation with leading '#' sign.\n  -d --description  Label description.\n  -g --group        Edit the label in a group.\n  -h --help         Show help for this command.\n  -l --label-id     The label ID (or name) we are updating.\n  -n --new-name     The new name of the label.\n  -p --priority     Label priority.\n  -R --repo         Select another repository.\n  -F --output       Format output as: text, json.\n  --jq              Filter JSON output with a jq expression.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let target = ""
+    if p.rest.len() == 1 {
+        target = p.rest[0].clone()
+    } else if p.value("label-id", "") != "" {
+        target = p.value("label-id", "")
+    } else {
+        r.fail("--label-id or label name is required")
+        return
+    }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let new_name = p.value("new-name", p.value("name", ""))
+    let color = p.value("color", "")
+    let desc = p.value("description", "")
+    let has_priority = p.has("priority")
+    if new_name == "" && color == "" && !p.has("description") && !has_priority {
+        r.fail("at least one of --new-name, --color, --description or --priority is required")
+        return
+    }
+    let pairs: Vec<(str, J)> = []
+    if new_name != "" { pairs.push(("name", .Str(new_name.clone()))) }
+    if color != "" { pairs.push(("color", .Str(color.clone()))) }
+    if p.has("description") { pairs.push(("description", .Str(desc.clone()))) }
+    if has_priority {
+        let pv = parse_i64(p.value("priority", "0")) ?? {
+            r.fail("invalid argument for --priority: ${p.value("priority", "")}")
+            return
+        }
+        pairs.push(("priority", .Int(pv)))
+    }
+    let .Some((t, base)) = res1_label_base(cfg, p.value("group", ""), p.value("repo", ""), mut r) else { return }
+    let path = "$base/labels/${pct_encode(target)}"
+    let .Some(reply) = res1_put(t, path, pairs_json(pairs), mut r) else { return }
+    if resx_json_emit(out, jq, reply, mut r) { return }
+    let label_name = match reply_json(reply) {
+        .Some(j) => res1_j_text(j, "name"),
+        .None => new_name.clone(),
+    }
+    let change = ""
+    if new_name != "" { change = "${change}Updated name: $new_name\n" }
+    if color != "" { change = "${change}Updated color: $color\n" }
+    if p.has("description") { change = "${change}Updated description: $desc\n" }
+    if has_priority { change = "${change}Updated priority: ${p.value("priority", "")}\n" }
+    r.write("Updating \"$label_name\" label\n$change")
+}
+
+fn resx_label_delete(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res1_label_specs_common()
+    specs.push(sw("yes", 'y'))
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab label delete <name> [flags]\n\nFLAGS\n  -g --group   Delete the label from a group.\n  -h --help    Show help for this command.\n  -R --repo    Select another repository.\n  -y --yes     Skip confirmation prompt.\n  -F --output  Format output as: text, json.\n  --jq         Filter JSON output with a jq expression.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let .Some(name) = resx_one_arg(p, mut r) else { return }
+    let .Some((t, base)) = res1_label_base(cfg, p.value("group", ""), p.value("repo", ""), mut r) else { return }
+    let path = "$base/labels/${pct_encode(name)}"
+    let .Some(reply) = res1_delete(t, path, mut r) else { return }
+    if resx_json_emit(out, jq, reply, mut r) { return }
+    r.write("Label deleted")
+}
+
+fn resx_label_promote(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res1_label_specs_common()
+    specs.push(sw("yes", 'y'))
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab label promote <name> [flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json.\n  --jq         Filter JSON output with a jq expression.\n  -R --repo    Select another repository.\n  -y --yes     Skip confirmation prompt.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let .Some(name) = resx_one_arg(p, mut r) else { return }
+    let .Some((t, base)) = res1_label_base(cfg, "", p.value("repo", ""), mut r) else { return }
+    let path = "$base/labels/${pct_encode(name.clone())}/promote"
+    let .Some(reply) = res1_call(t, "PUT", path, Body.None, mut r) else { return }
+    if resx_json_emit(out, jq, reply, mut r) { return }
+    let shown = match reply_json(reply) {
+        .Some(j) => res1_j_text(j, "name"),
+        .None => name.clone(),
+    }
+    r.write("Promoted label $shown")
+}
+
+fn res1_run_label(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some((sub, args)) = resx_sub_args(words, res1_label_help, mut r) else { return }
+    if sub == "list" || sub == "ls" {
+        resx_label_list(args, cfg, mut r)
+        return
+    }
+    if sub == "create" || sub == "new" {
+        resx_label_create(args, cfg, mut r)
+        return
+    }
+    if sub == "get" || sub == "view" {
+        resx_label_get(args, cfg, mut r)
+        return
+    }
+    if sub == "edit" || sub == "update" {
+        resx_label_edit(args, cfg, mut r)
+        return
+    }
+    if sub == "delete" || sub == "rm" || sub == "remove" {
+        resx_label_delete(args, cfg, mut r)
+        return
+    }
+    if sub == "promote" {
+        resx_label_promote(args, cfg, mut r)
+        return
+    }
+    r.fail("unknown command \"$sub\" for \"glab label\"")
+}
+
+pub fn run_label(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    res1_run_label(words, cfg, mut r)
+    r.clone()
+}

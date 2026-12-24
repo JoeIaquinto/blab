@@ -1,0 +1,298 @@
+/// stack commands.
+namespace blab
+
+// ---------------------------------------------------------------------------
+// stack
+// ---------------------------------------------------------------------------
+
+fn res4_stack_current_title(gitdir: str, mut r: CmdResult) -> Option<str> needs { std.sys.Fs } {
+    let txt = read_file_text("$gitdir/GLAB_CURRENT_STACK") ?? ""
+    let title = txt.trim().clone()
+    if title == "" {
+        r.fail("no current stack")
+        return .None
+    }
+    .Some(title)
+}
+
+fn res4_stack_current_branch(gitdir: str) -> str needs { std.sys.Fs } {
+    let txt = read_file_text("$gitdir/HEAD") ?? ""
+    let t = txt.trim().clone()
+    if t.starts_with("ref: refs/heads/") { return t[16..t.len()].clone() }
+    "".clone()
+}
+
+fn res4_stack_refs(gitdir: str, title: str, mut r: CmdResult) -> Option<Vec<J>> needs { std.sys.Fs } {
+    let dir = "$gitdir/stacked/$title"
+    if !res4_is_dir(dir.clone()) {
+        r.fail("no stacks found; create one with \"glab stack create\"")
+        return .None
+    }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir.clone())? } catch { std.sys.IoError { .. } => [] }
+    let refs: Vec<J> = []
+    for e in entries {
+        let ename = e.name.clone()
+        if !ename.ends_with(".json") { continue }
+        let txt = read_file_text("$dir/$ename") ?? ""
+        let d: [u8] = txt
+        let parsed = try { parse_json(d, false)? } catch { BadJson { .. } => {
+            r.fail("reading stack ref $ename: invalid JSON")
+            return .None
+        } }
+        refs.push(parsed)
+    }
+    .Some(refs)
+}
+
+fn res4_stack_subject(desc: str) -> str {
+    let nl = desc.find("\n") ?? desc.len()
+    let first = desc[0..nl].clone()
+    if first.len() <= 72 { return first }
+    let cut = first.floor_char_boundary(69)
+    "${first[0..cut]}..."
+}
+
+fn res4_stack_parse(args: [str], mut r: CmdResult) -> Option<Parsed> {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("repo", 'R'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    res4_parse(args, specs, mut r)
+}
+
+fn res4_stack_first_ref_idx(refs: Vec<J>) -> i64 {
+    for i in 0..refs.len() {
+        if res4_j_text(refs[i].clone(), "prev") == "" {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+fn res4_stack_find_by_sha(refs: Vec<J>, sha: str) -> Option<J> {
+    for i in 0..refs.len() {
+        if res4_j_text(refs[i].clone(), "sha") == sha {
+            return .Some(refs[i].clone())
+        }
+    }
+    .None
+}
+
+fn res4_stack_ref_json(cur: J, branch_now: str) -> J {
+    let branch = res4_j_text(cur.clone(), "branch")
+    let desc = res4_j_text(cur.clone(), "description")
+    let pairs: Vec<(str, J)> = []
+    pairs.push(("sha", .Str(res4_j_text(cur.clone(), "sha"))))
+    pairs.push(("branch", .Str(branch.clone())))
+    pairs.push(("description", .Str(desc.clone())))
+    pairs.push(("prev", .Str(res4_j_text(cur.clone(), "prev"))))
+    pairs.push(("next", .Str(res4_j_text(cur.clone(), "next"))))
+    pairs.push(("mr", .Str(res4_j_text(cur.clone(), "mr"))))
+    pairs.push(("current", .Bool(branch == branch_now && branch != "")))
+    res4_json_obj(pairs)
+}
+
+fn res4_stack_list(args: [str], mut r: CmdResult) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(p) = res4_stack_parse(args, mut r) else { return }
+    if p.help() {
+        r.write(RES4_STACK_LIST_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() > 0 {
+        r.fail("unknown command \"${p.rest[0]}\" for \"glab stack list\"")
+        return
+    }
+    let .Some(gitdir) = res4_git_dir_from_cwd() else {
+        r.fail("finding Git directory: not a git repository")
+        return
+    }
+    let .Some(title) = res4_stack_current_title(gitdir.clone(), mut r) else { return }
+    let .Some(refs) = res4_stack_refs(gitdir.clone(), title, mut r) else { return }
+    if refs.len() == 0 {
+        if out == "json" { res4_emit_value(.Arr([]), jq, mut r) }
+        return
+    }
+    let branch_now = res4_stack_current_branch(gitdir)
+    let first_idx = res4_stack_first_ref_idx(refs.clone())
+    if first_idx < 0 {
+        if out == "json" { res4_emit_value(.Arr([]), jq, mut r) }
+        return
+    }
+    let json_refs: Vec<J> = []
+    let idx = first_idx.to_u64()
+    let steps: u64 = 0
+    let cur = refs[idx].clone()
+    let done = false
+    while !done {
+        if out == "json" {
+            json_refs.push(res4_stack_ref_json(cur.clone(), branch_now.clone()))
+        } else {
+            let branch = res4_j_text(cur.clone(), "branch")
+            let desc = res4_j_text(cur.clone(), "description")
+            let subject = res4_stack_subject(desc)
+            let prefix = if branch == branch_now && branch != "" { "> " } else { "  " }
+            r.writeln("$prefix$branch - $subject")
+        }
+        let next_sha = res4_j_text(cur.clone(), "next")
+        steps += 1
+        if next_sha == "" || steps > refs.len() {
+            done = true
+        } else {
+            match res4_stack_find_by_sha(refs.clone(), next_sha) {
+                .Some(nxt) => cur = nxt,
+                .None => done = true,
+            }
+        }
+    }
+    if out == "json" { res4_emit_value(.Arr(json_refs), jq, mut r) }
+}
+
+fn res4_stack_sanitize(title: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let d: [u8] = title
+    let last_dash = false
+    for c in d {
+        let keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if keep {
+            b.push_byte(c)
+            last_dash = false
+        } else if !last_dash && b.len() > 0 {
+            b.push_byte('-')
+            last_dash = true
+        }
+    }
+    let s = b.to_str() ?? ""
+    while s.ends_with("-") { s = s[0..s.len() - 1].clone() }
+    s
+}
+
+fn res4_stack_create(args: [str], mut r: CmdResult) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(p) = res4_stack_parse(args, mut r) else { return }
+    if p.help() {
+        r.write(RES4_STACK_CREATE_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() == 0 {
+        r.fail("title is required when not running interactively")
+        return
+    }
+    let raw_title = if p.rest.len() == 1 { p.rest[0].clone() } else { std.text.join(p.rest.clone(), "-") }
+    let title = res4_stack_sanitize(raw_title.clone())
+    if title == "" {
+        r.fail("title is required")
+        return
+    }
+    let .Some(gitdir) = res4_git_dir_from_cwd() else {
+        r.fail("finding Git directory: not a git repository")
+        return
+    }
+    if res4_is_dir("$gitdir/rebase-merge") || res4_is_dir("$gitdir/rebase-apply") {
+        r.fail("a Git rebase is currently in progress; finish it before running this command.")
+        return
+    }
+    let branch = res4_stack_current_branch(gitdir.clone())
+    if branch == "" {
+        r.fail("error getting current branch")
+        return
+    }
+    let stack_dir = "$gitdir/stacked/$title"
+    let made = try {
+        std.sys.Fs.make_dir_all(stack_dir.clone())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !made {
+        r.fail("creating stacked diff directory failed")
+        return
+    }
+    let w1 = try { std.sys.write_text("$gitdir/GLAB_CURRENT_STACK", "$title\n")?; true } catch { std.sys.IoError { .. } => false }
+    let w2 = try { std.sys.write_text("$stack_dir/BASE_BRANCH", branch)?; true } catch { std.sys.IoError { .. } => false }
+    if !w1 || !w2 {
+        r.fail("writing stack metadata failed")
+        return
+    }
+    if title != raw_title {
+        r.errln("! warning: invalid characters have been replaced with dashes: $title")
+    }
+    if out == "json" {
+        let pairs: Vec<(str, J)> = []
+        pairs.push(("title", .Str(title.clone())))
+        pairs.push(("base_branch", .Str(branch.clone())))
+        pairs.push(("created", .Bool(true)))
+        res4_emit_value(res4_json_obj(pairs), jq, mut r)
+        return
+    }
+    r.writeln("New stack created with title \"$title\".")
+}
+
+fn res4_stack_switch(args: [str], mut r: CmdResult) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(p) = res4_stack_parse(args, mut r) else { return }
+    if p.help() {
+        r.write(RES4_STACK_SWITCH_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let name = if p.rest.len() == 1 { p.rest[0].clone() } else { "".clone() }
+    if name == "" {
+        r.fail("the <stack-name> argument is required when prompts are disabled")
+        return
+    }
+    let .Some(gitdir) = res4_git_dir_from_cwd() else {
+        r.fail("finding Git directory: not a git repository")
+        return
+    }
+    if !res4_is_dir("$gitdir/stacked/$name") {
+        r.fail("no stack named \"$name\" found")
+        return
+    }
+    let w = try { std.sys.write_text("$gitdir/GLAB_CURRENT_STACK", "$name\n")?; true } catch { std.sys.IoError { .. } => false }
+    if !w {
+        r.fail("error setting current stack")
+        return
+    }
+    if out == "json" {
+        let pairs: Vec<(str, J)> = []
+        pairs.push(("title", .Str(name.clone())))
+        pairs.push(("switched", .Bool(true)))
+        res4_emit_value(res4_json_obj(pairs), jq, mut r)
+        return
+    }
+    r.writeln("Switched to stack $name.")
+}
+
+pub fn run_stack(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 {
+        r.write(RES4_STACK_HELP)
+        return r.clone()
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    if sub == "-h" || sub == "--help" {
+        r.write(RES4_STACK_HELP)
+        return r.clone()
+    }
+    if sub == "list" || sub == "ls" {
+        res4_stack_list(args, mut r)
+        return r.clone()
+    }
+    if sub == "create" || sub == "new" {
+        res4_stack_create(args, mut r)
+        return r.clone()
+    }
+    if sub == "switch" {
+        res4_stack_switch(args, mut r)
+        return r.clone()
+    }
+    if sub == "amend" || sub == "delete" || sub == "del" || sub == "first" || sub == "infer" || sub == "last" || sub == "move" || sub == "next" || sub == "prev" || sub == "reorder" || sub == "save" || sub == "sync" {
+        r.fail("glab stack $sub is not supported by blab: it requires Git branch, commit, or merge request operations")
+        return r.clone()
+    }
+    r.fail("unknown command \"$sub\" for \"glab stack\"")
+    r.clone()
+}

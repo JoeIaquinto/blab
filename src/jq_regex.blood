@@ -17,17 +17,15 @@ fn plain_regex(p: str) -> bool {
     while i < d.len() {
         let c = d[i]
         let next: u8 = if i + 1 < d.len() { d[i + 1] } else { 0 }
-        if c >= 0x80 || (c < 0x20 && c != 9 && c != 10 && c != 13) { return false }
+        if !plain_char_ok(c) { return false }
         if c == '\\' {
-            let ok = next == 'd' || next == 'D' || next == 'w' || next == 'W' || next == 's' || next == 'S' || next == 'n' || next == 't' || next == 'r' || (!class && (next == 'b' || next == 'B'))
-            let punct = next > 0x20 && next < 0x7F && !word_part(next)
-            if !ok && !punct { return false }
-            repeatable = !(next == 'b' || next == 'B')
+            let .Some(rep) = plain_escape(d, i, class) else { return false }
+            repeatable = rep
             i += 2
             continue
         }
         if class {
-            if c == '[' || (c == next && (c == '&' || c == '-' || c == '~')) { return false }
+            if !plain_class_char(c, next) { return false }
             if c == ']' {
                 class = false
                 repeatable = true
@@ -36,56 +34,102 @@ fn plain_regex(p: str) -> bool {
             continue
         }
         if c == '[' {
+            let .Some(to) = plain_class_open(p, i) else { return false }
             class = true
-            i += if next == '^' { 2 } else { 1 }
-            if i < d.len() && (d[i] == ']' || d[i] == '-') { return false }
+            i = to
             continue
         }
         if c == '(' {
+            let .Some(to) = plain_group(p, i) else { return false }
             repeatable = false
-            if next == '?' {
-                let rest: view str = p[i + 2..p.len()]
-                if rest.starts_with(":") { i += 3 } else if rest.starts_with("i)") { i += 4 } else if rest.starts_with("<") || rest.starts_with("P<") {
-                    let j = i + 2 + (if rest.starts_with("P<") { 2 } else { 1 })
-                    if j >= d.len() || !word_start(d[j]) { return false }
-                    while j < d.len() && word_part(d[j]) { j += 1 }
-                    if j >= d.len() || d[j] != '>' { return false }
-                    i = j + 1
-                } else { return false }
-            } else { i += 1 }
+            i = to
             continue
         }
         if c == '*' || c == '+' || c == '?' || c == '{' {
-            if !repeatable { return false }
-            if c == '{' {
-                let j = i + 1
-                let n: u64 = 0
-                while digit(d, j) {
-                    j += 1
-                    n += 1
-                }
-                if n == 0 || n > 2 { return false }
-                if j < d.len() && d[j] == ',' {
-                    j += 1
-                    n = 0
-                    while digit(d, j) {
-                        j += 1
-                        n += 1
-                    }
-                    if n > 2 { return false }
-                }
-                if j >= d.len() || d[j] != '}' { return false }
-                i = j + 1
-            } else { i += 1 }
-            if i < d.len() && d[i] == '?' { i += 1 }
+            let .Some(to) = plain_repeat(p, i, c, repeatable) else { return false }
             repeatable = false
+            i = to
             continue
         }
-        if c == '}' || c == ']' { return false }
-        repeatable = !(c == '^' || c == '$' || c == '|')
+        let .Some(rep) = plain_char_rep(c) else { return false }
+        repeatable = rep
         i += 1
     }
     !class
+}
+
+fn plain_char_ok(c: u8) -> bool {
+    c < 0x80 && (c >= 0x20 || c == 9 || c == 10 || c == 13)
+}
+
+fn plain_char_rep(c: u8) -> Option<bool> {
+    if c == '}' || c == ']' { return .None }
+    .Some(!(c == '^' || c == '$' || c == '|'))
+}
+
+fn plain_escape(d: [u8], i: u64, class: bool) -> Option<bool> {
+    let next: u8 = if i + 1 < d.len() { d[i + 1] } else { 0 }
+    let ok = next == 'd' || next == 'D' || next == 'w' || next == 'W' || next == 's' || next == 'S' || next == 'n' || next == 't' || next == 'r' || (!class && (next == 'b' || next == 'B'))
+    let punct = next > 0x20 && next < 0x7F && !word_part(next)
+    if !ok && !punct { return .None }
+    .Some(!(next == 'b' || next == 'B'))
+}
+
+fn plain_class_char(c: u8, next: u8) -> bool {
+    if c == '[' { return false }
+    if c == next && (c == '&' || c == '-' || c == '~') { return false }
+    true
+}
+
+fn plain_class_open(p: str, i: u64) -> Option<u64> {
+    let d: [u8] = p
+    let next: u8 = if i + 1 < d.len() { d[i + 1] } else { 0 }
+    let at = i + (if next == '^' { 2 } else { 1 })
+    if at < d.len() && (d[at] == ']' || d[at] == '-') { return .None }
+    .Some(at)
+}
+
+fn plain_group(p: str, i: u64) -> Option<u64> {
+    let d: [u8] = p
+    let next: u8 = if i + 1 < d.len() { d[i + 1] } else { 0 }
+    if next != '?' { return .Some(i + 1) }
+    let rest: view str = p[i + 2..p.len()]
+    if rest.starts_with(":") { return .Some(i + 3) }
+    if rest.starts_with("i)") { return .Some(i + 4) }
+    if !rest.starts_with("<") && !rest.starts_with("P<") { return .None }
+    let j = i + 2 + (if rest.starts_with("P<") { 2 } else { 1 })
+    if j >= d.len() || !word_start(d[j]) { return .None }
+    while j < d.len() && word_part(d[j]) { j += 1 }
+    if j >= d.len() || d[j] != '>' { return .None }
+    .Some(j + 1)
+}
+
+fn plain_repeat(p: str, i: u64, c: u8, repeatable: bool) -> Option<u64> {
+    if !repeatable { return .None }
+    let d: [u8] = p
+    let at = i + 1
+    if c == '{' {
+        let j = i + 1
+        let n: u64 = 0
+        while digit(d, j) {
+            j += 1
+            n += 1
+        }
+        if n == 0 || n > 2 { return .None }
+        if j < d.len() && d[j] == ',' {
+            j += 1
+            n = 0
+            while digit(d, j) {
+                j += 1
+                n += 1
+            }
+            if n > 2 { return .None }
+        }
+        if j >= d.len() || d[j] != '}' { return .None }
+        at = j + 1
+    }
+    if at < d.len() && d[at] == '?' { at += 1 }
+    .Some(at)
 }
 
 struct Found { hits: Vec<regex.Captures>, names: Vec<str> }
@@ -105,25 +149,29 @@ fn spell_out(p: str, fold: bool) -> str {
             i += 1
             continue
         }
-        let words = "0-9A-Za-z_"
-        // Under `(?i)` the long s and the Kelvin sign are word characters, as `s` and `k` are.
-        let rest = if fold { "\\x{80}-\\x{17E}\\x{180}-\\x{2129}\\x{212B}-\\x{10FFFF}" } else { "\\x{80}-\\x{10FFFF}" }
-        let blank = "\\t\\n\\f\\r "
-        let part: str = match next {
-            'd' => "0-9"
-            'w' => words
-            's' => blank
-            'D' => if class { "\\x{0}-\\x{2F}\\x{3A}-\\x{10FFFF}" } else { "^0-9" }
-            'W' => if class { "\\x{0}-\\x{2F}\\x{3A}-\\x{40}\\x{5B}-\\x{5E}\\x{60}\\x{7B}-\\x{7F}$rest" } else { "^$words" }
-            'S' => if class { "\\x{0}-\\x{8}\\x{B}\\x{E}-\\x{1F}\\x{21}-\\x{10FFFF}" } else { "^$blank" }
-            _ => ""
-        }
+        let part = spell_part(next, class, fold)
         if part == "" {
             if next == 'b' || next == 'B' { out.push("(?-u:${p[i..i + 2]})") } else { out.push(p[i..i + 2]) }
         } else if class { out.push(part) } else { out.push("[$part]") }
         i += 2
     }
     out
+}
+
+fn spell_part(next: u8, class: bool, fold: bool) -> str {
+    let words = "0-9A-Za-z_"
+    // Under `(?i)` the long s and the Kelvin sign are word characters, as `s` and `k` are.
+    let rest = if fold { "\\x{80}-\\x{17E}\\x{180}-\\x{2129}\\x{212B}-\\x{10FFFF}" } else { "\\x{80}-\\x{10FFFF}" }
+    let blank = "\\t\\n\\f\\r "
+    match next {
+        'd' => "0-9"
+        'w' => words
+        's' => blank
+        'D' => if class { "\\x{0}-\\x{2F}\\x{3A}-\\x{10FFFF}" } else { "^0-9" }
+        'W' => if class { "\\x{0}-\\x{2F}\\x{3A}-\\x{40}\\x{5B}-\\x{5E}\\x{60}\\x{7B}-\\x{7F}$rest" } else { "^$words" }
+        'S' => if class { "\\x{0}-\\x{8}\\x{B}\\x{E}-\\x{1F}\\x{21}-\\x{10FFFF}" } else { "^$blank" }
+        _ => ""
+    }
 }
 
 /// A pattern and flags that are ready to run. `.None` when only the original knows what they mean.
@@ -212,36 +260,57 @@ fn Run.call_regex(mut r: Run, name: str, args: [E], v: J, mut out: Vec<J>) fails
         return
     }
     if name == "match" {
-        for h in found.hits { out.push(describe_hit(s, h, found.names)) }
+        regex_matches(s, found, mut out)
         return
     }
     if name == "capture" {
-        for h in found.hits { out.push(named_groups(s, h, found.names)) }
+        regex_captures(s, found, mut out)
         return
     }
     if name == "scan" {
-        for h in found.hits {
-            if h.len() <= 1 { out.push(captured(s, h, 0)) } else { out.push(.Arr([captured(s, h, i) for i in 1..h.len()])) }
-        }
+        regex_scan(s, found, mut out)
         return
     }
-    let at: u64 = 0
     if subst {
-        let text: str = ""
-        for h in found.hits {
-            let (from, to) = hit_span(h)
-            let with = r.one_of(args[1], named_groups(s, h, found.names))?
-            if with.len() != 1 { fail .NotCovered }
-            text.push(s[at..from])
-            // `r[i] += rest + $s`, so a replacement that isn't text fails as an addition.
-            let grown = add_pair(.Str(text), with[0])?
-            text = jq_text(grown)
-            at = to
-        }
-        text.push(s[at..s.len()])
-        out.push(.Str(text))
+        r.regex_substitute(args, s, found, mut out)?
         return
     }
+    regex_split(name, s, found, mut out)
+}
+
+fn regex_matches(s: str, found: Found, mut out: Vec<J>) {
+    for h in found.hits { out.push(describe_hit(s, h, found.names)) }
+}
+
+fn regex_captures(s: str, found: Found, mut out: Vec<J>) {
+    for h in found.hits { out.push(named_groups(s, h, found.names)) }
+}
+
+fn regex_scan(s: str, found: Found, mut out: Vec<J>) {
+    for h in found.hits {
+        if h.len() <= 1 { out.push(captured(s, h, 0)) } else { out.push(.Arr([captured(s, h, i) for i in 1..h.len()])) }
+    }
+}
+
+fn Run.regex_substitute(mut r: Run, args: [E], s: str, found: Found, mut out: Vec<J>) fails { Stop } {
+    let at: u64 = 0
+    let text: str = ""
+    for h in found.hits {
+        let (from, to) = hit_span(h)
+        let with = r.one_of(args[1], named_groups(s, h, found.names))?
+        if with.len() != 1 { fail .NotCovered }
+        text.push(s[at..from])
+        // `r[i] += rest + $s`, so a replacement that isn't text fails as an addition.
+        let grown = add_pair(.Str(text), with[0])?
+        text = jq_text(grown)
+        at = to
+    }
+    text.push(s[at..s.len()])
+    out.push(.Str(text))
+}
+
+fn regex_split(name: str, s: str, found: Found, mut out: Vec<J>) {
+    let at: u64 = 0
     let parts: Vec<J> = []
     for h in found.hits {
         let (from, to) = hit_span(h)

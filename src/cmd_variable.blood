@@ -1,0 +1,328 @@
+/// variable commands.
+namespace blab
+
+// ---------- variable ----------
+
+const res1_variable_help: str = "Manage variables for a GitLab project or group.\n\nUSAGE\n  glab variable <command> [flags]\n\nCOMMANDS\n  delete    Delete a variable for a project or group.\n  get       Get a variable for a project or group.\n  list      List variables for a project or group.\n  set       Create a new variable for a project or group.\n  update    Update an existing variable for a project or group.\n\nFLAGS\n  -g --group   Select a group or subgroup.\n  -h --help    Show help for this command.\n  -R --repo    Select another repository.\n"
+
+fn res1_variable_specs_common() -> Vec<FlagSpec> {
+    resx_specs_out_jq_repo_group()
+}
+
+fn res1_var_base(cfg: Config, group: str, repo: str, instance: bool, mut r: CmdResult) -> Option<(Target, str)> needs { std.sys.Env, std.sys.Fs } {
+    if instance {
+        let t = target_for(cfg, "", "")
+        return .Some((t, "admin/ci/variables".clone()))
+    }
+    if group != "" {
+        let (t, gp) = res1_group_target(cfg, group)
+        return .Some((t, "$gp/variables"))
+    }
+    let .Some((t, pp, _)) = res1_proj(cfg, repo, mut r) else { return .None }
+    .Some((t, "$pp/variables"))
+}
+
+fn res1_var_type(p: Parsed) -> str {
+    if p.has("variable-type") { p.value("variable-type", "env_var") } else { p.value("type", "env_var") }
+}
+
+fn res1_var_scope(p: Parsed) -> str {
+    if p.has("env-scope") { p.value("env-scope", "*") } else { p.value("scope", "*") }
+}
+
+fn res1_var_value(p: Parsed, mut r: CmdResult) -> Option<str> needs { std.sys.Stdio } {
+    let flag = p.value("value", "")
+    if p.rest.len() >= 2 {
+        if flag != "" {
+            r.fail("specify value either by the second positional argument or the --value flag")
+            return .None
+        }
+        return .Some(p.rest[1].clone())
+    }
+    if flag != "" { return .Some(flag) }
+    .Some(res1_stdin_text())
+}
+
+fn res1_var_key_check(key: str, mut r: CmdResult) -> bool {
+    if key.len() == 0 {
+        r.fail("key cannot be empty")
+        return false
+    }
+    true
+}
+
+fn res1_var_filter(path: str, scope: str) -> str {
+    let q: Vec<(str, str)> = [("filter[environment_scope]", scope.clone())]
+    res1_with_query(path, q)
+}
+
+fn resx_var_set_specs() -> Vec<FlagSpec> {
+    let specs = res1_variable_specs_common()
+    specs.push(val("value", 'v'))
+    specs.push(val("type", 't'))
+    specs.push(val("variable-type", 0))
+    specs.push(val("scope", 's'))
+    specs.push(val("env-scope", 0))
+    specs.push(sw("masked", 'm'))
+    specs.push(sw("hidden", 0))
+    specs.push(sw("raw", 'r'))
+    specs.push(sw("protected", 'p'))
+    specs.push(val("description", 'd'))
+    specs
+}
+
+fn resx_var_key_arg(p: Parsed, mut r: CmdResult) -> Option<str> {
+    let .Some(key) = resx_one_arg(p, mut r) else { return .None }
+    if !res1_var_key_check(key.clone(), mut r) { return .None }
+    .Some(key)
+}
+
+fn resx_var_key_range(p: Parsed, mut r: CmdResult) -> Option<str> {
+    if p.rest.len() < 1 || p.rest.len() > 2 {
+        r.fail("accepts between 1 and 2 arg(s), received ${p.rest.len()}")
+        return .None
+    }
+    let key = p.rest[0].clone()
+    if !res1_var_key_check(key.clone(), mut r) { return .None }
+    .Some(key)
+}
+
+fn resx_var_target(cfg: Config, p: Parsed, mut r: CmdResult) -> Option<(Target, str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let group = p.value("group", "")
+    let .Some((t, base)) = res1_var_base(cfg, group.clone(), p.value("repo", ""), false, mut r) else { return .None }
+    .Some((t, base, group))
+}
+
+fn resx_var_header(instance: bool) -> Vec<str> {
+    let header: Vec<str> = ["KEY".clone(), "PROTECTED".clone(), "MASKED".clone()]
+    if instance {
+        header.push("EXPANDED".clone())
+        header.push("SCOPE".clone())
+    } else {
+        header.push("HIDDEN".clone())
+        header.push("EXPANDED".clone())
+        header.push("SCOPE".clone())
+    }
+    header.push("DESCRIPTION".clone())
+    header
+}
+
+fn resx_var_row(item: J, instance: bool) -> Vec<str> {
+    let row: Vec<str> = []
+    row.push(res1_j_text(item, "key"))
+    row.push(res1_bool_text(j_bool(item, "protected")))
+    row.push(res1_bool_text(j_bool(item, "masked")))
+    if instance {
+        row.push(res1_bool_text(!j_bool(item, "raw")))
+        row.push("".clone())
+    } else {
+        row.push(res1_bool_text(j_bool(item, "hidden")))
+        row.push(res1_bool_text(!j_bool(item, "raw")))
+        row.push(res1_j_text(item, "environment_scope"))
+    }
+    row.push(res1_j_text(item, "description"))
+    row
+}
+
+fn resx_variable_list(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res1_variable_specs_common()
+    specs.push(val("page", 'p'))
+    specs.push(val("per-page", 'P'))
+    specs.push(sw("instance", 'i'))
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab variable list [flags]\n\nFLAGS\n  -g --group       Select a group or subgroup.\n  -h --help        Show help for this command.\n  -i --instance    Display instance variables.\n  --jq             Filter JSON output with a jq expression.\n  -F --output      Format output as: text, json. (text)\n  -p --page        Page number. (1)\n  -P --per-page    Number of items to list per page. (20)\n  -R --repo        Select another repository.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let group = p.value("group", "")
+    let repo_flag = p.value("repo", "")
+    let instance = p.bool_of("instance")
+    let .Some((t, base)) = res1_var_base(cfg, group.clone(), repo_flag.clone(), instance, mut r) else { return }
+    let q = res1_page_params(p, "1", "20")
+    let path = res1_with_query(base.clone(), q)
+    let .Some(reply) = res1_get(t, path, mut r) else { return }
+    if resx_json_emit(out, jq, reply, mut r) { return }
+    let full = if !group.is_empty() || instance { "".clone() } else {
+        let .Some((_, _, f)) = res1_proj(cfg, repo_flag, mut r) else { return }
+        f
+    }
+    let .Some(j) = reply_json(reply) else { return }
+    let items: Vec<J> = match j { .Arr(xs) => xs.clone(), _ => [] }
+    let prefix = if instance {
+        "Listing variables for the instance\n\n"
+    } else if group != "" {
+        "Listing variables for the $group group:\n\n"
+    } else {
+        "Listing variables from the $full project:\n\n"
+    }
+    r.write(prefix)
+    let rows: Vec<Vec<str>> = []
+    rows.push(resx_var_header(instance))
+    for item in items {
+        rows.push(resx_var_row(item, instance))
+    }
+    r.write(res1_table_str(rows))
+}
+
+fn resx_variable_get(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res1_variable_specs_common()
+    specs.push(val("scope", 's'))
+    specs.push(val("env-scope", 0))
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab variable get <key> [flags]\n\nFLAGS\n  -g --group       Get variable for a group.\n  -h --help        Show help for this command.\n  --jq             Filter JSON output with a jq expression.\n  -F --output      Format output as: text, json. (text)\n  -R --repo        Select another repository.\n  -s --scope       The environment_scope of the variable. (*)\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let .Some(key) = resx_var_key_arg(p, mut r) else { return }
+    let .Some((t, base, _)) = resx_var_target(cfg, p, mut r) else { return }
+    let scope = res1_var_scope(p)
+    let raw_path = "$base/${pct_encode(key.clone())}"
+    let path = res1_var_filter(raw_path, scope)
+    let .Some(reply) = res1_get(t, path, mut r) else { return }
+    if resx_json_emit(out, jq, reply, mut r) { return }
+    let .Some(j) = reply_json(reply) else { return }
+    r.write(res1_j_text(j, "value"))
+}
+
+fn resx_variable_set(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = resx_var_set_specs()
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab variable set <key> <value> [flags]\n\nFLAGS\n  -d --description    Set description of a variable.\n  -g --group          Set variable for a group.\n  -h --help           Show help for this command.\n  --hidden            Whether the variable is hidden.\n  -m --masked         Whether the variable is masked.\n  -F --output         Format output as: text, json.\n  --jq                Filter JSON output with a jq expression.\n  -p --protected      Whether the variable is protected.\n  -r --raw            Whether the variable is treated as a raw string.\n  -R --repo           Select another repository.\n  -s --scope          The environment_scope of the variable. (*)\n  -t --type           The type of a variable: env_var, file. (env_var)\n  --variable-type     Alias for --type.\n  --env-scope         Alias for --scope.\n  -v --value          The value of a variable.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let .Some(key) = resx_var_key_range(p, mut r) else { return }
+    let vtype = res1_var_type(p)
+    if vtype != "env_var" && vtype != "file" {
+        r.fail("invalid type \"$vtype\": --type must be one of `env_var` or `file`")
+        return
+    }
+    let .Some(value) = res1_var_value(p, mut r) else { return }
+    let scope = res1_var_scope(p)
+    let .Some((t, base, group)) = resx_var_target(cfg, p, mut r) else { return }
+    let pairs: Vec<(str, J)> = []
+    pairs.push(("key", .Str(key.clone())))
+    pairs.push(("value", .Str(value.clone())))
+    pairs.push(("protected", .Bool(p.bool_of("protected"))))
+    pairs.push(("masked", .Bool(p.bool_of("masked"))))
+    pairs.push(("raw", .Bool(p.bool_of("raw"))))
+    pairs.push(("environment_scope", .Str(scope.clone())))
+    pairs.push(("variable_type", .Str(vtype.clone())))
+    pairs.push(("description", .Str(p.value("description", ""))))
+    if p.bool_of("hidden") { pairs.push(("masked_and_hidden", .Bool(true))) }
+    let .Some(reply) = res1_post(t, base.clone(), pairs_json(pairs), mut r) else { return }
+    if resx_json_emit(out, jq, reply, mut r) { return }
+    if group != "" {
+        r.write("✓ Created variable $key for group $group.\n")
+    } else {
+        let .Some((_, _, full)) = res1_proj(cfg, p.value("repo", ""), mut r) else { return }
+        r.write("✓ Created variable $key for $full with scope $scope.\n")
+    }
+}
+
+fn resx_variable_update(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = resx_var_set_specs()
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab variable update <key> <value> [flags]\n\nFLAGS\n  -d --description    Set description of a variable.\n  -g --group          Update a variable for a group.\n  -h --help           Show help for this command.\n  -m --masked         Whether the variable is masked.\n  -F --output         Format output as: text, json.\n  --jq                Filter JSON output with a jq expression.\n  -p --protected      Whether the variable is protected.\n  -r --raw            Whether the variable is treated as a raw string.\n  -R --repo           Select another repository.\n  -s --scope          The environment_scope of the variable. (*)\n  -t --type           The type of a variable: env_var, file. (env_var)\n  --variable-type     Alias for --type.\n  --env-scope         Alias for --scope.\n  -v --value          The value of a variable.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let .Some(key) = resx_var_key_range(p, mut r) else { return }
+    let vtype = res1_var_type(p)
+    if (p.has("type") || p.has("variable-type")) && vtype != "env_var" && vtype != "file" {
+        r.fail("invalid type \"$vtype\": --type must be one of `env_var` or `file`")
+        return
+    }
+    let .Some(value) = res1_var_value(p, mut r) else { return }
+    let scope = res1_var_scope(p)
+    let .Some((t, base, group)) = resx_var_target(cfg, p, mut r) else { return }
+    let pairs: Vec<(str, J)> = []
+    pairs.push(("value", .Str(value.clone())))
+    pairs.push(("environment_scope", .Str(scope.clone())))
+    if p.has("variable-type") || p.has("type") { pairs.push(("variable_type", .Str(vtype.clone()))) }
+    if p.has("masked") { pairs.push(("masked", .Bool(p.bool_of("masked")))) }
+    if p.has("protected") { pairs.push(("protected", .Bool(p.bool_of("protected")))) }
+    if p.has("raw") { pairs.push(("raw", .Bool(p.bool_of("raw")))) }
+    if p.has("description") { pairs.push(("description", .Str(p.value("description", "")))) }
+    if p.has("hidden") { pairs.push(("masked_and_hidden", .Bool(p.bool_of("hidden")))) }
+    let raw_path = "$base/${pct_encode(key.clone())}"
+    if group != "" {
+        let get_path = res1_var_filter(raw_path.clone(), scope.clone())
+        let .Some(check_reply) = res1_get(t, get_path, mut r) else { return }
+        let .Some(check_j) = reply_json(check_reply) else { return }
+        if res1_j_text(check_j, "environment_scope") != scope {
+            r.fail("group variable \"$key\" does not exist in scope \"$scope\"")
+            return
+        }
+    }
+    let fpairs: Vec<Pair> = [Pair { key: "environment_scope", val: .Str(scope.clone()) }]
+    pairs.push(("filter", .Obj(fpairs)))
+    let .Some(reply) = res1_put(t, raw_path, pairs_json(pairs), mut r) else { return }
+    if resx_json_emit(out, jq, reply, mut r) { return }
+    if group != "" {
+        r.write("✓ Updated variable $key for group $group with scope $scope.\n")
+    } else {
+        let .Some((_, _, full)) = res1_proj(cfg, p.value("repo", ""), mut r) else { return }
+        r.write("✓ Updated variable $key for project $full with scope $scope.\n")
+    }
+}
+
+fn resx_variable_delete(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res1_variable_specs_common()
+    specs.push(val("scope", 's'))
+    specs.push(val("env-scope", 0))
+    specs.push(sw("yes", 'y'))
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab variable delete <key> [flags]\n\nFLAGS\n  -g --group       Delete variable from a group.\n  -h --help        Show help for this command.\n  -F --output      Format output as: text, json.\n  --jq             Filter JSON output with a jq expression.\n  -R --repo        Select another repository.\n  -s --scope       The environment_scope of the variable. (*)\n  -y --yes         Skip confirmation prompt.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let .Some(key) = resx_var_key_arg(p, mut r) else { return }
+    let scope = res1_var_scope(p)
+    let .Some((t, base, group)) = resx_var_target(cfg, p, mut r) else { return }
+    let raw_path = "$base/${pct_encode(key.clone())}"
+    let path = res1_var_filter(raw_path, scope.clone())
+    let .Some(reply) = res1_delete(t, path, mut r) else { return }
+    if resx_json_emit(out, jq, reply, mut r) { return }
+    if group != "" {
+        r.write("✓ Deleted variable $key for group $group with scope $scope.\n")
+    } else {
+        let .Some((_, _, full)) = res1_proj(cfg, p.value("repo", ""), mut r) else { return }
+        r.write("✓ Deleted variable $key with scope $scope for $full.\n")
+    }
+}
+
+fn res1_run_variable(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some((sub, args)) = resx_sub_args(words, res1_variable_help, mut r) else { return }
+    if sub == "list" || sub == "ls" {
+        resx_variable_list(args, cfg, mut r)
+        return
+    }
+    if sub == "get" || sub == "view" {
+        resx_variable_get(args, cfg, mut r)
+        return
+    }
+    if sub == "set" || sub == "new" || sub == "create" {
+        resx_variable_set(args, cfg, mut r)
+        return
+    }
+    if sub == "update" || sub == "edit" {
+        resx_variable_update(args, cfg, mut r)
+        return
+    }
+    if sub == "delete" || sub == "rm" || sub == "remove" {
+        resx_variable_delete(args, cfg, mut r)
+        return
+    }
+    r.fail("unknown command \"$sub\" for \"glab variable\"")
+}
+
+pub fn run_variable(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    res1_run_variable(words, cfg, mut r)
+    r.clone()
+}

@@ -1,0 +1,169 @@
+/// user commands.
+namespace blab
+
+// ---------- user ----------
+
+const RES3_USER_HELP: str = "Interact with a GitLab user account.\n\nUSAGE\n  glab user <command> [flags]\n\nCOMMANDS\n  events    View user events.\n\nFLAGS\n  -h --help  Show help for this command.\n"
+
+const RES3_USER_EVENTS_HELP: str = "View user events.\n\nUSAGE\n  glab user events [flags]\n\nFLAGS\n  -a --all       Get events from all projects.\n  -h --help      Show help for this command.\n  --jq           Filter JSON output with a jq expression.\n  -F --output    Format output as: 'text', 'json'. (text)\n  -p --page      Page number. (1)\n  -P --per-page  Number of items to list per page. (30)\n  -R --repo      Select another repository.\n"
+
+fn res3_user_event_project_name(t: Target, project_id: i64, mut r: CmdResult) -> str needs { http.Client } {
+    if project_id == 0 { return "".clone() }
+    let path = "projects/$project_id"
+    try {
+        let reply = api_get(t, path)?
+        if status_ok(reply) {
+            match reply_json(reply) {
+                .Some(j) => j_str(j, "name_with_namespace"),
+                .None => "".clone(),
+            }
+        } else {
+            "".clone()
+        }
+    } catch { NetErr { .. } => "".clone() }
+}
+
+fn res3_print_event(e: J, project_name: str, mut r: CmdResult) {
+    let action = j_str(e, "action_name")
+    let ttype = j_str(e, "target_type")
+    let ttitle = j_str(e, "target_title")
+    if action == "pushed to" {
+        let rt = res3_j_nested_text(e, "push_data", "ref_type")
+        let ref = res3_j_nested_text(e, "push_data", "ref")
+        let ctitle = res3_j_nested_text(e, "push_data", "commit_title")
+        r.writeln("Pushed to $rt $ref at $project_name")
+        r.writeln("${res3_quote(ctitle)}.")
+        r.writeln("")
+    } else if action == "deleted" {
+        let rt = res3_j_nested_text(e, "push_data", "ref_type")
+        let ref = res3_j_nested_text(e, "push_data", "ref")
+        r.writeln("Deleted $rt $ref at $project_name.")
+        r.writeln("")
+    } else if action == "pushed new" {
+        let rt = res3_j_nested_text(e, "push_data", "ref_type")
+        let ref = res3_j_nested_text(e, "push_data", "ref")
+        r.writeln("Pushed new $rt $ref at $project_name.")
+        r.writeln("")
+    } else if action == "commented on" {
+        let nt = res3_j_nested_text(e, "note", "noteable_type")
+        let ntitle = res3_j_nested_text(e, "note", "title")
+        let nbody = res3_j_nested_text(e, "note", "body")
+        r.writeln("Commented on $nt #$ntitle at $project_name.")
+        r.writeln("${res3_quote(nbody)}")
+        r.writeln("")
+    } else if action == "accepted" {
+        r.writeln("Accepted $ttype $ttitle at $project_name.")
+        r.writeln("")
+    } else if action == "opened" {
+        r.writeln("Opened $ttype $ttitle at $project_name.")
+        r.writeln("")
+    } else if action == "closed" {
+        r.writeln("Closed $ttype $ttitle at $project_name.")
+        r.writeln("")
+    } else if action == "joined" {
+        r.writeln("Joined $project_name.")
+        r.writeln("")
+    } else if action == "left" {
+        r.writeln("Left $project_name.")
+        r.writeln("")
+    } else if action == "created" {
+        let tt = if ttype == "WikiPage::Meta" { "Wiki page".clone() } else { ttype }
+        r.writeln("Created $tt $ttitle at $project_name.")
+        r.writeln("")
+    } else {
+        let title = j_str(e, "title")
+        r.writeln("$ttype ${res3_quote(title)}")
+    }
+}
+
+fn res3_user_events_print_all(t: Target, reply: Reply, events: Vec<J>, page: u64, mut r: CmdResult) needs { http.Client } {
+    let total = res3_total_header(reply)
+    let name = res3_plural(if total != 0 { total } else { events.len() }, "user event")
+    let title = if total != 0 {
+        "Showing ${events.len()} of $total $name on all projects. (Page $page)"
+    } else if events.len() > 0 {
+        "Showing ${events.len()} $name on all projects. (Page $page)"
+    } else {
+        "No $name available on all projects.".clone()
+    }
+    r.writeln(title)
+    if events.len() > 0 { r.writeln("") }
+    for e in events {
+        let pid = res3_j_int(e, "project_id")
+        let pname = res3_user_event_project_name(t, pid, mut r)
+        res3_print_event(e, pname, mut r)
+    }
+}
+
+fn res3_user_events(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(sw("all", 'a'))
+    specs = res3_aux_append_page_io(specs)
+    let p = match res3_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(RES3_USER_EVENTS_HELP)
+        return
+    }
+    let out = p.value("output", "text")
+    let jq = p.value("jq", "")
+    if out != "json" && out != "text" {
+        r.fail("--output must be either 'json' or 'text'. Received: $out")
+        return
+    }
+    if p.has("jq") && out != "json" {
+        r.fail("using --jq requires --output=json (got \"$out\")")
+        return
+    }
+    let repo_flag = p.value("repo", "")
+    let .Some((t, proj_path, full)) = res3_proj(cfg, repo_flag, mut r) else { return }
+    let all = p.bool_of("all")
+    let .Some((page, per_page)) = res3_aux_page_pair(p, "1", "30", mut r) else { return }
+    let q: Vec<(str, str)> = []
+    q.push(("page", "$page"))
+    q.push(("per_page", "$per_page"))
+    let path = res3_with_query("events", q)
+    let .Some(reply) = res3_get(t, path, mut r) else { return }
+    let .Some(j) = res3_json_reply(reply, mut r) else { return }
+    let events = match j { .Arr(xs) => xs, _ => [] }
+    if out == "json" {
+        let norm: Vec<J> = []
+        for e in events { norm.push(res3_norm_event(e.clone())) }
+        res3_emit_value(.Arr(norm), jq, mut r)
+        return
+    }
+    if all {
+        res3_user_events_print_all(t, reply, events, page, mut r)
+        return
+    }
+    let .Some(preply) = res3_get(t, proj_path, mut r) else { return }
+    let .Some(proj) = res3_json_reply(preply, mut r) else { return }
+    let pid = res3_j_int(proj, "id")
+    let pname = j_str(proj, "name_with_namespace")
+    for e in events {
+        if res3_j_int(e, "project_id") == pid {
+            res3_print_event(e, pname.clone(), mut r)
+        }
+    }
+    let _ = full
+}
+
+pub fn run_user(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    res3_do_user(words, cfg, mut r)
+    r.clone()
+}
+
+fn res3_do_user(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 || words[0] == "-h" || words[0] == "--help" {
+        r.write(RES3_USER_HELP)
+    } else {
+        let sub = words[0].clone()
+        let args: Vec<str> = []
+        for i in 1..words.len() { args.push(words[i].clone()) }
+        if sub == "events" {
+            res3_user_events(args, cfg, mut r)
+        } else {
+            r.fail("unknown command \"$sub\" for \"glab user\"")
+        }
+    }
+}
+

@@ -1,0 +1,616 @@
+/// incident commands.
+namespace blab
+
+// ---------- incident ----------
+
+const RES3_INCIDENT_HELP: str = "Work with GitLab incidents.\n\nUSAGE\n  glab incident [command] [flags]\n\nEXAMPLES\n  glab incident list\n\nCOMMANDS\n  close [<id> | <url>] [--flags]   Close an incident.\n  list [--flags]                   List project incidents.\n  note <incident-id> [--flags]     Comment on an incident in GitLab.\n  reopen [<id> | <url>] [--flags]  Reopen a resolved incident.\n  subscribe <id> [--flags]         Subscribe to an incident.\n  unsubscribe <id> [--flags]       Unsubscribe from an incident.\n  view <id> [--flags]              Display the title, body, and other information about an incident.\n\nFLAGS\n  -h --help  Show help for this command.\n  -R --repo  Select another repository.\n"
+
+const RES3_INCIDENT_LIST_HELP: str = "List project incidents.\n\nUSAGE\n  glab incident list [flags]\n\nFLAGS\n  -A --all            Get all incidents.\n  -a --assignee       Filter incident by assignee <username>, @me, @none (unassigned), or @any (assigned).\n  --author            Filter incident by author <username>.\n  -c --closed         Get only closed incidents.\n  -C --confidential   Filter by confidential incidents.\n  --created-after     Filter incidents created after a certain date.\n  --created-before    Filter incidents created before a certain date.\n  -e --epic           List issues belonging to a given epic (requires --group, no pagination support).\n  -g --group          Select a group or subgroup. Ignored if a repo argument is set.\n  -h --help           Show help for this command.\n  --in                Search in: title, description. (title,description)\n  --jq                Filter JSON output with a jq expression.\n  -l --label          Filter incident by label <name>.\n  -m --milestone      Filter incident by milestone <title>.\n  --not-assignee      Filter incident by not being assigned to <username>.\n  --not-author        Filter incident by not being by author(s) <username>.\n  --not-label         Filter incident by lack of label <name>.\n  --order             Order incident by <field>. (created_at)\n  -O --output         Options: 'text' or 'json'. (text)\n  -F --output-format  Options: 'details', 'ids', 'urls'. (details)\n  -p --page           Page number. (1)\n  -P --per-page       Number of items to list per page. (30)\n  -R --repo           Select another repository.\n  --search            Search <string> in the fields defined by '--in'.\n  -s --sort           Sort direction for --order field: asc or desc. (desc)\n  --updated-after     Filter incidents updated after a certain date.\n  --updated-before    Filter incidents updated before a certain date.\n"
+
+const RES3_INCIDENT_VIEW_HELP: str = "Display the title, body, and other information about an incident.\n\nUSAGE\n  glab incident view <id> [flags]\n\nFLAGS\n  -c --comments     Show incident comments and activities.\n  -h --help         Show help for this command.\n  --jq              Filter JSON output with a jq expression.\n  -F --output       Format output as: text, json. (text)\n  -p --page         Page number. (1)\n  -P --per-page     Number of items to list per page. (20)\n  -R --repo         Select another repository.\n  -s --system-logs  Show system activities and logs.\n  -w --web          Open incident in a browser.\n"
+
+fn res3_parse_issue_url(arg: str) -> Option<(str, str, u64)> {
+    let sch = arg.find("://") ?? return .None
+    let rest = arg[sch + 3..arg.len()].clone()
+    let slash = rest.find("/") ?? return .None
+    let host = rest[0..slash].clone()
+    let pathpart = rest[slash + 1..rest.len()].clone()
+    let dash = pathpart.find("/-/") ?? return .None
+    let repo_enc = pathpart[0..dash].clone()
+    let tail = pathpart[dash + 3..pathpart.len()].clone()
+    let last = tail.rfind("/") ?? tail.len()
+    let seg = if last < tail.len() { tail[last + 1..tail.len()].clone() } else { tail.clone() }
+    let .Some(iid) = parse_u64(seg) else { return .None }
+    .Some((host, pct_decode(repo_enc), iid))
+}
+
+fn res3_issue_target(cfg: Config, repo_flag: str, arg_in: str, mut r: CmdResult) -> Option<(Target, str, str, u64)> needs { std.sys.Env, std.sys.Fs } {
+    let arg = arg_in.trim().clone()
+    if arg.starts_with("http://") || arg.starts_with("https://") {
+        let .Some((host, full, iid)) = res3_parse_issue_url(arg.clone()) else {
+            r.fail("invalid issue format: \"$arg\"")
+            return .None
+        }
+        let t = target_for(cfg, "", host)
+        let pp = "projects/${pct_encode(full.clone())}"
+        return .Some((t, pp, full, iid))
+    }
+    let .Some((t, pp, full)) = res3_proj(cfg, repo_flag, mut r) else { return .None }
+    let body = if arg.starts_with("#") { arg[1..arg.len()].clone() } else { arg.clone() }
+    let .Some(iid) = parse_u64(body) else {
+        r.fail("invalid issue format: \"$arg\"")
+        return .None
+    }
+    .Some((t, pp, full, iid))
+}
+
+fn res3_issue_fetch(t: Target, proj_path: str, iid: u64, mut r: CmdResult) -> Option<J> needs { http.Client } {
+    let .Some(reply) = res3_get(t, "$proj_path/issues/$iid", mut r) else { return .None }
+    res3_json_reply(reply, mut r)
+}
+
+fn res3_incident_check(j: J, subcmd: str, to_stderr: bool, mut r: CmdResult) -> bool {
+    let it = j_str(j, "issue_type")
+    if it == "incident" { return true }
+    let msg = "Incident not found, but an issue with the provided ID exists. Run `glab issue $subcmd <id>` to $subcmd."
+    if to_stderr { r.errln(msg) } else { r.writeln(msg) }
+    false
+}
+
+fn res3_incident_list_specs() -> Vec<FlagSpec> {
+    let specs: Vec<FlagSpec> = []
+    specs.push(sw("all", 'A'))
+    specs.push(val("assignee", 'a'))
+    specs.push(val("author", 0))
+    specs.push(sw("closed", 'c'))
+    specs.push(sw("confidential", 'C'))
+    specs.push(val("created-after", 0))
+    specs.push(val("created-before", 0))
+    specs.push(val("epic", 'e'))
+    specs.push(val("group", 'g'))
+    specs.push(val("in", 0))
+    specs.push(val("jq", 0))
+    specs.push(val("label", 'l'))
+    specs.push(val("milestone", 'm'))
+    specs.push(val("not-assignee", 0))
+    specs.push(val("not-author", 0))
+    specs.push(val("not-label", 0))
+    specs.push(val("order", 0))
+    specs.push(val("output", 'O'))
+    specs.push(val("output-format", 'F'))
+    specs.push(val("page", 'p'))
+    specs.push(val("per-page", 'P'))
+    specs.push(val("repo", 'R'))
+    specs.push(val("search", 0))
+    specs.push(val("sort", 's'))
+    specs.push(val("updated-after", 0))
+    specs.push(val("updated-before", 0))
+    specs
+}
+
+fn res3_incident_out_mode(p: Parsed, mut r: CmdResult) -> Option<(str, str, str)> {
+    if p.has("output") && p.has("output-format") {
+        r.fail("if any flags in the group [output output-format] are set none of the others can be")
+        return .None
+    }
+    let .Some((out, jq)) = res3_json_flag_check(p, mut r) else { return .None }
+    let ofmt = p.value("output-format", "details")
+    if ofmt != "details" && ofmt != "ids" && ofmt != "urls" {
+        r.fail("invalid argument \"$ofmt\" for \"--output-format\" flag: must be one of details, ids, urls")
+        return .None
+    }
+    .Some((out, jq, ofmt))
+}
+
+fn res3_incident_check_people(p: Parsed, mut r: CmdResult) -> bool {
+    let author = p.value("author", "")
+    let not_author = p.value("not-author", "")
+    let assignee = p.value("assignee", "")
+    let not_assignee = p.value("not-assignee", "")
+    if author != "" && not_author != "" {
+        r.fail("flags --author and --not-author are mutually exclusive")
+        return false
+    }
+    if assignee != "" && not_assignee != "" {
+        r.fail("flags --assignee and --not-assignee are mutually exclusive")
+        return false
+    }
+    true
+}
+
+fn res3_incident_resolve_epic(p: Parsed, cfg: Config, repo_flag: str, group_in: str, page: u64, mut r: CmdResult) -> Option<(str, i64)> needs { std.sys.Env, std.sys.Fs } {
+    let mut_group = group_in.clone()
+    if !p.has("epic") { return .Some((mut_group, 0)) }
+    let epic_raw = p.value("epic", "")
+    let .Some(ev) = parse_i64(epic_raw.clone()) else {
+        r.fail("invalid argument \"$epic_raw\" for \"--epic\" flag")
+        return .None
+    }
+    if ev != 0 {
+        if mut_group == "" {
+            let maybe_repo = resolve_repo(cfg, repo_flag.clone())
+            if maybe_repo is .Some(_) {
+                let .Some(rr) = maybe_repo else { return .None }
+                mut_group = rr.group.clone()
+            }
+        }
+        if mut_group == "" {
+            r.fail("flag --epic requires flag --group")
+            return .None
+        }
+        if page > 1 {
+            r.fail("--epic does not support the --page flag")
+            return .None
+        }
+    }
+    .Some((mut_group, ev))
+}
+
+fn res3_incident_list_scope(cfg: Config, repo_flag: str, group: str, mut r: CmdResult) -> Option<(Target, str, str, bool)> needs { std.sys.Env, std.sys.Fs } {
+    let group_mode = group != ""
+    let t = target_for(cfg, repo_flag.clone(), "")
+    let proj_path = ""
+    let scope_name = ""
+    if !group_mode {
+        let .Some((_t, pp, fl)) = res3_proj(cfg, repo_flag, mut r) else { return .None }
+        proj_path = pp
+        scope_name = fl
+    } else {
+        scope_name = group.clone()
+    }
+    .Some((t, proj_path, scope_name, group_mode))
+}
+
+fn res3_incident_base_query(p: Parsed, state: str, page: u64, per_page: u64) -> Vec<(str, str)> {
+    let q: Vec<(str, str)> = []
+    q.push(("state", state.clone()))
+    q.push(("issue_type", "incident".clone()))
+    q.push(("in", p.value("in", "title,description")))
+    q.push(("order_by", p.value("order", "created_at")))
+    q.push(("sort", p.value("sort", "desc")))
+    q.push(("page", "$page"))
+    q.push(("per_page", "$per_page"))
+    q
+}
+
+fn res3_incident_add_assignee(q_in: Vec<(str, str)>, p: Parsed, t: Target, mut r: CmdResult) -> Option<Vec<(str, str)>> needs { http.Client } {
+    let q = q_in.clone()
+    let mut_assignee = p.value("assignee", "")
+    if mut_assignee == "" && p.bool_of("mine") { mut_assignee = "@me".clone() }
+    if mut_assignee != "" {
+        if mut_assignee == "@none" { q.push(("assignee_id", "None".clone())) }
+        else if mut_assignee == "@any" { q.push(("assignee_id", "Any".clone())) }
+        else if mut_assignee == "@me" {
+            let .Some(uid) = res3_me_id(t, mut r) else { return .None }
+            q.push(("assignee_id", uid))
+        } else {
+            let .Some(uid) = res3_user_id_by_name(t, mut_assignee, mut r) else { return .None }
+            q.push(("assignee_id", uid))
+        }
+    }
+    .Some(q)
+}
+
+fn res3_incident_add_not_assignee(q_in: Vec<(str, str)>, p: Parsed, t: Target, mut r: CmdResult) -> Option<Vec<(str, str)>> needs { http.Client } {
+    let q = q_in.clone()
+    let not_assignee = p.value("not-assignee", "")
+    if not_assignee != "" {
+        let .Some(uid) = res3_user_id_by_name(t, not_assignee, mut r) else { return .None }
+        q.push(("not[assignee_id]", uid))
+    }
+    .Some(q)
+}
+
+fn res3_incident_add_author(q_in: Vec<(str, str)>, p: Parsed, t: Target, mut r: CmdResult) -> Option<Vec<(str, str)>> needs { http.Client } {
+    let q = q_in.clone()
+    let author = p.value("author", "")
+    if author != "" {
+        if author == "@me" {
+            let .Some(uid) = res3_me_id(t, mut r) else { return .None }
+            q.push(("author_id", uid))
+        } else {
+            let .Some(uid) = res3_user_id_by_name(t, author, mut r) else { return .None }
+            q.push(("author_id", uid))
+        }
+    }
+    .Some(q)
+}
+
+fn res3_incident_add_not_author(q_in: Vec<(str, str)>, p: Parsed, t: Target, mut r: CmdResult) -> Option<Vec<(str, str)>> needs { http.Client } {
+    let q = q_in.clone()
+    let not_author = p.value("not-author", "")
+    if not_author != "" {
+        let .Some(uid) = res3_user_id_by_name(t, not_author, mut r) else { return .None }
+        q.push(("not[author_id]", uid))
+    }
+    .Some(q)
+}
+
+fn res3_incident_add_filters(q_in: Vec<(str, str)>, p: Parsed) -> Vec<(str, str)> {
+    let q = q_in.clone()
+    let labels = p.sliced("label")
+    if labels.len() > 0 { q.push(("labels", std.text.join(labels, ","))) }
+    let notlabels = p.sliced("not-label")
+    if notlabels.len() > 0 { q.push(("not[labels]", std.text.join(notlabels, ","))) }
+    let milestone = p.value("milestone", "")
+    if milestone != "" { q.push(("milestone", milestone)) }
+    let search = p.value("search", "")
+    if search != "" { q.push(("search", search)) }
+    if p.bool_of("confidential") { q.push(("confidential", "true".clone())) }
+    let ca = p.value("created-after", "")
+    if ca != "" { q.push(("created_after", res3_date_param(ca))) }
+    let cb = p.value("created-before", "")
+    if cb != "" { q.push(("created_before", res3_date_param(cb))) }
+    let ua = p.value("updated-after", "")
+    if ua != "" { q.push(("updated_after", res3_date_param(ua))) }
+    let ub = p.value("updated-before", "")
+    if ub != "" { q.push(("updated_before", res3_date_param(ub))) }
+    q
+}
+
+fn res3_incident_list_path(q: Vec<(str, str)>, epic: i64, group: str, group_mode: bool, proj_path: str) -> str {
+    if epic != 0 {
+        res3_with_query("groups/${pct_encode(group)}/epics/$epic/issues", q)
+    } else if group_mode {
+        res3_with_query("groups/${pct_encode(group)}/issues", q)
+    } else {
+        res3_with_query("$proj_path/issues", q)
+    }
+}
+
+fn res3_incident_list_special(issues: Vec<J>, out: str, ofmt: str, jq: str, mut r: CmdResult) -> bool {
+    if out == "json" {
+        let norm: Vec<J> = []
+        for it in issues { norm.push(res3_norm_issue(it.clone())) }
+        res3_emit_value(.Arr(norm), jq, mut r)
+        return true
+    }
+    if ofmt == "ids" {
+        for it in issues { r.writeln(res3_j_num_text(it, "iid")) }
+        return true
+    }
+    if ofmt == "urls" {
+        for it in issues { r.writeln(j_str(it, "web_url")) }
+        return true
+    }
+    false
+}
+
+fn res3_incident_list_text(reply: Reply, issues: Vec<J>, qualifier: str, scope_name: str, page: u64, mut r: CmdResult) needs { std.sys.Fs } {
+    let total = res3_total_header(reply)
+    let name_base = if qualifier == "" { "incident".clone() } else { "$qualifier incident" }
+    let count = issues.len()
+    let plural_name = if total != 0 { res3_plural(total, name_base.clone()) } else { res3_plural(count, name_base.clone()) }
+    let title = if total != 0 {
+        "Showing $count of $total $plural_name in $scope_name that match your search. (Page $page)"
+    } else if count > 0 {
+        "Showing $count $plural_name in $scope_name that match your search. (Page $page)"
+    } else {
+        "No $plural_name match your search in $scope_name."
+    }
+    r.writeln(title)
+    r.writeln("")
+    if count > 0 {
+        r.writeln("ID\tTitle\tLabels\tCreated at")
+        for it in issues {
+            let iid = res3_j_num_text(it, "iid")
+            let ttl = j_str(it, "title")
+            let labs = res3_j_labels(it, "labels")
+            let lab_disp = if labs != "" { "($labs)" } else { "".clone() }
+            let created = res3_time_ago(j_str(it, "created_at"))
+            r.writeln("#$iid\t$ttl\t$lab_disp\t$created")
+        }
+    }
+    r.writeln("")
+}
+
+fn res3_incident_arg_target(p: Parsed, cfg: Config, mut r: CmdResult) -> Option<(Target, str, u64)> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(arg) = res3_aux_one_arg(p, mut r) else { return .None }
+    let .Some((t, proj_path, _full, iid)) = res3_issue_target(cfg, p.value("repo", ""), arg, mut r) else { return .None }
+    .Some((t, proj_path, iid))
+}
+
+fn res3_incident_issue_notes(t: Target, proj_path: str, iid: u64, p: Parsed, mut r: CmdResult) -> Option<Vec<J>> needs { http.Client } {
+    let .Some((page, per_page)) = res3_aux_page_pair(p, "1", "20", mut r) else { return .None }
+    let nq: Vec<(str, str)> = []
+    nq.push(("page", "$page"))
+    nq.push(("per_page", "$per_page"))
+    nq.push(("sort", "asc".clone()))
+    let np = res3_with_query("$proj_path/issues/$iid/notes", nq)
+    let .Some(nreply) = res3_get(t, np, mut r) else { return .None }
+    let .Some(nj) = res3_json_reply(nreply, mut r) else { return .None }
+    .Some(match nj { .Arr(xs) => xs, _ => [] })
+}
+
+fn res3_incident_view_emit_json(issue: J, notes: Vec<J>, show_comments: bool, jq: str, mut r: CmdResult) {
+    let nissue = res3_norm_issue(issue)
+    if !show_comments {
+        res3_emit_value(nissue, jq, mut r)
+        return
+    }
+    let merged: Vec<Pair> = []
+    match nissue {
+        .Obj(ps) => {
+            for pair in ps { merged.push(Pair { key: pair.key.clone(), val: pair.val.clone() }) }
+        },
+        _ => (),
+    }
+    let nnotes: Vec<J> = []
+    for nn in notes { nnotes.push(res3_norm_note(nn.clone())) }
+    merged.push(Pair { key: "Notes".clone(), val: .Arr(nnotes) })
+    res3_emit_value(.Obj(merged), jq, mut r)
+}
+
+fn res3_incident_append_comments(mut b: std.bytes.Bytes, issue: J, notes: Vec<J>, show_sys: bool) {
+    b.push_str("\n--\ncomments/notes:\n\n")
+    let count: u64 = 0
+    for note in notes {
+        let is_sys = j_bool(note, "system")
+        if is_sys && !show_sys { continue }
+        count += 1
+        let a = res3_j_nested_text(note, "author", "username")
+        let body = j_str(note, "body")
+        let created = res3_go_time_text(j_str(note, "created_at"))
+        if is_sys {
+            b.push_str("$a $body $created\n\n")
+        } else {
+            b.push_str("$a commented $created\n$body\n\n")
+        }
+    }
+    if count == 0 {
+        let it = j_str(issue, "issue_type")
+        b.push_str("There are no comments on this $it.\n")
+    }
+}
+
+fn res3_incident_view_text(issue: J, notes: Vec<J>, show_comments: bool, show_sys: bool, mut r: CmdResult) {
+    let b = std.bytes.Bytes.new()
+    let ititle = j_str(issue, "title")
+    let iauthor = res3_j_nested_text(issue, "author", "username")
+    let ilabels = res3_j_labels(issue, "labels")
+    let icomments = res3_j_num_text(issue, "user_notes_count")
+    b.push_str("title:\t$ititle\n")
+    let st = j_str(issue, "state")
+    let st_disp = if st == "opened" { "open".clone() } else { st.clone() }
+    b.push_str("state:\t$st_disp\n")
+    b.push_str("author:\t$iauthor\n")
+    b.push_str("labels:\t$ilabels\n")
+    b.push_str("comments:\t$icomments\n")
+    let anames: Vec<str> = []
+    for a in j_arr(issue, "assignees") {
+        let u = j_str(a, "username")
+        if u != "" { anames.push(u) }
+    }
+    let ajoined = std.text.join(anames, ", ")
+    b.push_str("assignees:\t$ajoined\n")
+    let ms = j_get(issue, "milestone")
+    if !(ms is .Null) {
+        let mt = j_str(ms, "title")
+        if mt != "" { b.push_str("milestone:\t$mt\n") }
+    }
+    let ts = j_get(issue, "time_stats")
+    if !(ts is .Null) {
+        let he = j_str(ts, "human_time_estimate")
+        if he != "" { b.push_str("time_estimate:\t$he\n") }
+        let ht = j_str(ts, "human_total_time_spent")
+        if ht != "" { b.push_str("time_spent:\t$ht\n") }
+    }
+    b.push_str("--\n")
+    b.push_str(j_str(issue, "description"))
+    b.push_str("\n")
+    if show_comments {
+        res3_incident_append_comments(mut b, issue, notes, show_sys)
+    }
+    r.write(b.to_str() ?? "")
+}
+
+fn res3_incident_list(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res3_incident_list_specs()
+    let p = match res3_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(RES3_INCIDENT_LIST_HELP)
+        return
+    }
+    let .Some((out, jq, ofmt)) = res3_incident_out_mode(p, mut r) else { return }
+    if !res3_incident_check_people(p, mut r) { return }
+    let state = if p.bool_of("all") { "all".clone() } else if p.bool_of("closed") { "closed".clone() } else { "opened".clone() }
+    let qualifier = if p.bool_of("all") { "".clone() } else if p.bool_of("closed") { "closed".clone() } else { "open".clone() }
+    let .Some((page, per_page)) = res3_aux_page_pair(p, "1", "30", mut r) else { return }
+    let repo_flag = p.value("repo", "")
+    let group_raw = p.value("group", "")
+    let group_in = if repo_flag != "" { "".clone() } else { group_raw }
+    let .Some((group, epic)) = res3_incident_resolve_epic(p, cfg, repo_flag.clone(), group_in, page, mut r) else { return }
+    let .Some((t, proj_path, scope_name, group_mode)) = res3_incident_list_scope(cfg, repo_flag, group.clone(), mut r) else { return }
+    let q = res3_incident_base_query(p, state, page, per_page)
+    let .Some(q) = res3_incident_add_assignee(q, p, t, mut r) else { return }
+    let .Some(q) = res3_incident_add_not_assignee(q, p, t, mut r) else { return }
+    let .Some(q) = res3_incident_add_author(q, p, t, mut r) else { return }
+    let .Some(q) = res3_incident_add_not_author(q, p, t, mut r) else { return }
+    let q = res3_incident_add_filters(q, p)
+    let path = res3_incident_list_path(q, epic, group.clone(), group_mode, proj_path)
+    let .Some(reply) = res3_get(t, path, mut r) else { return }
+    let .Some(j) = res3_json_reply(reply, mut r) else { return }
+    let issues = match j { .Arr(xs) => xs.clone(), _ => [] }
+    if out == "json" || ofmt != "details" {
+        res3_incident_list_special(issues.clone(), out, ofmt, jq, mut r)
+        return
+    }
+    res3_incident_list_text(reply, issues, qualifier, scope_name, page, mut r)
+}
+
+fn res3_incident_view(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(sw("comments", 'c'))
+    specs.push(sw("system-logs", 's'))
+    specs.push(sw("web", 'w'))
+    specs = res3_aux_append_page_io(specs)
+    let p = match res3_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(RES3_INCIDENT_VIEW_HELP)
+        return
+    }
+    let .Some((out, jq)) = res3_json_flag_check(p, mut r) else { return }
+    let .Some((t, proj_path, iid)) = res3_incident_arg_target(p, cfg, mut r) else { return }
+    let .Some(reply) = res3_get(t, "$proj_path/issues/$iid", mut r) else { return }
+    let .Some(issue) = res3_json_reply(reply, mut r) else { return }
+    if !res3_incident_check(issue, "view", true, mut r) { return }
+    if p.bool_of("web") {
+        r.errln("Opening ${res3_j_text_url(issue)} in your browser.")
+        return
+    }
+    let show_comments = p.bool_of("comments")
+    let show_sys = p.bool_of("system-logs")
+    let mut_notes: Vec<J> = []
+    if show_comments {
+        let .Some(notes) = res3_incident_issue_notes(t, proj_path, iid, p, mut r) else { return }
+        mut_notes = notes
+    }
+    if out == "json" {
+        res3_incident_view_emit_json(issue, mut_notes, show_comments, jq, mut r)
+        return
+    }
+    res3_incident_view_text(issue, mut_notes, show_comments, show_sys, mut r)
+}
+
+fn res3_j_text_url(v: J) -> str {
+    j_str(v, "web_url")
+}
+
+fn res3_incident_state_change(args: [str], cfg: Config, close_it: bool, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("repo", 'R'))
+    let p = match res3_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    let help = if close_it { "Close an incident.\n\nUSAGE\n  glab incident close [<id> | <url>] [flags]\n\nFLAGS\n  -h --help  Show help for this command.\n  -R --repo  Select another repository.\n" }
+        else { "Reopen a resolved incident.\n\nUSAGE\n  glab incident reopen [<id> | <url>] [flags]\n\nFLAGS\n  -h --help  Show help for this command.\n  -R --repo  Select another repository.\n" }
+    if p.help() {
+        r.write(help)
+        return
+    }
+    let subcmd = if close_it { "close".clone() } else { "reopen".clone() }
+    let .Some((t, proj_path, iid)) = res3_incident_arg_target(p, cfg, mut r) else { return }
+    let .Some(issue) = res3_issue_fetch(t, proj_path.clone(), iid, mut r) else { return }
+    if !res3_incident_check(issue, subcmd, false, mut r) { return }
+    let bp: Vec<(str, J)> = []
+    if close_it {
+        r.writeln("- Resolving incident...")
+        bp.push(("state_event", .Str("close".clone())))
+    } else {
+        r.writeln("- Reopening incident...")
+        bp.push(("state_event", .Str("reopen".clone())))
+    }
+    let .Some(reply) = res3_put(t, "$proj_path/issues/$iid", pairs_json(bp), mut r) else { return }
+    let updated = match reply_json(reply) { .Some(x) => x, .None => issue }
+    if close_it {
+        r.writeln("✓ Resolved incident #$iid")
+    } else {
+        r.writeln("✓ Reopened incident #$iid.")
+    }
+    let url = j_str(updated, "web_url")
+    if url != "" { r.writeln(url) }
+}
+
+fn res3_incident_subscribe(args: [str], cfg: Config, sub_it: bool, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("repo", 'R'))
+    let p = match res3_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        if sub_it {
+            r.write("Subscribe to an incident.\n\nUSAGE\n  glab incident subscribe <id> [flags]\n\nFLAGS\n  -h --help  Show help for this command.\n  -R --repo  Select another repository.\n")
+        } else {
+            r.write("Unsubscribe from an incident.\n\nUSAGE\n  glab incident unsubscribe <id> [flags]\n\nFLAGS\n  -h --help  Show help for this command.\n  -R --repo  Select another repository.\n")
+        }
+        return
+    }
+    let subcmd = if sub_it { "subscribe".clone() } else { "unsubscribe".clone() }
+    let .Some((t, proj_path, iid)) = res3_incident_arg_target(p, cfg, mut r) else { return }
+    let .Some(issue) = res3_issue_fetch(t, proj_path.clone(), iid, mut r) else { return }
+    if !res3_incident_check(issue, subcmd.clone(), false, mut r) { return }
+    let verb = if sub_it { "subscribe".clone() } else { "unsubscribe".clone() }
+    let reply = try { api_call(t, "POST", "$proj_path/issues/$iid/$verb", Body.None, [])? } catch { NetErr { message } => { r.fail(message); return } }
+    if reply.status == 304 {
+        if sub_it {
+            r.writeln("x You are already subscribed to this incident.")
+        } else {
+            r.writeln("x You are not subscribed to this incident.")
+        }
+        r.writeln("")
+        return
+    }
+    if !status_ok(reply) {
+        r.fail(reply_error(reply))
+        return
+    }
+    let updated = match reply_json(reply) { .Some(x) => x, .None => issue }
+    if sub_it {
+        r.writeln("✓ Subscribed")
+    } else {
+        r.writeln("✓ Unsubscribed")
+    }
+    let url = j_str(updated, "web_url")
+    if url != "" { r.writeln(url) }
+}
+
+fn res3_incident_note(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("message", 'm'))
+    specs.push(sw("internal", 0))
+    specs.push(val("attach", 0))
+    specs.push(val("repo", 'R'))
+    let p = match res3_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write("Comment on an incident in GitLab.\n\nUSAGE\n  glab incident note <incident-id> [flags]\n\nFLAGS\n  --attach     (Experimental) Upload a file and reference it at the end of the comment.\n  -h --help    Show help for this command.\n  --internal   Create the note as an internal note, visible only to project members.\n  -m --message Message text.\n  -R --repo    Select another repository.\n")
+        return
+    }
+    let .Some((t, proj_path, iid)) = res3_incident_arg_target(p, cfg, mut r) else { return }
+    let .Some(issue) = res3_issue_fetch(t, proj_path.clone(), iid, mut r) else { return }
+    if !res3_incident_check(issue, "comment".clone(), false, mut r) { return }
+    let mut_body = p.value("message", "")
+    if mut_body.trim().clone() == "" {
+        mut_body = res3_stdin_text()
+    }
+    if mut_body.trim().clone() == "" {
+        r.fail("aborted: note is empty")
+        return
+    }
+    let np: Vec<(str, J)> = []
+    np.push(("body", .Str(mut_body.trim().clone())))
+    if p.bool_of("internal") { np.push(("internal", .Bool(true))) }
+    let .Some(reply) = res3_post(t, "$proj_path/issues/$iid/notes", pairs_json(np), mut r) else { return }
+    let .Some(note) = res3_json_reply(reply, mut r) else { return }
+    let nid = res3_j_num_text(note, "id")
+    let web = j_str(issue, "web_url")
+    r.writeln("$web#note_$nid")
+}
+
+pub fn run_incident(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    res3_do_incident(words, cfg, mut r)
+    r.clone()
+}
+
+fn res3_do_incident(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 || words[0] == "-h" || words[0] == "--help" {
+        r.write(RES3_INCIDENT_HELP)
+    } else {
+        let sub = words[0].clone()
+        let args: Vec<str> = []
+        for i in 1..words.len() { args.push(words[i].clone()) }
+        if sub == "list" || sub == "ls" {
+            res3_incident_list(args, cfg, mut r)
+        } else if sub == "view" || sub == "show" {
+            res3_incident_view(args, cfg, mut r)
+        } else if sub == "close" || sub == "resolve" {
+            res3_incident_state_change(args, cfg, true, mut r)
+        } else if sub == "reopen" || sub == "open" {
+            res3_incident_state_change(args, cfg, false, mut r)
+        } else if sub == "subscribe" || sub == "sub" {
+            res3_incident_subscribe(args, cfg, true, mut r)
+        } else if sub == "unsubscribe" || sub == "unsub" {
+            res3_incident_subscribe(args, cfg, false, mut r)
+        } else if sub == "note" || sub == "comment" {
+            res3_incident_note(args, cfg, mut r)
+        } else {
+            r.fail("unknown command \"$sub\" for \"glab incident\"")
+        }
+    }
+}
+

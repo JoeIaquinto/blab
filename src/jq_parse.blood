@@ -71,33 +71,54 @@ fn Lexer.next(mut x: Lexer, src: str) fails { NotCovered } {
     let from = x.at
     let c = d[from]
     if c == '#' { fail NotCovered {} }
-    if word_start(c) {
-        let i = from
-        while i < d.len() && word_part(d[i]) { i += 1 }
-        if i + 1 < d.len() && d[i] == ':' && d[i + 1] == ':' { fail NotCovered {} }
-        x.take(src, .Word, from, i)
-        return
-    }
-    if (c == '$' || c == '@' || c == '.') && from + 1 < d.len() && word_start(d[from + 1]) {
-        let i = from + 1
-        while i < d.len() && word_part(d[i]) { i += 1 }
-        x.take(src, if c == '$' { K.Var } else if c == '@' { K.Format } else { K.Field }, from + 1, i)
-        return
-    }
-    if (c >= '0' && c <= '9') || (c == '.' && from + 1 < d.len() && d[from + 1] >= '0' && d[from + 1] <= '9') {
-        let i = from
-        while i < d.len() && (d[i] >= '0' && d[i] <= '9' || d[i] == '.') { i += 1 }
-        // Exponents and names glued to a number are rare; leave them.
-        if i < d.len() && word_part(d[i]) { fail NotCovered {} }
-        x.take(src, .Num, from, i)
-        return
-    }
+    if x.scan_word(src, from)? { return }
+    if x.scan_sigil(src, from) { return }
+    if x.scan_number(src, from)? { return }
     if c == '"' {
         x.kind = .Quote
         x.text = ""
         x.at = from + 1
         return
     }
+    if x.scan_operator(src, from)? { return }
+    fail NotCovered {}
+}
+
+fn Lexer.scan_word(mut x: Lexer, src: str, from: u64) -> bool fails { NotCovered } {
+    let d: [u8] = src
+    if !word_start(d[from]) { return false }
+    let i = from
+    while i < d.len() && word_part(d[i]) { i += 1 }
+    if i + 1 < d.len() && d[i] == ':' && d[i + 1] == ':' { fail NotCovered {} }
+    x.take(src, .Word, from, i)
+    true
+}
+
+fn Lexer.scan_sigil(mut x: Lexer, src: str, from: u64) -> bool {
+    let d: [u8] = src
+    let c = d[from]
+    if !((c == '$' || c == '@' || c == '.') && from + 1 < d.len() && word_start(d[from + 1])) { return false }
+    let i = from + 1
+    while i < d.len() && word_part(d[i]) { i += 1 }
+    x.take(src, if c == '$' { K.Var } else if c == '@' { K.Format } else { K.Field }, from + 1, i)
+    true
+}
+
+fn Lexer.scan_number(mut x: Lexer, src: str, from: u64) -> bool fails { NotCovered } {
+    let d: [u8] = src
+    let c = d[from]
+    let digit_after_dot = c == '.' && from + 1 < d.len() && d[from + 1] >= '0' && d[from + 1] <= '9'
+    if !((c >= '0' && c <= '9') || digit_after_dot) { return false }
+    let i = from
+    while i < d.len() && (d[i] >= '0' && d[i] <= '9' || d[i] == '.') { i += 1 }
+    // Exponents and names glued to a number are rare; leave them.
+    if i < d.len() && word_part(d[i]) { fail NotCovered {} }
+    x.take(src, .Num, from, i)
+    true
+}
+
+fn Lexer.scan_operator(mut x: Lexer, src: str, from: u64) -> bool fails { NotCovered } {
+    let d: [u8] = src
     let two: view str = if from + 2 <= d.len() && src.is_char_boundary(from + 2) { src[from..from + 2] } else { "" }
     if from + 3 <= d.len() && src.is_char_boundary(from + 3) {
         let three: view str = src[from..from + 3]
@@ -105,14 +126,15 @@ fn Lexer.next(mut x: Lexer, src: str) fails { NotCovered } {
     }
     if two == "//" || two == "==" || two == "!=" || two == "<=" || two == ">=" || two == ".." {
         x.take(src, .Punct, from, from + 2)
-        return
+        return true
     }
     if two == "|=" || two == "+=" || two == "-=" || two == "*=" || two == "/=" || two == "%=" { fail NotCovered {} }
+    let c = d[from]
     if c == '.' || c == '|' || c == ',' || c == '(' || c == ')' || c == '[' || c == ']' || c == '{' || c == '}' || c == ':' || c == '?' || c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '<' || c == '>' || c == ';' {
         x.take(src, .Punct, from, from + 1)
-        return
+        return true
     }
-    fail NotCovered {}
+    false
 }
 
 fn Lexer.is(x: Lexer, p: str) -> bool { x.kind is .Punct && x.text == p }
@@ -270,22 +292,15 @@ fn Lexer.postfix(mut x: Lexer, src: str) -> E fails { NotCovered } {
             continue
         }
         if x.is("?") {
-            x.next(src)?
-            last = .Try { body: last, handler: .None }
-            if x.is("?") { fail NotCovered {} }
+            last = x.try_suffix(src, move last)?
             continue
         }
         if x.is(".") {
-            // `.a.[0]` and `.a."b"`
-            x.next(src)?
-            if x.kind is .Quote {
-                let k = x.quoted(src, "")?
+            if x.dot_key(src)? is .Some(k) {
                 base = join_pipe(base, last)
-                last = index_of(.Id, k)
-                if last is .Index { .. } { fail NotCovered {} }
+                last = k
                 continue
             }
-            if !x.is("[") { fail NotCovered {} }
         }
         if x.is("[") {
             let step = x.bracket(src, .Id)?
@@ -294,21 +309,46 @@ fn Lexer.postfix(mut x: Lexer, src: str) -> E fails { NotCovered } {
                 last = step
                 continue
             }
-            // The index reads the outer input, so it can't move into the pipe.
-            let of = join_pipe(base, last)
-            base = .Id
-            last = match move step {
-                .Index { of: _, at } => E.Index { of, at }
-                .Slice { of: _, from, to } => E.Slice { of, from, to }
-                _ => fail NotCovered {}
-            }
-            if x.is("?") { fail NotCovered {} }
+            let (b, l) = x.index_step(src, move base, move last, move step)?
+            base = b
+            last = l
             continue
         }
         break
     }
     x.depth -= 1
     join_pipe(base, last)
+}
+
+fn Lexer.try_suffix(mut x: Lexer, src: str, move body: E) -> E fails { NotCovered } {
+    x.next(src)?
+    if x.is("?") { fail NotCovered {} }
+    .Try { body, handler: .None }
+}
+
+/// `.a.[0]` and `.a."b"`: a dot before a quoted key, or before a bracket.
+fn Lexer.dot_key(mut x: Lexer, src: str) -> Option<E> fails { NotCovered } {
+    x.next(src)?
+    if x.kind is .Quote {
+        let k = x.quoted(src, "")?
+        let e = index_of(.Id, k)
+        if e is .Index { .. } { fail NotCovered {} }
+        return .Some(e)
+    }
+    if !x.is("[") { fail NotCovered {} }
+    .None
+}
+
+fn Lexer.index_step(mut x: Lexer, src: str, move base: E, move last: E, move step: E) -> (E, E) fails { NotCovered } {
+    // The index reads the outer input, so it can't move into the pipe.
+    let of = join_pipe(base, last)
+    let next = match move step {
+        .Index { of: _, at } => E.Index { of, at }
+        .Slice { of: _, from, to } => E.Slice { of, from, to }
+        _ => fail NotCovered {}
+    }
+    if x.is("?") { fail NotCovered {} }
+    (.Id, next)
 }
 
 /// A step whose index is written out, so its input doesn't matter.
@@ -384,29 +424,34 @@ fn Lexer.quoted(mut x: Lexer, src: str, how: str) -> E fails { NotCovered } {
             b.push_byte(c)
             continue
         }
-        if x.at >= d.len() { fail NotCovered {} }
-        let e = d[x.at]
-        x.at += 1
-        if e == 'n' { b.push_byte(10) } else if e == 't' { b.push_byte(9) } else if e == 'r' { b.push_byte(13) } else if e == '"' || e == '\\' || e == '/' { b.push_byte(e) } else if e == 'u' {
-            let .Some(u) = hex4(d, x.at) else { fail NotCovered {} }
-            if u >= 0xD800 && u <= 0xDFFF { fail NotCovered {} }
-            x.at += 4
-            push_scalar(mut b, u)
-        } else if e == '(' {
-            holes = true
-            if b.len() > 0 { parts.push(.Lit(.Str(b.to_str() ?? fail NotCovered {}))) }
-            b.clear()
-            x.next(src)?
-            let hole = x.pipe(src)?
-            // Stay on the `)`: what follows it is text again.
-            if !x.is(")") { fail NotCovered {} }
-            parts.push(.Pipe { l: hole, r: .Format(if how == "" { "text" } else { how.clone() }) })
-        } else { fail NotCovered {} }
+        if x.read_escape(src, d, mut b, mut parts, how)? { holes = true }
     }
     x.next(src)?
     if !holes { return .Lit(.Str(b.to_str() ?? fail NotCovered {})) }
     if b.len() > 0 { parts.push(.Lit(.Str(b.to_str() ?? fail NotCovered {}))) }
     .Text { how: how.clone(), parts }
+}
+
+fn Lexer.read_escape(mut x: Lexer, src: str, d: [u8], mut b: std.bytes.Bytes, mut parts: Vec<E>, how: str) -> bool fails { NotCovered } {
+    if x.at >= d.len() { fail NotCovered {} }
+    let e = d[x.at]
+    x.at += 1
+    if e == 'n' { b.push_byte(10) } else if e == 't' { b.push_byte(9) } else if e == 'r' { b.push_byte(13) } else if e == '"' || e == '\\' || e == '/' { b.push_byte(e) } else if e == 'u' {
+        let .Some(u) = hex4(d, x.at) else { fail NotCovered {} }
+        if u >= 0xD800 && u <= 0xDFFF { fail NotCovered {} }
+        x.at += 4
+        push_scalar(mut b, u)
+    } else if e == '(' {
+        if b.len() > 0 { parts.push(.Lit(.Str(b.to_str() ?? fail NotCovered {}))) }
+        b.clear()
+        x.next(src)?
+        let hole = x.pipe(src)?
+        // Stay on the `)`: what follows it is text again.
+        if !x.is(")") { fail NotCovered {} }
+        parts.push(.Pipe { l: hole, r: .Format(if how == "" { "text" } else { how.clone() }) })
+        return true
+    } else { fail NotCovered {} }
+    false
 }
 
 const FORMATS: [str; 9] = ["text", "json", "csv", "tsv", "html", "uri", "sh", "base64", "base64d"]
@@ -490,44 +535,7 @@ fn Lexer.object(mut x: Lexer, src: str) -> E fails { NotCovered } {
     let out: Vec<Entry> = []
     loop {
         if x.is("}") { break }
-        if x.kind is .Var {
-            let name = x.text.clone()
-            if !x.scope.contains(name) { fail NotCovered {} }
-            x.next(src)?
-            out.push(Entry { key: .Lit(.Str(name.clone())), val: .Var(name) })
-        } else {
-            let plain: Option<str> = .None
-            let key: E = if x.kind is .Word {
-                let name = x.text.clone()
-                x.next(src)?
-                plain = .Some(name.clone())
-                E.Lit(.Str(name))
-            } else if x.kind is .Quote {
-                let k = x.quoted(src, "")?
-                if k is .Lit(.Str(s)) { plain = .Some(s.clone()) } else if !x.is(":") { fail NotCovered {} }
-                k
-            } else if x.is("(") {
-                x.next(src)?
-                let k = x.pipe(src)?
-                x.want(src, ")")?
-                if !x.is(":") { fail NotCovered {} }
-                k
-            } else { fail NotCovered {} }
-            if x.is(":") {
-                x.next(src)?
-                // A value is terms joined by `|`; commas and operators need parentheses.
-                let val = x.postfix(src)?
-                while x.is("|") {
-                    x.next(src)?
-                    let r = x.postfix(src)?
-                    val = join_pipe(val, r)
-                }
-                out.push(Entry { key, val })
-            } else {
-                let .Some(name) = plain else { fail NotCovered {} }
-                out.push(Entry { key, val: .Field(name) })
-            }
-        }
+        out.push(x.object_entry(src)?)
         if x.is(",") {
             x.next(src)?
             if x.is("}") { fail NotCovered {} }
@@ -537,6 +545,55 @@ fn Lexer.object(mut x: Lexer, src: str) -> E fails { NotCovered } {
     }
     x.next(src)?
     .Object(out)
+}
+
+fn Lexer.object_entry(mut x: Lexer, src: str) -> Entry fails { NotCovered } {
+    if x.kind is .Var {
+        let name = x.text.clone()
+        if !x.scope.contains(name) { fail NotCovered {} }
+        x.next(src)?
+        return Entry { key: .Lit(.Str(name.clone())), val: .Var(name) }
+    }
+    let (key, plain) = x.object_key(src)?
+    if x.is(":") {
+        x.next(src)?
+        return Entry { key, val: x.object_value(src)? }
+    }
+    let .Some(name) = plain else { fail NotCovered {} }
+    Entry { key, val: .Field(name) }
+}
+
+fn Lexer.object_key(mut x: Lexer, src: str) -> (E, Option<str>) fails { NotCovered } {
+    if x.kind is .Word {
+        let name = x.text.clone()
+        x.next(src)?
+        return (.Lit(.Str(name.clone())), .Some(name))
+    }
+    if x.kind is .Quote {
+        let k = x.quoted(src, "")?
+        if k is .Lit(.Str(s)) { return (k, .Some(s.clone())) }
+        if !x.is(":") { fail NotCovered {} }
+        return (k, .None)
+    }
+    if x.is("(") {
+        x.next(src)?
+        let k = x.pipe(src)?
+        x.want(src, ")")?
+        if !x.is(":") { fail NotCovered {} }
+        return (k, .None)
+    }
+    fail NotCovered {}
+}
+
+/// A value is terms joined by `|`; commas and operators need parentheses.
+fn Lexer.object_value(mut x: Lexer, src: str) -> E fails { NotCovered } {
+    let val = x.postfix(src)?
+    while x.is("|") {
+        x.next(src)?
+        let r = x.postfix(src)?
+        val = join_pipe(val, r)
+    }
+    val
 }
 
 const KEYWORDS: [str; 12] = ["then", "elif", "else", "end", "as", "and", "or", "catch", "def", "label", "foreach", "break"]

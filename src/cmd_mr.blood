@@ -70,25 +70,32 @@ fn mr_emit_bytes(raw: [u8], filter: str, mut r: CmdResult) {
     }
 }
 
-fn mr_trim_ts(s: str) -> str {
-    if !s.ends_with("Z") { return s.clone() }
-    let dot = s.find(".") ?? s.len()
-    if dot >= s.len() || dot < 10 { return s.clone() }
-    let head = s[0..dot].clone()
-    let frac = s[dot + 1..s.len() - 1].clone()
-    let done = false
-    while !done && frac.len() > 0 {
-        if frac.byte(frac.len() - 1) == '0' {
-            frac = frac[0..frac.len() - 1].clone()
-        } else {
-            done = true
-        }
-    }
-    if frac.len() == 0 { "${head}Z" } else { "$head.${frac}Z" }
-}
+fn mr_trim_ts(s: str) -> str { norm_trim_ts(s) }
 
 fn mr_key_ts(k: str) -> bool {
     k.ends_with("_at") || k == "merge_after" || k == "expires_at"
+}
+
+fn mr_norm_field(p: Pair) -> Option<Pair> {
+    let k = p.key.clone()
+    let val = mr_norm_json(p.val)
+    if k == "locked" {
+        if val is .Bool(false) { return .None }
+    } else if k == "commands_changes" {
+        if val is .Obj(zs) {
+            if zs.len() == 0 { return .None }
+        }
+    } else if k == "merge_status" {
+        return .None
+    }
+    let nv = if k == "resolved_by" {
+        if val is .Null { J.Obj([]) } else { val.clone() }
+    } else if mr_key_ts(k.clone()) {
+        if val is .Str(s) { J.Str(mr_trim_ts(s)) } else { val.clone() }
+    } else {
+        val.clone()
+    }
+    .Some(Pair { key: k, val: nv })
 }
 
 fn mr_norm_json(v: J) -> J {
@@ -101,31 +108,9 @@ fn mr_norm_json(v: J) -> J {
         .Obj(ps) => {
             let out: Vec<Pair> = []
             for p in ps {
-                let k = p.key.clone()
-                let val = mr_norm_json(p.val)
-                let skip = false
-                if k == "locked" {
-                    if val is .Bool(false) { skip = true }
-                } else if k == "commands_changes" {
-                    if val is .Obj(zs) {
-                        if zs.len() == 0 { skip = true }
-                    }
-                } else if k == "merge_status" {
-                    skip = true
-                }
-                if !skip {
-                    let nv = if k == "resolved_by" {
-                        if val is .Null { J.Obj([]) } else { val.clone() }
-                    } else if mr_key_ts(k.clone()) {
-                        if val is .Str(s) {
-                            J.Str(mr_trim_ts(s))
-                        } else {
-                            val.clone()
-                        }
-                    } else {
-                        val.clone()
-                    }
-                    out.push(Pair { key: k, val: nv })
+                match mr_norm_field(p) {
+                    .Some(q) => out.push(q),
+                    .None => (),
                 }
             }
             .Obj(out)
@@ -161,6 +146,29 @@ fn mr_clone_pairs(ps: Vec<(str, str)>) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
     for (k, v) in ps { out.push((k.clone(), v.clone())) }
     out
+}
+
+fn mr_single_arg(p: Parsed, mut r: CmdResult) -> Option<str> {
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return .None
+    }
+    .Some(if p.rest.len() > 0 { p.rest[0].clone() } else { "".clone() })
+}
+
+fn mr_target_repo(cfg: Config, p: Parsed, mut r: CmdResult) -> Option<(Target, RepoRef)> needs { std.sys.Env, std.sys.Fs } {
+    let t = target_for(cfg, p.value("repo", ""), "")
+    let .Some(repo) = mr_repo_of(t, mut r) else { return .None }
+    .Some((t, repo))
+}
+
+fn mr_single_flow(cfg: Config, p: Parsed, state: str, mut r: CmdResult) -> Option<(str, str, Target, RepoRef, J)> needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let .Some(outfmt) = mr_output_format(p, mut r) else { return .None }
+    let jq = mr_q(p)
+    let .Some(arg) = mr_single_arg(p, mut r) else { return .None }
+    let .Some((t, repo)) = mr_target_repo(cfg, p, mut r) else { return .None }
+    let .Some(m) = mr_resolve_full(t, repo, arg, state, mut r) else { return .None }
+    .Some((outfmt, jq, t, repo, m))
 }
 
 fn mr_humanize(s: str) -> str {
@@ -489,6 +497,48 @@ fn mr_reply_web_url(reply: Reply, fallback: str) -> str {
     }
 }
 
+fn mr_finish_reply_j(rp: Reply, outfmt: str, jq: str, mut r: CmdResult) -> Option<J> {
+    if outfmt == "json" {
+        mr_emit_raw(rp, jq, mut r)
+        return .None
+    }
+    mr_reply_j(rp, mut r)
+}
+
+fn mr_emit_or_text(rp: Reply, outfmt: str, jq: str, text: str, mut r: CmdResult) {
+    if outfmt == "json" {
+        mr_emit_raw(rp, jq, mut r)
+    } else {
+        r.write(text)
+    }
+}
+
+fn mr_paged_get(t: Target, first: str, mut r: CmdResult) -> Option<(Vec<J>, str)> needs { http.Client } {
+    let all: Vec<J> = []
+    let date = ""
+    let next = first.clone()
+    let loops: u64 = 0
+    while next != "" && loops < 500 {
+        let .Some(rp) = mr_get_ok(t, next, mut r) else { return .None }
+        let link = match rp.header("Link") { .Some(v) => v, .None => "" }
+        if date == "" {
+            match rp.header("Date") {
+                .Some(v) => { date = v },
+                .None => (),
+            }
+        }
+        let .Some(j) = mr_reply_j(rp, mut r) else { return .None }
+        match j { .Arr(xs) => { for x in xs { all.push(x.clone()) } }, _ => () }
+        next = ""
+        match link_next(link) {
+            .Some(u) => { next = u.clone() },
+            .None => (),
+        }
+        loops += 1
+    }
+    .Some((all, date))
+}
+
 fn mr_user_id(t: Target, name: str, mut r: CmdResult) -> Option<str> needs { http.Client } {
     let who = name.trim().clone()
     if who == "@me" || who == "@current" {
@@ -800,101 +850,42 @@ fn mr_render_mr_list(mrs: Vec<J>, qualifier: str, list_type: str, repo_name: str
     r.write_bytes(out.view_of())
 }
 
-fn mr_list(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let specs: [FlagSpec] = [
-        val("repo", 'R'), val("output", 'F'), val("jq", 0),
-        sw("all", 'A'), sw("closed", 'c'), sw("merged", 'M'), sw("opened", 'O'),
-        sw("draft", 'd'), sw("not-draft", 0),
-        val("label", 'l'), val("not-label", 0),
-        val("assignee", 'a'), val("reviewer", 'r'), val("author", 0),
-        val("milestone", 'm'), val("source-branch", 's'), val("target-branch", 't'),
-        val("search", 0), val("order", 'o'), val("sort", 'S'),
-        val("page", 'p'), val("per-page", 'P'), val("group", 'g'),
-        val("created-before", 0), val("created-after", 0),
-        val("deployed-before", 0), val("deployed-after", 0),
-        val("environment", 0), val("commit", 0), sw("mine", 0),
-    ]
-    let .Some(p) = mr_parse(words, specs, mut r) else { return }
-    if p.help() {
-        r.write("Usage: glab mr list [flags]\n\nList merge requests. Use -R/--repo, -F/--output text|json and --jq.\n")
-        return
-    }
-    let .Some(outfmt) = mr_output_format(p, mut r) else { return }
-    let jq = mr_q(p)
-
+fn mr_list_validate(p: Parsed, mut r: CmdResult) -> bool {
     if p.has("closed") && p.has("merged") {
         r.fail("if any flags in the group [closed merged] are set none of the others can be; [closed merged] were all set")
-        return
+        return false
     }
     if p.has("draft") && p.has("not-draft") {
         r.fail("if any flags in the group [draft not-draft] are set none of the others can be; [draft not-draft] were all set")
-        return
+        return false
     }
     if p.has("label") && p.has("not-label") {
         r.fail("if any flags in the group [label not-label] are set none of the others can be; [label not-label] were all set")
+        return false
+    }
+    true
+}
+
+fn mr_list_commit(t: Target, repo_ref: Option<RepoRef>, p: Parsed, outfmt: str, jq: str, repo_name: str, mut r: CmdResult) needs { http.Client } {
+    let commit = p.value("commit", "")
+    if commit == "" {
+        r.fail("--commit cannot be empty")
         return
     }
-
-    let state = "opened"
-    let qualifier = "open"
-    if p.bool_of("all") {
-        state = "all"
-        qualifier = ""
-    } else if p.bool_of("closed") {
-        state = "closed"
-        qualifier = "closed"
-    } else if p.bool_of("merged") {
-        state = "merged"
-        qualifier = "merged"
-    }
-
-    let repo_flag = p.value("repo", "")
-    let group = p.value("group", "")
-    let t = target_for(cfg, repo_flag.clone(), "")
-    let base_path = ""
-    let repo_name = ""
-    let repo_ref: Option<RepoRef> = .None
-    if group != "" {
-        base_path = "${group_path(group)}/merge_requests"
-        repo_name = group.clone()
-    } else {
-        let .Some(repo) = mr_repo_of(t, mut r) else { return }
-        repo_ref = .Some(repo.clone())
-        base_path = "${project_path(repo)}/merge_requests"
-        repo_name = repo.full.clone()
-    }
-
-    let page_num = p.u64_of("page", 1)
-    let per_num = p.u64_of("per-page", 30)
-
-    if p.has("commit") {
-        let commit = p.value("commit", "")
-        if commit == "" {
-            r.fail("--commit cannot be empty")
-            return
-        }
-        let .Some(repo) = repo_ref else {
-            r.fail("--commit cannot be used with --group")
-            return
-        }
-        let path = "${project_path(repo)}/repository/commits/${pct_encode(commit)}/merge_requests"
-        let .Some(rp) = mr_get_ok(t, path, mut r) else { return }
-        if outfmt == "json" {
-            mr_emit_raw(rp, jq, mut r)
-            return
-        }
-        let .Some(j) = mr_reply_j(rp, mut r) else { return }
-        let arr: Vec<J> = match j { .Arr(xs) => xs, _ => [] }
-        mr_render_mr_list(arr, "", "search", repo_name, 0, mut r)
+    let .Some(repo) = repo_ref else {
+        r.fail("--commit cannot be used with --group")
         return
     }
+    let path = "${project_path(repo)}/repository/commits/${pct_encode(commit)}/merge_requests"
+    let .Some(rp) = mr_get_ok(t, path, mut r) else { return }
+    let .Some(j) = mr_finish_reply_j(rp, outfmt, jq, mut r) else { return }
+    let arr: Vec<J> = match j { .Arr(xs) => xs, _ => [] }
+    mr_render_mr_list(arr, "", "search", repo_name, 0, mut r)
+}
 
+fn mr_list_search_pairs(t: Target, p: Parsed, mut r: CmdResult) -> Option<(Vec<(str, str)>, str)> needs { http.Client } {
     let list_type = "list"
     let pairs: Vec<(str, str)> = []
-    pairs.push(("state", state.clone()))
-    if page_num > 0 { pairs.push(("page", "$page_num")) }
-    if per_num > 0 { pairs.push(("per_page", "$per_num")) }
-
     let labels = p.sliced("label")
     if labels.len() > 0 {
         pairs.push(("labels", std.text.join(labels, ",")))
@@ -907,7 +898,7 @@ fn mr_list(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std
     }
     let author = p.value("author", "")
     if author != "" {
-        let .Some(aid) = mr_user_id(t, author, mut r) else { return }
+        let .Some(aid) = mr_user_id(t, author, mut r) else { return .None }
         pairs.push(("author_id", aid))
         list_type = "search"
     }
@@ -942,11 +933,15 @@ fn mr_list(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std
         pairs.push(("scope", "assigned_to_me"))
         list_type = "search"
     }
+    .Some((pairs, list_type))
+}
+
+fn mr_list_order_pairs(p: Parsed) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
     let order = p.value("order", "")
     let sort = p.value("sort", "")
     if order != "" {
         pairs.push(("order_by", order.clone()))
-        list_type = "search"
         if sort == "" { sort = mr_default_sort(order) }
     }
     if sort != "" { pairs.push(("sort", sort.clone())) }
@@ -960,28 +955,38 @@ fn mr_list(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std
     if da != "" { pairs.push(("deployed_after", da)) }
     let env = p.value("environment", "")
     if env != "" { pairs.push(("environment", env)) }
+    pairs
+}
 
-    let assignees = p.sliced("assignee")
-    let assignee_ids: Vec<str> = []
-    if assignees.len() > 0 {
-        if assignees[0] == "@any" {
-            assignee_ids.push("Any".clone())
+fn mr_list_filter_pairs(t: Target, p: Parsed, state: str, page_num: u64, per_num: u64, mut r: CmdResult) -> Option<(Vec<(str, str)>, str)> needs { http.Client } {
+    let pairs: Vec<(str, str)> = []
+    pairs.push(("state", state.clone()))
+    if page_num > 0 { pairs.push(("page", "$page_num")) }
+    if per_num > 0 { pairs.push(("per_page", "$per_num")) }
+    let .Some(sp) = mr_list_search_pairs(t, p, mut r) else { return .None }
+    let (search_pairs, list_type) = sp
+    for (k, v) in search_pairs { pairs.push((k.clone(), v.clone())) }
+    for (k, v) in mr_list_order_pairs(p) { pairs.push((k.clone(), v.clone())) }
+    // `order` also marks search-type listing regardless of value.
+    if p.value("order", "") != "" && list_type != "search" { return .Some((pairs, "search".clone())) }
+    .Some((pairs, list_type))
+}
+
+fn mr_list_person_ids(t: Target, p: Parsed, key: str, mut r: CmdResult) -> Option<Vec<str>> needs { http.Client } {
+    let names = p.sliced(key)
+    let ids: Vec<str> = []
+    if names.len() > 0 {
+        if names[0] == "@any" {
+            ids.push("Any".clone())
         } else {
-            let .Some(ids) = mr_lookup_ids(t, assignees, mut r) else { return }
-            for id in ids { assignee_ids.push(mr_int_str(id)) }
+            let .Some(found) = mr_lookup_ids(t, names, mut r) else { return .None }
+            for id in found { ids.push(mr_int_str(id)) }
         }
     }
-    let reviewers = p.sliced("reviewer")
-    let reviewer_ids: Vec<str> = []
-    if reviewers.len() > 0 {
-        if reviewers[0] == "@any" {
-            reviewer_ids.push("Any".clone())
-        } else {
-            let .Some(ids) = mr_lookup_ids(t, reviewers, mut r) else { return }
-            for id in ids { reviewer_ids.push(mr_int_str(id)) }
-        }
-    }
+    .Some(ids)
+}
 
+fn mr_list_queries(pairs: Vec<(str, str)>, assignee_ids: Vec<str>, reviewer_ids: Vec<str>) -> Vec<Vec<(str, str)>> {
     let queries: Vec<Vec<(str, str)>> = []
     if assignee_ids.len() == 1 && reviewer_ids.len() == 0 {
         let q = mr_clone_pairs(pairs)
@@ -1005,30 +1010,111 @@ fn mr_list(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std
             queries.push(q)
         }
     }
+    queries
+}
 
-    let all: Vec<J> = []
-    let seen: Vec<i64> = []
-    for i in 0..queries.len() {
-        let qs = query_from_pairs(queries[i])
-        let path = if qs.len() > 0 { "$base_path?$qs" } else { base_path.clone() }
-        let .Some(rp) = mr_get_ok(t, path, mut r) else { return }
-        if queries.len() == 1 && outfmt == "json" {
-            mr_emit_norm(rp.body.view_of(), jq, mut r)
-            return
-        }
-        let .Some(j) = mr_reply_j(rp, mut r) else { return }
-        let arr: Vec<J> = match j { .Arr(xs) => xs, _ => [] }
-        for m in arr {
-            let mid = j_int(m, "id")
-            let key = if mid != 0 { mid } else { j_int(m, "iid") }
-            if !seen.contains(key) {
-                seen.push(key)
-                all.push(m.clone())
-            }
+fn mr_list_absorb(arr: Vec<J>, mut all: Vec<J>, mut seen: Vec<i64>) {
+    for m in arr {
+        let mid = j_int(m, "id")
+        let key = if mid != 0 { mid } else { j_int(m, "iid") }
+        if !seen.contains(key) {
+            seen.push(key)
+            all.push(m.clone())
         }
     }
+}
 
-    if queries.len() > 1 && order == "" && all.len() > 1 {
+fn mr_list_fetch_all(t: Target, base_path: str, queries: Vec<Vec<(str, str)>>, mut r: CmdResult) -> Option<Vec<J>> needs { http.Client } {
+    let all: Vec<J> = []
+    let seen: Vec<i64> = []
+    for q in queries {
+        let qs = query_from_pairs(q)
+        let path = if qs.len() > 0 { "$base_path?$qs" } else { base_path.clone() }
+        let .Some(rp) = mr_get_ok(t, path, mut r) else { return .None }
+        let .Some(j) = mr_reply_j(rp, mut r) else { return .None }
+        let arr: Vec<J> = match j { .Arr(xs) => xs, _ => [] }
+        mr_list_absorb(arr, mut all, mut seen)
+    }
+    .Some(all)
+}
+
+fn mr_list(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [
+        val("repo", 'R'), val("output", 'F'), val("jq", 0),
+        sw("all", 'A'), sw("closed", 'c'), sw("merged", 'M'), sw("opened", 'O'),
+        sw("draft", 'd'), sw("not-draft", 0),
+        val("label", 'l'), val("not-label", 0),
+        val("assignee", 'a'), val("reviewer", 'r'), val("author", 0),
+        val("milestone", 'm'), val("source-branch", 's'), val("target-branch", 't'),
+        val("search", 0), val("order", 'o'), val("sort", 'S'),
+        val("page", 'p'), val("per-page", 'P'), val("group", 'g'),
+        val("created-before", 0), val("created-after", 0),
+        val("deployed-before", 0), val("deployed-after", 0),
+        val("environment", 0), val("commit", 0), sw("mine", 0),
+    ]
+    let .Some(p) = mr_parse(words, specs, mut r) else { return }
+    if p.help() {
+        r.write("Usage: glab mr list [flags]\n\nList merge requests. Use -R/--repo, -F/--output text|json and --jq.\n")
+        return
+    }
+    let .Some(outfmt) = mr_output_format(p, mut r) else { return }
+    let jq = mr_q(p)
+    if !mr_list_validate(p, mut r) { return }
+
+    let state = "opened"
+    let qualifier = "open"
+    if p.bool_of("all") {
+        state = "all"
+        qualifier = ""
+    } else if p.bool_of("closed") {
+        state = "closed"
+        qualifier = "closed"
+    } else if p.bool_of("merged") {
+        state = "merged"
+        qualifier = "merged"
+    }
+
+    let repo_flag = p.value("repo", "")
+    let group = p.value("group", "")
+    let t = target_for(cfg, repo_flag.clone(), "")
+    let base_path = ""
+    let repo_name = ""
+    let repo_ref: Option<RepoRef> = .None
+    if group != "" {
+        base_path = "${group_path(group)}/merge_requests"
+        repo_name = group.clone()
+    } else {
+        let .Some(repo) = mr_repo_of(t, mut r) else { return }
+        repo_ref = .Some(repo.clone())
+        base_path = "${project_path(repo)}/merge_requests"
+        repo_name = repo.full.clone()
+    }
+
+    let page_num = p.u64_of("page", 1)
+    let per_num = p.u64_of("per-page", 30)
+
+    if p.has("commit") {
+        mr_list_commit(t, repo_ref, p, outfmt, jq, repo_name, mut r)
+        return
+    }
+
+    let .Some((pairs, list_type)) = mr_list_filter_pairs(t, p, state, page_num, per_num, mut r) else { return }
+    let .Some(assignee_ids) = mr_list_person_ids(t, p, "assignee", mut r) else { return }
+    let .Some(reviewer_ids) = mr_list_person_ids(t, p, "reviewer", mut r) else { return }
+    let queries = mr_list_queries(pairs, assignee_ids, reviewer_ids)
+    let nqueries = queries.len()
+    let order = p.value("order", "")
+
+    if outfmt == "json" && nqueries == 1 {
+        let qs = query_from_pairs(queries[0])
+        let path = if qs.len() > 0 { "$base_path?$qs" } else { base_path.clone() }
+        let .Some(rp) = mr_get_ok(t, path, mut r) else { return }
+        mr_emit_norm(rp.body.view_of(), jq, mut r)
+        return
+    }
+
+    let .Some(all) = mr_list_fetch_all(t, base_path, queries, mut r) else { return }
+    if nqueries > 1 && order == "" && all.len() > 1 {
         all.sort_by({ (a: J, b: J) -> std.Ordering => std.bytes.cmp(j_str(b.clone(), "created_at"), j_str(a.clone(), "created_at")) })
     }
     if outfmt == "json" {
@@ -1047,29 +1133,8 @@ fn mr_fetch_discussions_meta(t: Target, repo: RepoRef, iid: i64, page: u64, per_
     let per = if per_page == 0 { 30 } else { per_page }
     let pairs: Vec<(str, str)> = [("page", "$pg"), ("per_page", "$per")]
     if sort != "" { pairs.push(("sort", sort.clone())) }
-    let next = "${mr_mr_path(repo, iid)}/discussions?${query_from_pairs(pairs)}"
-    let all: Vec<J> = []
-    let date = ""
-    let loops: u64 = 0
-    while next != "" && loops < 500 {
-        let .Some(rp) = mr_get_ok(t, next, mut r) else { return .None }
-        let link = match rp.header("Link") { .Some(v) => v, .None => "" }
-        if date == "" {
-            match rp.header("Date") {
-                .Some(v) => { date = v },
-                .None => (),
-            }
-        }
-        let .Some(j) = mr_reply_j(rp, mut r) else { return .None }
-        match j { .Arr(xs) => { for x in xs { all.push(x.clone()) } }, _ => () }
-        next = ""
-        match link_next(link) {
-            .Some(u) => { next = u.clone() },
-            .None => (),
-        }
-        loops += 1
-    }
-    .Some((all, date))
+    let first = "${mr_mr_path(repo, iid)}/discussions?${query_from_pairs(pairs)}"
+    mr_paged_get(t, first, mut r)
 }
 
 fn mr_fetch_discussions_pages(t: Target, repo: RepoRef, iid: i64, page: u64, per_page: u64, sort: str, mut r: CmdResult) -> Option<Vec<J>> needs { http.Client } {
@@ -1150,6 +1215,76 @@ fn mr_pos_line(r: J) -> i64 {
     j_int(r, "old_line")
 }
 
+fn mr_append_replies(notes: Vec<J>, show_system: bool, now_epoch: i64, mut out: std.bytes.Bytes) {
+    let tail_len = notes.len() - 1
+    for i in 1..notes.len() {
+        let note = notes[i].clone()
+        if j_bool(note, "system") && !show_system { continue }
+        let ruser = mr_note_username(note)
+        let rtime = mr_note_time(note, now_epoch)
+        let rid = j_int(note, "id")
+        out.push_str("    @$ruser replied $rtime [note #$rid]\n")
+        let rpos = j_get(note, "position")
+        let rctx = mr_comment_file_context(rpos)
+        if rctx != "" { out.push_str("$rctx\n") }
+        mr_append_indented(mut out, j_str(note, "body"), "    ")
+        out.push_byte('\n')
+        if i - 1 < tail_len - 1 { out.push_byte('\n') }
+    }
+}
+
+fn mr_append_thread(d: J, first: J, notes: Vec<J>, show_system: bool, now_epoch: i64, mut out: std.bytes.Bytes) {
+    let did = j_str(d, "id")
+    out.push_str("Thread")
+    if did != "" { out.push_str(" [discussion: ${mr_trunc_disc(did)}]") }
+    if j_bool(first, "resolvable") {
+        if j_bool(first, "resolved") {
+            out.push_str(" ✓ resolved")
+        } else {
+            out.push_str(" ⚠ unresolved")
+        }
+    }
+    out.push_byte('\n')
+    let fuser = mr_note_username(first)
+    let ftime = mr_note_time(first, now_epoch)
+    let fid = j_int(first, "id")
+    out.push_str("  @$fuser commented $ftime [note #$fid]\n")
+    let fpos = j_get(first, "position")
+    let fctx = mr_comment_file_context(fpos)
+    if fctx != "" { out.push_str("$fctx\n") }
+    mr_append_indented(mut out, j_str(first, "body"), "  ")
+    out.push_byte('\n')
+    out.push_byte('\n')
+    mr_append_replies(notes, show_system, now_epoch, mut out)
+    out.push_byte('\n')
+}
+
+fn mr_append_single_note(first: J, did: str, single_prefix: bool, now_epoch: i64, mut out: std.bytes.Bytes) {
+    let user = mr_note_username(first)
+    let time = mr_note_time(first, now_epoch)
+    out.push_str("@$user")
+    if j_bool(first, "system") {
+        let body = j_str(first, "body")
+        out.push_str(" $body $time\n")
+    } else {
+        let body = j_str(first, "body")
+        let fid = j_int(first, "id")
+        let mutlabel = ""
+        let label = "[note #$fid]"
+        if single_prefix && did != "" {
+            mutlabel = " [discussion: ${mr_trunc_disc(did)}]"
+        }
+        let full_label = "$label$mutlabel"
+        out.push_str(" commented $time $full_label\n")
+        let pos = j_get(first, "position")
+        let ctx = mr_comment_file_context(pos)
+        if ctx != "" { out.push_str("$ctx\n") }
+        mr_append_indented(mut out, body, " ")
+        out.push_byte('\n')
+    }
+    out.push_byte('\n')
+}
+
 fn mr_append_discussions(discs: Vec<J>, show_system: bool, single_prefix: bool, now_epoch: i64, mut out: std.bytes.Bytes) {
     for d in discs {
         let notes = j_arr(d, "notes")
@@ -1157,68 +1292,11 @@ fn mr_append_discussions(discs: Vec<J>, show_system: bool, single_prefix: bool, 
         let first = notes[0].clone()
         if j_bool(first, "system") && !show_system { continue }
         let individual = j_bool(d, "individual_note")
-        let did = j_str(d, "id")
         if !individual && notes.len() > 1 {
-            out.push_str("Thread")
-            if did != "" { out.push_str(" [discussion: ${mr_trunc_disc(did)}]") }
-            if j_bool(first, "resolvable") {
-                if j_bool(first, "resolved") {
-                    out.push_str(" ✓ resolved")
-                } else {
-                    out.push_str(" ⚠ unresolved")
-                }
-            }
-            out.push_byte('\n')
-            let fuser = mr_note_username(first)
-            let ftime = mr_note_time(first, now_epoch)
-            let fid = j_int(first, "id")
-            out.push_str("  @$fuser commented $ftime [note #$fid]\n")
-            let fpos = j_get(first, "position")
-            let fctx = mr_comment_file_context(fpos)
-            if fctx != "" { out.push_str("$fctx\n") }
-            mr_append_indented(mut out, j_str(first, "body"), "  ")
-            out.push_byte('\n')
-            out.push_byte('\n')
-            let tail_len = notes.len() - 1
-            for i in 1..notes.len() {
-                let note = notes[i].clone()
-                if j_bool(note, "system") && !show_system { continue }
-                let ruser = mr_note_username(note)
-                let rtime = mr_note_time(note, now_epoch)
-                let rid = j_int(note, "id")
-                out.push_str("    @$ruser replied $rtime [note #$rid]\n")
-                let rpos = j_get(note, "position")
-                let rctx = mr_comment_file_context(rpos)
-                if rctx != "" { out.push_str("$rctx\n") }
-                mr_append_indented(mut out, j_str(note, "body"), "    ")
-                out.push_byte('\n')
-                if i - 1 < tail_len - 1 { out.push_byte('\n') }
-            }
-            out.push_byte('\n')
+            mr_append_thread(d.clone(), first.clone(), notes, show_system, now_epoch, mut out)
         } else {
-            let user = mr_note_username(first)
-            let time = mr_note_time(first, now_epoch)
-            out.push_str("@$user")
-            if j_bool(first, "system") {
-                let body = j_str(first, "body")
-                out.push_str(" $body $time\n")
-            } else {
-                let body = j_str(first, "body")
-                let fid = j_int(first, "id")
-                let mutlabel = ""
-                let label = "[note #$fid]"
-                if single_prefix && did != "" {
-                    mutlabel = " [discussion: ${mr_trunc_disc(did)}]"
-                }
-                let full_label = "$label$mutlabel"
-                out.push_str(" commented $time $full_label\n")
-                let pos = j_get(first, "position")
-                let ctx = mr_comment_file_context(pos)
-                if ctx != "" { out.push_str("$ctx\n") }
-                mr_append_indented(mut out, body, " ")
-                out.push_byte('\n')
-            }
-            out.push_byte('\n')
+            let did = j_str(d, "id")
+            mr_append_single_note(first.clone(), did, single_prefix, now_epoch, mut out)
         }
     }
 }
@@ -1304,13 +1382,8 @@ fn mr_view(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std
     }
     let .Some(outfmt) = mr_output_format(p, mut r) else { return }
     let jq = mr_q(p)
-    if p.rest.len() > 1 {
-        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
-        return
-    }
-    let arg = if p.rest.len() > 0 { p.rest[0].clone() } else { "".clone() }
-    let t = target_for(cfg, p.value("repo", ""), "")
-    let .Some(repo) = mr_repo_of(t, mut r) else { return }
+    let .Some(arg) = mr_single_arg(p, mut r) else { return }
+    let .Some((t, repo)) = mr_target_repo(cfg, p, mut r) else { return }
     let .Some(iid) = mr_iid_from_arg(t, repo, arg, "any", mut r) else { return }
     let .Some(mr_reply) = mr_fetch_reply(t, repo, iid, mut r) else { return }
     let .Some(mr) = mr_reply_j(mr_reply.clone(), mut r) else { return }
@@ -1384,13 +1457,8 @@ fn mr_diff(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std
         r.fail("argument required when using the --repo flag")
         return
     }
-    if p.rest.len() > 1 {
-        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
-        return
-    }
-    let arg = if p.rest.len() > 0 { p.rest[0].clone() } else { "".clone() }
-    let t = target_for(cfg, repo_flag, "")
-    let .Some(repo) = mr_repo_of(t, mut r) else { return }
+    let .Some(arg) = mr_single_arg(p, mut r) else { return }
+    let .Some((t, repo)) = mr_target_repo(cfg, p, mut r) else { return }
     let .Some(mr) = mr_resolve_full(t, repo, arg, "any", mut r) else { return }
     let iid = j_int(mr, "iid")
 
@@ -1474,6 +1542,169 @@ fn mr_fetch_issue(t: Target, repo: RepoRef, id: i64, mut r: CmdResult) -> Option
     mr_reply_j(rp, mut r)
 }
 
+fn mr_read_desc_file(p: Parsed, mut r: CmdResult) -> Option<(str, bool)> needs { std.sys.Stdio, std.sys.Fs } {
+    let df = p.value("description-file", "")
+    let content = if df == "-" {
+        mr_read_stdin()
+    } else {
+        match read_file_text(df) {
+            .Some(s) => s,
+            .None => {
+                r.fail("failed to read description file: $df")
+                return .None
+            },
+        }
+    }
+    .Some((content, true))
+}
+
+fn mr_lookup_flag_ids(p: Parsed, key: str, t: Target, mut r: CmdResult) -> Option<Vec<i64>> needs { http.Client } {
+    let names = p.sliced(key)
+    if names.len() == 0 {
+        let empty: Vec<i64> = []
+        return .Some(empty)
+    }
+    mr_lookup_ids(t, names, mut r)
+}
+
+fn mr_create_validate(p: Parsed, mut r: CmdResult) -> bool {
+    if p.rest.len() > 0 {
+        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+        return false
+    }
+    if p.has("draft") && p.has("wip") {
+        r.fail("specify --draft")
+        return false
+    }
+    if p.bool_of("fill-commit-body") && !p.bool_of("fill") {
+        r.fail("--fill-commit-body should be used with --fill")
+        return false
+    }
+    if p.bool_of("yes") && p.bool_of("web") {
+        r.fail("--web already skips all prompts currently skipped by --yes")
+        return false
+    }
+    let related = p.value("related-issue", "")
+    if p.bool_of("copy-issue-labels") && related == "" {
+        r.fail("--copy-issue-labels can only be used with --related-issue")
+        return false
+    }
+    true
+}
+
+fn mr_create_related(t: Target, repo: RepoRef, related: str, mut r: CmdResult) -> Option<(i64, str, Vec<J>)> needs { http.Client } {
+    if related == "" { return .Some((0, "".clone(), [])) }
+    let idv = if related.starts_with("#") { related[1..related.len()].clone() } else { related.clone() }
+    let parsed = parse_i64(idv)
+    let .Some(iid_in) = parsed else {
+        r.fail("invalid issue ID: $related")
+        return .None
+    }
+    let .Some(issue) = mr_fetch_issue(t, repo, iid_in, mut r) else { return .None }
+    let fi = j_int(issue, "iid")
+    let issue_iid = if fi > 0 { fi } else { iid_in }
+    let issue_title = j_str(issue, "title")
+    let issue_labels = j_arr(issue, "labels")
+    .Some((issue_iid, issue_title, issue_labels))
+}
+
+fn mr_create_branches(t: Target, repo: RepoRef, p: Parsed, related: str, issue_iid: i64, issue_title: str, mut r: CmdResult) -> Option<(str, str)> needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let source_branch = p.value("source-branch", "")
+    let target_branch = p.value("target-branch", "")
+    if target_branch == "" {
+        let .Some(db) = mr_project_default_branch(t, repo, mut r) else { return .None }
+        target_branch = db
+    }
+    if source_branch == "" && related == "" {
+        source_branch = current_branch()
+    }
+    if source_branch == "" && related != "" {
+        let slug = mr_slug(issue_title.clone())
+        let base_branch = "$issue_iid-$slug"
+        let .Some(created) = mr_create_unique_branch(t, repo, base_branch, target_branch, mut r) else { return .None }
+        source_branch = created
+    }
+    if source_branch == "" {
+        r.fail("could not determine source branch; use --source-branch")
+        return .None
+    }
+    .Some((source_branch, target_branch))
+}
+
+fn mr_create_title(p: Parsed, title: str, related: str, issue_title: str, source_branch: str) -> (str, bool) {
+    let final_title = title.clone()
+    if final_title == "" {
+        if related != "" {
+            final_title = "Resolve \"$issue_title\""
+        } else {
+            final_title = mr_humanize(source_branch.clone())
+        }
+    }
+    let is_draft = p.bool_of("draft") || p.bool_of("wip") || related != ""
+    if is_draft { final_title = mr_ensure_draft(final_title) }
+    (final_title, is_draft)
+}
+
+fn mr_create_labels(p: Parsed, related: str, issue_labels: Vec<J>) -> Vec<J> {
+    let label_vec = p.sliced("label")
+    let labels_j: Vec<J> = []
+    if related != "" && p.bool_of("copy-issue-labels") {
+        for l in issue_labels { labels_j.push(l.clone()) }
+    }
+    for l in label_vec { labels_j.push(.Str(l.clone())) }
+    labels_j
+}
+
+fn mr_create_milestone(t: Target, repo: RepoRef, p: Parsed, mut r: CmdResult) -> Option<i64> needs { http.Client } {
+    let flag = p.value("milestone", "")
+    if flag == "" { return .Some(0) }
+    mr_milestone_id(t, repo, flag, mut r)
+}
+
+fn mr_create_source_branch(t: Target, repo: RepoRef, source: str, target: str, mut r: CmdResult) needs { http.Client } {
+    let body = pairs_json([("branch", J.Str(source.clone())), ("ref", J.Str(target.clone()))])
+    let _ = mr_call(t, "POST", "${project_path(repo)}/repository/branches", Body.Json { data: body }, mut r)
+}
+
+fn mr_create_pairs(p: Parsed, final_title: str, desc: str, source_branch: str, target_branch: str, labels_j: Vec<J>, assignee_ids: Vec<i64>, reviewer_ids: Vec<i64>, milestone_id: i64) -> Vec<(str, J)> {
+    let pairs: Vec<(str, J)> = []
+    pairs.push(("title", J.Str(final_title.clone())))
+    pairs.push(("description", J.Str(desc.clone())))
+    pairs.push(("source_branch", J.Str(source_branch.clone())))
+    pairs.push(("target_branch", J.Str(target_branch.clone())))
+    if labels_j.len() > 0 { pairs.push(("labels", .Arr(labels_j.clone()))) }
+    if assignee_ids.len() > 0 { pairs.push(("assignee_ids", mr_ids_j(assignee_ids.clone()))) }
+    if reviewer_ids.len() > 0 { pairs.push(("reviewer_ids", mr_ids_j(reviewer_ids.clone()))) }
+    if milestone_id > 0 { pairs.push(("milestone_id", .Int(milestone_id))) }
+    if p.has("allow-collaboration") { pairs.push(("allow_collaboration", .Bool(p.bool_of("allow-collaboration")))) }
+    if p.has("remove-source-branch") { pairs.push(("remove_source_branch", .Bool(p.bool_of("remove-source-branch")))) }
+    if p.has("squash") { pairs.push(("squash", .Bool(p.bool_of("squash")))) }
+    else if p.has("squash-before-merge") { pairs.push(("squash", .Bool(p.bool_of("squash-before-merge")))) }
+    pairs
+}
+
+fn mr_create_auto_merge(t: Target, repo: RepoRef, mr: J, iid: i64, url: str, crp: Reply, outfmt: str, jq: str, mut r: CmdResult) needs { http.Client } {
+    let sha = j_str(mr, "sha")
+    let mb = pairs_json([("auto_merge", J.Bool(true)), ("sha", J.Str(sha))])
+    let .Some(arp) = mr_call(t, "PUT", "${mr_mr_path(repo, iid)}/merge", Body.Json { data: mb }, mut r) else {
+        if outfmt != "json" { r.write("$url\n") }
+        return
+    }
+    if !status_ok(arp) {
+        if outfmt != "json" { r.write("$url\n") }
+        let em = error_message(arp)
+        let why = if em != "" { em.clone() } else { reply_error(arp) }
+        r.fail("merge request created but auto-merge could not be enabled: $why")
+        return
+    }
+    if outfmt == "json" {
+        mr_emit_raw(crp, jq, mut r)
+    } else {
+        r.write("$url\n")
+        r.write("✓ Auto-merge enabled. Will merge when all checks pass.\n")
+    }
+}
+
 fn mr_create(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let specs: [FlagSpec] = [
         val("repo", 'R'), val("output", 'F'), val("jq", 0),
@@ -1496,148 +1727,33 @@ fn mr_create(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, s
     }
     let .Some(outfmt) = mr_output_format(p, mut r) else { return }
     let jq = mr_q(p)
-    if p.rest.len() > 0 {
-        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
-        return
-    }
-    if p.has("draft") && p.has("wip") {
-        r.fail("specify --draft")
-        return
-    }
-    if p.bool_of("fill-commit-body") && !p.bool_of("fill") {
-        r.fail("--fill-commit-body should be used with --fill")
-        return
-    }
-    if p.bool_of("yes") && p.bool_of("web") {
-        r.fail("--web already skips all prompts currently skipped by --yes")
-        return
-    }
+    if !mr_create_validate(p, mut r) { return }
     let related = p.value("related-issue", "")
-    if p.bool_of("copy-issue-labels") && related == "" {
-        r.fail("--copy-issue-labels can only be used with --related-issue")
-        return
-    }
-
-    let t = target_for(cfg, p.value("repo", ""), "")
-    let .Some(repo) = mr_repo_of(t, mut r) else { return }
+    let .Some((t, repo)) = mr_target_repo(cfg, p, mut r) else { return }
 
     let title = p.value("title", "")
     let desc = p.value("description", "")
     if p.has("description-file") {
-        let df = p.value("description-file", "")
-        let content = if df == "-" {
-            mr_read_stdin()
-        } else {
-            match read_file_text(df) {
-                .Some(s) => s,
-                .None => {
-                    r.fail("failed to read description file: $df")
-                    return
-                },
-            }
-        }
+        let .Some(df) = mr_read_desc_file(p, mut r) else { return }
+        let (content, _changed) = df
         desc = content
     }
-
-    let issue_iid: i64 = 0
-    let issue_title = ""
-    let issue_labels: Vec<J> = []
-    let source_branch = p.value("source-branch", "")
-    if related != "" {
-        let idv = if related.starts_with("#") { related[1..related.len()].clone() } else { related.clone() }
-        let parsed = parse_i64(idv)
-        let .Some(iid_in) = parsed else {
-            r.fail("invalid issue ID: $related")
-            return
-        }
-        let .Some(issue) = mr_fetch_issue(t, repo, iid_in, mut r) else { return }
-        let fi = j_int(issue, "iid")
-        issue_iid = if fi > 0 { fi } else { iid_in }
-        issue_title = j_str(issue, "title")
-        issue_labels = j_arr(issue, "labels")
-    }
-
-    let target_branch = p.value("target-branch", "")
-    if target_branch == "" {
-        let .Some(db) = mr_project_default_branch(t, repo, mut r) else { return }
-        target_branch = db
-    }
-
-    if source_branch == "" && related == "" {
-        source_branch = current_branch()
-    }
-    if source_branch == "" && related != "" {
-        let slug = mr_slug(issue_title.clone())
-        let base_branch = "$issue_iid-$slug"
-        let .Some(created) = mr_create_unique_branch(t, repo, base_branch, target_branch, mut r) else { return }
-        source_branch = created
-    }
-    if source_branch == "" {
-        r.fail("could not determine source branch; use --source-branch")
-        return
-    }
-
+    let .Some(rel) = mr_create_related(t, repo, related.clone(), mut r) else { return }
+    let (issue_iid, issue_title, issue_labels) = rel
+    let .Some(br) = mr_create_branches(t, repo, p, related.clone(), issue_iid, issue_title.clone(), mut r) else { return }
+    let (source_branch, target_branch) = br
     if related != "" {
         desc = "$desc\n\nCloses #$issue_iid"
     }
-
-    let final_title = title.clone()
-    if final_title == "" {
-        if related != "" {
-            final_title = "Resolve \"$issue_title\""
-        } else {
-            final_title = mr_humanize(source_branch.clone())
-        }
-    }
-    let is_draft = p.bool_of("draft") || p.bool_of("wip") || related != ""
-    if is_draft { final_title = mr_ensure_draft(final_title) }
-
-    let label_vec: Vec<str> = p.sliced("label")
-    let labels_j: Vec<J> = []
-    if related != "" && p.bool_of("copy-issue-labels") {
-        for l in issue_labels { labels_j.push(l.clone()) }
-    }
-    for l in label_vec { labels_j.push(.Str(l.clone())) }
-
-    let assignee_ids: Vec<i64> = []
-    let assignee_names = p.sliced("assignee")
-    if assignee_names.len() > 0 {
-        let .Some(ids) = mr_lookup_ids(t, assignee_names, mut r) else { return }
-        for id in ids { assignee_ids.push(id) }
-    }
-    let reviewer_ids: Vec<i64> = []
-    let reviewer_names = p.sliced("reviewer")
-    if reviewer_names.len() > 0 {
-        let .Some(ids) = mr_lookup_ids(t, reviewer_names, mut r) else { return }
-        for id in ids { reviewer_ids.push(id) }
-    }
-
-    let milestone_id: i64 = 0
-    let milestone_flag = p.value("milestone", "")
-    if milestone_flag != "" {
-        let .Some(mid) = mr_milestone_id(t, repo, milestone_flag, mut r) else { return }
-        milestone_id = mid
-    }
-
+    let (final_title, is_draft) = mr_create_title(p, title, related.clone(), issue_title, source_branch.clone())
+    let labels_j = mr_create_labels(p, related.clone(), issue_labels)
+    let .Some(assignee_ids) = mr_lookup_flag_ids(p, "assignee", t, mut r) else { return }
+    let .Some(reviewer_ids) = mr_lookup_flag_ids(p, "reviewer", t, mut r) else { return }
+    let .Some(milestone_id) = mr_create_milestone(t, repo, p, mut r) else { return }
     if p.bool_of("create-source-branch") {
-        let body = pairs_json([("branch", J.Str(source_branch.clone())), ("ref", J.Str(target_branch.clone()))])
-        let _ = mr_call(t, "POST", "${project_path(repo)}/repository/branches", Body.Json { data: body }, mut r)
+        mr_create_source_branch(t, repo, source_branch.clone(), target_branch.clone(), mut r)
     }
-
-    let pairs: Vec<(str, J)> = []
-    pairs.push(("title", J.Str(final_title.clone())))
-    pairs.push(("description", J.Str(desc.clone())))
-    pairs.push(("source_branch", J.Str(source_branch.clone())))
-    pairs.push(("target_branch", J.Str(target_branch.clone())))
-    if labels_j.len() > 0 { pairs.push(("labels", .Arr(labels_j))) }
-    if assignee_ids.len() > 0 { pairs.push(("assignee_ids", mr_ids_j(assignee_ids.clone()))) }
-    if reviewer_ids.len() > 0 { pairs.push(("reviewer_ids", mr_ids_j(reviewer_ids.clone()))) }
-    if milestone_id > 0 { pairs.push(("milestone_id", .Int(milestone_id))) }
-    if p.has("allow-collaboration") { pairs.push(("allow_collaboration", .Bool(p.bool_of("allow-collaboration")))) }
-    if p.has("remove-source-branch") { pairs.push(("remove_source_branch", .Bool(p.bool_of("remove-source-branch")))) }
-    if p.has("squash") { pairs.push(("squash", .Bool(p.bool_of("squash")))) }
-    else if p.has("squash-before-merge") { pairs.push(("squash", .Bool(p.bool_of("squash-before-merge")))) }
-
+    let pairs = mr_create_pairs(p, final_title, desc.clone(), source_branch.clone(), target_branch.clone(), labels_j, assignee_ids, reviewer_ids, milestone_id)
     let body_json = pairs_json(pairs)
     if is_draft {
         r.err.push("\nCreating draft merge request for $source_branch into $target_branch in ${repo.full}\n\n")
@@ -1650,33 +1766,10 @@ fn mr_create(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, s
     let url = j_str(mr, "web_url")
 
     if p.bool_of("auto-merge") {
-        let sha = j_str(mr, "sha")
-        let mb = pairs_json([("auto_merge", J.Bool(true)), ("sha", J.Str(sha))])
-        let .Some(arp) = mr_call(t, "PUT", "${mr_mr_path(repo, iid)}/merge", Body.Json { data: mb }, mut r) else {
-            if outfmt != "json" { r.write("$url\n") }
-            return
-        }
-        if !status_ok(arp) {
-            if outfmt != "json" { r.write("$url\n") }
-            let em = error_message(arp)
-            let why = if em != "" { em.clone() } else { reply_error(arp) }
-            r.fail("merge request created but auto-merge could not be enabled: $why")
-            return
-        }
-        if outfmt == "json" {
-            mr_emit_raw(crp, jq, mut r)
-        } else {
-            r.write("$url\n")
-            r.write("✓ Auto-merge enabled. Will merge when all checks pass.\n")
-        }
+        mr_create_auto_merge(t, repo, mr, iid, url, crp, outfmt, jq, mut r)
         return
     }
-
-    if outfmt == "json" {
-        mr_emit_raw(crp, jq, mut r)
-    } else {
-        r.write("$url\n")
-    }
+    mr_emit_or_text(crp, outfmt, jq, "$url\n", mut r)
 }
 
 // ---------------------------------------------------------------------------
@@ -1689,8 +1782,7 @@ fn mr_close(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, st
     if p.help() { r.write("Usage: glab mr close [<id> | <branch>]...\n"); return }
     let .Some(outfmt) = mr_output_format(p, mut r) else { return }
     let jq = mr_q(p)
-    let t = target_for(cfg, p.value("repo", ""), "")
-    let .Some(repo) = mr_repo_of(t, mut r) else { return }
+    let .Some((t, repo)) = mr_target_repo(cfg, p, mut r) else { return }
     let .Some(mrs) = mr_resolve_many(t, repo, p.rest, "opened", mut r) else { return }
     for m in mrs {
         if mr_check_mr(m, false, true, true, false, false, false, false, mut r) { return }
@@ -1713,8 +1805,7 @@ fn mr_reopen(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, s
     if p.help() { r.write("Usage: glab mr reopen [<id> | <branch>]...\n"); return }
     let .Some(outfmt) = mr_output_format(p, mut r) else { return }
     let jq = mr_q(p)
-    let t = target_for(cfg, p.value("repo", ""), "")
-    let .Some(repo) = mr_repo_of(t, mut r) else { return }
+    let .Some((t, repo)) = mr_target_repo(cfg, p, mut r) else { return }
     let .Some(mrs) = mr_resolve_many(t, repo, p.rest, "closed", mut r) else { return }
     for m in mrs {
         if mr_check_mr(m, false, false, true, true, false, false, false, mut r) { return }
@@ -1739,8 +1830,7 @@ fn mr_approve(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, 
     let .Some(outfmt) = mr_output_format(p, mut r) else { return }
     let jq = mr_q(p)
     let sha = p.value("sha", "")
-    let t = target_for(cfg, p.value("repo", ""), "")
-    let .Some(repo) = mr_repo_of(t, mut r) else { return }
+    let .Some((t, repo)) = mr_target_repo(cfg, p, mut r) else { return }
     let .Some(mrs) = mr_resolve_many(t, repo, p.rest, "opened", mut r) else { return }
     for m in mrs {
         if mr_check_mr(m, false, true, true, false, false, false, false, mut r) { return }
@@ -1762,8 +1852,7 @@ fn mr_revoke(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, s
     if p.help() { r.write("Usage: glab mr revoke [<id> | <branch>]...\n"); return }
     let .Some(outfmt) = mr_output_format(p, mut r) else { return }
     let jq = mr_q(p)
-    let t = target_for(cfg, p.value("repo", ""), "")
-    let .Some(repo) = mr_repo_of(t, mut r) else { return }
+    let .Some((t, repo)) = mr_target_repo(cfg, p, mut r) else { return }
     let .Some(mrs) = mr_resolve_many(t, repo, p.rest, "opened", mut r) else { return }
     for m in mrs {
         if mr_check_mr(m, false, true, true, false, false, false, false, mut r) { return }
@@ -1784,8 +1873,7 @@ fn mr_delete(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, s
     if p.help() { r.write("Usage: glab mr delete [<id> | <branch>]...\n"); return }
     let .Some(outfmt) = mr_output_format(p, mut r) else { return }
     let jq = mr_q(p)
-    let t = target_for(cfg, p.value("repo", ""), "")
-    let .Some(repo) = mr_repo_of(t, mut r) else { return }
+    let .Some((t, repo)) = mr_target_repo(cfg, p, mut r) else { return }
     let .Some(mrs) = mr_resolve_many(t, repo, p.rest, "any", mut r) else { return }
     for m in mrs {
         let iid = j_int(m, "iid")
@@ -1805,8 +1893,7 @@ fn mr_subscribe(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client
     if p.help() { r.write("Usage: glab mr subscribe [<id> | <branch>]...\n"); return }
     let .Some(outfmt) = mr_output_format(p, mut r) else { return }
     let jq = mr_q(p)
-    let t = target_for(cfg, p.value("repo", ""), "")
-    let .Some(repo) = mr_repo_of(t, mut r) else { return }
+    let .Some((t, repo)) = mr_target_repo(cfg, p, mut r) else { return }
     let .Some(mrs) = mr_resolve_many(t, repo, p.rest, "any", mut r) else { return }
     for m in mrs {
         if j_bool(m, "subscribed") {
@@ -1832,8 +1919,7 @@ fn mr_unsubscribe(words: [str], cfg: Config, mut r: CmdResult) needs { http.Clie
     if p.help() { r.write("Usage: glab mr unsubscribe [<id> | <branch>]...\n"); return }
     let .Some(outfmt) = mr_output_format(p, mut r) else { return }
     let jq = mr_q(p)
-    let t = target_for(cfg, p.value("repo", ""), "")
-    let .Some(repo) = mr_repo_of(t, mut r) else { return }
+    let .Some((t, repo)) = mr_target_repo(cfg, p, mut r) else { return }
     let .Some(mrs) = mr_resolve_many(t, repo, p.rest, "any", mut r) else { return }
     for m in mrs {
         if !j_bool(m, "subscribed") {
@@ -1857,16 +1943,8 @@ fn mr_todo(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std
     let specs: [FlagSpec] = [val("repo", 'R'), val("output", 'F'), val("jq", 0)]
     let .Some(p) = mr_parse(words, specs, mut r) else { return }
     if p.help() { r.write("Usage: glab mr todo [<id> | <branch>]\n"); return }
-    let .Some(outfmt) = mr_output_format(p, mut r) else { return }
-    let jq = mr_q(p)
-    if p.rest.len() > 1 {
-        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
-        return
-    }
-    let arg = if p.rest.len() > 0 { p.rest[0].clone() } else { "".clone() }
-    let t = target_for(cfg, p.value("repo", ""), "")
-    let .Some(repo) = mr_repo_of(t, mut r) else { return }
-    let .Some(m) = mr_resolve_full(t, repo, arg, "any", mut r) else { return }
+    let .Some(flow) = mr_single_flow(cfg, p, "any", mut r) else { return }
+    let (outfmt, jq, t, repo, m) = flow
     let iid = j_int(m, "iid")
     let .Some(rp) = mr_call(t, "POST", "${mr_mr_path(repo, iid)}/todo", Body.Json { data: "{}".clone() }, mut r) else { return }
     if rp.status == 304 {
@@ -1891,13 +1969,8 @@ fn mr_rebase(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, s
     if p.help() { r.write("Usage: glab mr rebase [<id> | <branch>] [flags]\n"); return }
     let .Some(outfmt) = mr_output_format(p, mut r) else { return }
     let jq = mr_q(p)
-    if p.rest.len() > 1 {
-        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
-        return
-    }
-    let arg = if p.rest.len() > 0 { p.rest[0].clone() } else { "".clone() }
-    let t = target_for(cfg, p.value("repo", ""), "")
-    let .Some(repo) = mr_repo_of(t, mut r) else { return }
+    let .Some(arg) = mr_single_arg(p, mut r) else { return }
+    let .Some((t, repo)) = mr_target_repo(cfg, p, mut r) else { return }
     let .Some(m) = mr_resolve_full(t, repo, arg, "opened", mut r) else { return }
     let iid = j_int(m, "iid")
     let body = pairs_json([("skip_ci", J.Bool(p.bool_of("skip-ci")))])
@@ -1913,16 +1986,8 @@ fn mr_issues(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, s
     let specs: [FlagSpec] = [val("repo", 'R'), val("output", 'F'), val("jq", 0)]
     let .Some(p) = mr_parse(words, specs, mut r) else { return }
     if p.help() { r.write("Usage: glab mr issues [<id> | <branch>]\n"); return }
-    let .Some(outfmt) = mr_output_format(p, mut r) else { return }
-    let jq = mr_q(p)
-    if p.rest.len() > 1 {
-        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
-        return
-    }
-    let arg = if p.rest.len() > 0 { p.rest[0].clone() } else { "".clone() }
-    let t = target_for(cfg, p.value("repo", ""), "")
-    let .Some(repo) = mr_repo_of(t, mut r) else { return }
-    let .Some(m) = mr_resolve_full(t, repo, arg, "any", mut r) else { return }
+    let .Some(flow) = mr_single_flow(cfg, p, "any", mut r) else { return }
+    let (outfmt, jq, t, repo, m) = flow
     let iid = j_int(m, "iid")
     let .Some(rp) = mr_get_ok(t, "${mr_mr_path(repo, iid)}/closes_issues", mut r) else { return }
     let now_epoch = mr_reply_date_epoch(rp)
@@ -1930,11 +1995,7 @@ fn mr_issues(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, s
         .Some(v) => parse_i64(v) ?? 0,
         .None => 0,
     }
-    if outfmt == "json" {
-        mr_emit_raw(rp, jq, mut r)
-        return
-    }
-    let .Some(j) = mr_reply_j(rp, mut r) else { return }
+    let .Some(j) = mr_finish_reply_j(rp, outfmt, jq, mut r) else { return }
     let arr: Vec<J> = match j { .Arr(xs) => xs, _ => [] }
     let count = arr.len()
     let denom = if x_total != 0 { x_total } else { count.to_i64() }
@@ -1965,6 +2026,72 @@ fn mr_issues(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, s
     r.write_bytes(out.view_of())
 }
 
+fn mr_for_issue_id(p: Parsed, mut r: CmdResult) -> Option<i64> {
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return .None
+    }
+    let idv = p.rest[0].clone()
+    let cleaned = if idv.starts_with("#") { idv[1..idv.len()].clone() } else { idv.clone() }
+    let parsed = parse_i64(cleaned)
+    let .Some(n) = parsed else {
+        r.fail("invalid issue ID: $idv")
+        return .None
+    }
+    .Some(n)
+}
+
+fn mr_for_assignees(p: Parsed) -> Vec<J> {
+    let ids: Vec<J> = []
+    let assignee_val = p.value("assignee", "")
+    if assignee_val != "" {
+        for part in assignee_val.split(",") {
+            let s = part.trim().clone()
+            let clean = s.replace("[", "").replace("]", "").trim().clone()
+            if clean.len() == 0 { continue }
+            let n = parse_i64(clean) ?? 0
+            ids.push(.Int(n))
+        }
+    }
+    ids
+}
+
+fn mr_for_pairs(p: Parsed, issue: J, issue_iid: i64, source_branch: str, target_branch: str) -> Vec<(str, J)> {
+    let issue_title = j_str(issue, "title")
+    let base_title = "Resolve \"$issue_title\""
+    let draft = if p.has("draft") { p.bool_of("draft") } else { true }
+    let is_wip = p.bool_of("wip")
+    let title = if is_wip {
+        "WIP: $base_title"
+    } else if draft {
+        "Draft: $base_title"
+    } else {
+        base_title
+    }
+    let pairs: Vec<(str, J)> = []
+    pairs.push(("title", J.Str(title)))
+    pairs.push(("description", J.Str("Closes #$issue_iid")))
+    pairs.push(("source_branch", J.Str(source_branch.clone())))
+    pairs.push(("target_branch", J.Str(target_branch.clone())))
+    let merge_label = p.value("label", "")
+    if p.bool_of("with-labels") {
+        let issue_labels = j_arr(issue, "labels")
+        if issue_labels.len() > 0 { pairs.push(("labels", .Arr(issue_labels))) }
+    } else if merge_label != "" {
+        pairs.push(("labels", mr_names_j([merge_label.clone()])))
+    }
+    let ids = mr_for_assignees(p)
+    if ids.len() > 0 { pairs.push(("assignee_ids", .Arr(ids))) }
+    if p.has("milestone") {
+        let mv = p.value("milestone", "-1")
+        let mnum = parse_i64(mv) ?? -1
+        if mnum >= 0 { pairs.push(("milestone_id", .Int(mnum))) }
+    }
+    if p.bool_of("allow-collaboration") { pairs.push(("allow_collaboration", J.Bool(true))) }
+    if p.bool_of("remove-source-branch") { pairs.push(("remove_source_branch", J.Bool(true))) }
+    pairs
+}
+
 fn mr_for(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let specs: [FlagSpec] = [
         val("repo", 'R'), val("output", 'F'), val("jq", 0),
@@ -1976,19 +2103,8 @@ fn mr_for(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.
     if p.help() { r.write("Usage: glab mr for <issue>\n"); return }
     let .Some(outfmt) = mr_output_format(p, mut r) else { return }
     let jq = mr_q(p)
-    if p.rest.len() != 1 {
-        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
-        return
-    }
-    let idv = p.rest[0].clone()
-    let cleaned = if idv.starts_with("#") { idv[1..idv.len()].clone() } else { idv.clone() }
-    let parsed = parse_i64(cleaned)
-    let .Some(issue_in) = parsed else {
-        r.fail("invalid issue ID: $idv")
-        return
-    }
-    let t = target_for(cfg, p.value("repo", ""), "")
-    let .Some(repo) = mr_repo_of(t, mut r) else { return }
+    let .Some(issue_in) = mr_for_issue_id(p, mut r) else { return }
+    let .Some((t, repo)) = mr_target_repo(cfg, p, mut r) else { return }
     let .Some(issue) = mr_fetch_issue(t, repo, issue_in, mut r) else { return }
     let fi = j_int(issue, "iid")
     let issue_iid = if fi > 0 { fi } else { issue_in }
@@ -2001,50 +2117,7 @@ fn mr_for(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.
     }
     let issue_branch = "$issue_iid-${mr_slug(issue_title.clone())}"
     let .Some(source_branch) = mr_create_unique_branch(t, repo, issue_branch, target_branch, mut r) else { return }
-
-    let base_title = "Resolve \"$issue_title\""
-    let draft = if p.has("draft") { p.bool_of("draft") } else { true }
-    let is_wip = p.bool_of("wip")
-    let title = if is_wip {
-        "WIP: $base_title"
-    } else if draft {
-        "Draft: $base_title"
-    } else {
-        base_title
-    }
-
-    let pairs: Vec<(str, J)> = []
-    pairs.push(("title", J.Str(title)))
-    pairs.push(("description", J.Str("Closes #$issue_iid")))
-    pairs.push(("source_branch", J.Str(source_branch.clone())))
-    pairs.push(("target_branch", J.Str(target_branch.clone())))
-
-    let merge_label = p.value("label", "")
-    if p.bool_of("with-labels") {
-        let issue_labels = j_arr(issue, "labels")
-        if issue_labels.len() > 0 { pairs.push(("labels", .Arr(issue_labels))) }
-    } else if merge_label != "" {
-        pairs.push(("labels", mr_names_j([merge_label.clone()])))
-    }
-    let assignee_val = p.value("assignee", "")
-    if assignee_val != "" {
-        let ids: Vec<J> = []
-        for part in assignee_val.split(",") {
-            let s = part.trim().clone()
-            let clean = s.replace("[", "").replace("]", "").trim().clone()
-            if clean.len() == 0 { continue }
-            let n = parse_i64(clean) ?? 0
-            ids.push(.Int(n))
-        }
-        if ids.len() > 0 { pairs.push(("assignee_ids", .Arr(ids))) }
-    }
-    if p.has("milestone") {
-        let mv = p.value("milestone", "-1")
-        let mnum = parse_i64(mv) ?? -1
-        if mnum >= 0 { pairs.push(("milestone_id", .Int(mnum))) }
-    }
-    if p.bool_of("allow-collaboration") { pairs.push(("allow_collaboration", J.Bool(true))) }
-    if p.bool_of("remove-source-branch") { pairs.push(("remove_source_branch", J.Bool(true))) }
+    let pairs = mr_for_pairs(p, issue, issue_iid, source_branch, target_branch)
 
     let body = pairs_json(pairs)
     let .Some(rp) = mr_post_json(t, "${project_path(repo)}/merge_requests", body, mut r) else { return }
@@ -2060,47 +2133,30 @@ fn mr_for(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.
 // mr merge
 // ---------------------------------------------------------------------------
 
-fn mr_merge(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let specs: [FlagSpec] = [
-        val("repo", 'R'), val("output", 'F'), val("jq", 0),
-        val("sha", 0), sw("remove-source-branch", 'd'), sw("auto-merge", 0),
-        val("when-pipeline-succeeds", 0), val("message", 'm'),
-        val("squash-message", 0), sw("squash", 's'), sw("rebase", 'r'),
-        sw("yes", 'y'), sw("skip-ci", 0), sw("merge-when-pipeline-succeeds", 0),
-    ]
-    let .Some(p) = mr_parse(words, specs, mut r) else { return }
-    if p.help() { r.write("Usage: glab mr merge [<id> | <branch>] [flags]\n"); return }
-    let .Some(outfmt) = mr_output_format(p, mut r) else { return }
-    let jq = mr_q(p)
-    if p.rest.len() > 1 {
-        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
-        return
-    }
+fn mr_merge_validate(p: Parsed, mut r: CmdResult) -> bool {
     if p.has("squash") && p.has("rebase") {
         r.fail("if any flags in the group [squash rebase] are set none of the others can be; [squash rebase] were all set")
-        return
+        return false
     }
     if p.value("squash-message", "") != "" && !p.bool_of("squash") {
         r.fail("--squash-message can only be used with --squash")
-        return
+        return false
     }
-    let sha = p.value("sha", "")
-    if sha != "" && p.bool_of("rebase") {
+    if p.value("sha", "") != "" && p.bool_of("rebase") {
         r.fail("if any flags in the group [sha rebase] are set none of the others can be; [sha rebase] were all set")
-        return
+        return false
     }
-    let arg = if p.rest.len() > 0 { p.rest[0].clone() } else { "".clone() }
-    let t = target_for(cfg, p.value("repo", ""), "")
-    let .Some(repo) = mr_repo_of(t, mut r) else { return }
-    let .Some(m) = mr_resolve_full(t, repo, arg, "opened", mut r) else { return }
-    if mr_check_mr(m, true, true, true, false, true, true, true, mut r) { return }
-    let iid = j_int(m, "iid")
+    true
+}
 
-    let squash = p.bool_of("squash")
-    let rebase = p.bool_of("rebase")
+fn mr_merge_auto_flag(p: Parsed) -> bool {
     let auto = true
     if p.has("when-pipeline-succeeds") { auto = p.bool_of("when-pipeline-succeeds") }
     if p.has("auto-merge") { auto = p.bool_of("auto-merge") }
+    auto
+}
+
+fn mr_merge_check_pipeline(m: J, auto: bool, mut r: CmdResult) -> bool {
     let pl0 = j_get(m, "pipeline")
     if auto && (pl0 is .Obj(_)) {
         let st0 = j_str(pl0, "status")
@@ -2108,15 +2164,20 @@ fn mr_merge(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, st
             r.write("x Pipeline status: $st0\n")
             r.write("x Cannot perform merge action\n")
             r.code = 1
-            return
+            return true
         }
     }
-    if rebase {
-        let rb = pairs_json([("skip_ci", J.Bool(p.bool_of("skip-ci")))])
-        let .Some(rrp) = mr_put_json(t, "${mr_mr_path(repo, iid)}/rebase", rb, mut r) else { return }
-        let _ = rrp
-    }
+    false
+}
 
+fn mr_merge_rebase(t: Target, repo: RepoRef, iid: i64, p: Parsed, mut r: CmdResult) -> bool needs { http.Client } {
+    let rb = pairs_json([("skip_ci", J.Bool(p.bool_of("skip-ci")))])
+    let .Some(rrp) = mr_put_json(t, "${mr_mr_path(repo, iid)}/rebase", rb, mut r) else { return false }
+    let _ = rrp
+    true
+}
+
+fn mr_merge_pairs(p: Parsed, sha: str, squash: bool, auto: bool, m: J) -> Vec<(str, J)> {
     let pairs: Vec<(str, J)> = []
     let msg = p.value("message", "")
     if msg != "" { pairs.push(("merge_commit_message", J.Str(msg))) }
@@ -2124,17 +2185,14 @@ fn mr_merge(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, st
     if smsg != "" { pairs.push(("squash_commit_message", J.Str(smsg))) }
     if squash { pairs.push(("squash", J.Bool(true))) }
     if p.bool_of("remove-source-branch") { pairs.push(("should_remove_source_branch", J.Bool(true))) }
-    if sha != "" { pairs.push(("sha", J.Str(sha))) }
-    if auto && (pl0 is .Obj(_)) {
+    if sha != "" { pairs.push(("sha", J.Str(sha.clone()))) }
+    if auto && (j_get(m, "pipeline") is .Obj(_)) {
         pairs.push(("auto_merge", J.Bool(true)))
     }
-    let body = pairs_json(pairs)
-    let .Some(rp) = mr_put_json(t, "${mr_mr_path(repo, iid)}/merge", body, mut r) else { return }
-    if outfmt == "json" {
-        mr_emit_raw(rp, jq, mut r)
-        return
-    }
-    let .Some(m2) = mr_reply_j(rp, mut r) else { return }
+    pairs
+}
+
+fn mr_merge_report(m2: J, auto: bool, mut r: CmdResult) {
     if auto {
         let pl = j_get(m2, "pipeline")
         if !(pl is .Obj(_)) {
@@ -2160,6 +2218,44 @@ fn mr_merge(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, st
     }
     let url = j_str(m2, "web_url")
     r.write("$url\n")
+}
+
+fn mr_merge(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [
+        val("repo", 'R'), val("output", 'F'), val("jq", 0),
+        val("sha", 0), sw("remove-source-branch", 'd'), sw("auto-merge", 0),
+        val("when-pipeline-succeeds", 0), val("message", 'm'),
+        val("squash-message", 0), sw("squash", 's'), sw("rebase", 'r'),
+        sw("yes", 'y'), sw("skip-ci", 0), sw("merge-when-pipeline-succeeds", 0),
+    ]
+    let .Some(p) = mr_parse(words, specs, mut r) else { return }
+    if p.help() { r.write("Usage: glab mr merge [<id> | <branch>] [flags]\n"); return }
+    let .Some(outfmt) = mr_output_format(p, mut r) else { return }
+    let jq = mr_q(p)
+    let .Some(arg) = mr_single_arg(p, mut r) else { return }
+    if !mr_merge_validate(p, mut r) { return }
+    let sha = p.value("sha", "")
+    let .Some((t, repo)) = mr_target_repo(cfg, p, mut r) else { return }
+    let .Some(m) = mr_resolve_full(t, repo, arg, "opened", mut r) else { return }
+    if mr_check_mr(m, true, true, true, false, true, true, true, mut r) { return }
+    let iid = j_int(m, "iid")
+
+    let squash = p.bool_of("squash")
+    let rebase = p.bool_of("rebase")
+    let auto = mr_merge_auto_flag(p)
+    if mr_merge_check_pipeline(m.clone(), auto, mut r) { return }
+    if rebase {
+        if !mr_merge_rebase(t, repo, iid, p, mut r) { return }
+    }
+
+    let body = pairs_json(mr_merge_pairs(p, sha, squash, auto, m))
+    let .Some(rp) = mr_put_json(t, "${mr_mr_path(repo, iid)}/merge", body, mut r) else { return }
+    if outfmt == "json" {
+        mr_emit_raw(rp, jq, mut r)
+        return
+    }
+    let .Some(m2) = mr_reply_j(rp, mut r) else { return }
+    mr_merge_report(m2, auto, mut r)
 }
 
 // ---------------------------------------------------------------------------
@@ -2279,94 +2375,52 @@ fn mr_rerequest_review(t: Target, repo: RepoRef, iid: i64, rid: i64) -> str need
     "".clone()
 }
 
-fn mr_update(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let specs: [FlagSpec] = [
-        val("repo", 'R'), val("output", 'F'), val("jq", 0),
-        val("state", 0), sw("draft", 0), sw("ready", 'r'), sw("wip", 0),
-        val("title", 't'), sw("lock-discussion", 0), sw("unlock-discussion", 0),
-        val("description", 'd'), val("description-file", 0),
-        val("label", 'l'), val("unlabel", 'u'),
-        val("assignee", 'a'), val("reviewer", 0), val("re-request-review", 0),
-        sw("unassign", 0), sw("squash-before-merge", 0), sw("remove-source-branch", 0),
-        val("milestone", 'm'), val("target-branch", 0), val("merge-after", 0),
-        sw("fill", 'f'), sw("fill-title", 0), sw("fill-description", 0),
-        sw("fill-commit-body", 0), sw("yes", 'y'), val("attach", 0), val("template", 0),
-    ]
-    let .Some(p) = mr_parse(words, specs, mut r) else { return }
-    if p.help() {
-        r.write("Usage: glab mr update [<id> | <branch>] [flags]\n\nUpdate a merge request.\n")
-        return
-    }
-    let .Some(outfmt) = mr_output_format(p, mut r) else { return }
-    let jq = mr_q(p)
-    if p.rest.len() > 1 {
-        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
-        return
-    }
+fn mr_update_validate(p: Parsed, mut r: CmdResult) -> bool {
     let fill = p.bool_of("fill")
     let fill_title = p.bool_of("fill-title")
     let fill_desc = p.bool_of("fill-description")
     if p.bool_of("fill-commit-body") && !(fill || fill_desc) {
         r.fail("--fill-commit-body should be used with --fill or --fill-description")
-        return
+        return false
     }
     if (fill || fill_title || fill_desc) && !p.bool_of("yes") {
         r.fail("--yes required with --fill, --fill-title or --fill-description for non-interactive mode")
-        return
+        return false
     }
     if p.has("unassign") && p.has("assignee") {
         r.fail("--assignee and --unassign are mutually exclusive")
-        return
+        return false
     }
     if p.bool_of("lock-discussion") && p.bool_of("unlock-discussion") {
         r.fail("--lock-discussion and --unlock-discussion can't be used together")
-        return
+        return false
     }
     if p.has("reviewer") && p.has("re-request-review") {
         r.fail("if any flags in the group [reviewer re-request-review] are set none of the others can be; [reviewer re-request-review] were all set")
-        return
+        return false
     }
+    true
+}
+
+fn mr_update_rer_names(p: Parsed) -> Vec<str> {
     let rer_names: Vec<str> = []
     for raw in p.all("re-request-review") {
         let v = raw.trim().clone()
         if v.len() == 0 { continue }
         for part in v.split(",") { rer_names.push(part.trim().clone()) }
     }
-    if p.has("re-request-review") && rer_names.len() == 0 {
-        r.fail("--re-request-review requires at least one username")
-        return
-    }
+    rer_names
+}
 
-    let arg = if p.rest.len() > 0 { p.rest[0].clone() } else { "".clone() }
-    let t = target_for(cfg, p.value("repo", ""), "")
-    let .Some(repo) = mr_repo_of(t, mut r) else { return }
-    let state = p.value("state", "any")
-    let .Some(m) = mr_resolve_full(t, repo, arg, state, mut r) else { return }
-    let iid = j_int(m, "iid")
-    let actions: Vec<str> = []
-
-    let desc_val = p.value("description", "")
-    let desc_file = p.value("description-file", "")
-    let mut_desc = false
+fn mr_update_description(p: Parsed, mut r: CmdResult) -> Option<(str, bool)> needs { std.sys.Stdio, std.sys.Fs } {
     if p.has("description-file") {
-        let content = if desc_file == "-" {
-            mr_read_stdin()
-        } else {
-            match read_file_text(desc_file) {
-                .Some(s) => s,
-                .None => {
-                    r.fail("failed to read description file: $desc_file")
-                    return
-                },
-            }
-        }
-        desc_val = content
-        mut_desc = true
+        return mr_read_desc_file(p, mut r)
     }
+    .Some((p.value("description", ""), false))
+}
 
-    let pairs: Vec<(str, J)> = []
-    let cur_title = j_str(m, "title")
-    let new_title = cur_title.clone()
+fn mr_update_title(m: J, p: Parsed, fill: bool, fill_title: bool, mut pairs: Vec<(str, J)>, mut actions: Vec<str>) {
+    let new_title = j_str(m, "title")
     let title_changed = !p.bool_of("fill-description")
     let explicit_title = p.value("title", "")
     if explicit_title != "" {
@@ -2393,7 +2447,9 @@ fn mr_update(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, s
         actions.push("marked as ready".clone())
     }
     if title_changed { pairs.push(("title", J.Str(new_title.clone()))) }
+}
 
+fn mr_update_basic_pairs(p: Parsed, desc_val: str, mut_desc: bool, mut pairs: Vec<(str, J)>, mut actions: Vec<str>) {
     if p.bool_of("lock-discussion") {
         pairs.push(("discussion_locked", J.Bool(true)))
         actions.push("locked discussion".clone())
@@ -2401,12 +2457,10 @@ fn mr_update(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, s
         pairs.push(("discussion_locked", J.Bool(false)))
         actions.push("unlocked discussion".clone())
     }
-
     if mut_desc || desc_val != "" {
         pairs.push(("description", J.Str(desc_val.clone())))
         actions.push("updated body".clone())
     }
-
     let add_labels = p.sliced("label")
     if add_labels.len() > 0 {
         pairs.push(("add_labels", mr_names_j(add_labels.clone())))
@@ -2417,48 +2471,43 @@ fn mr_update(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, s
         pairs.push(("remove_labels", mr_names_j(rm_labels.clone())))
         actions.push("removed labels ${std.text.join(rm_labels, " ")}")
     }
-
     let target_branch = p.value("target-branch", "")
     if target_branch != "" {
         pairs.push(("target_branch", J.Str(target_branch.clone())))
         actions.push("set target branch to \"$target_branch\"")
     }
-    if p.has("milestone") {
-        let mv = p.value("milestone", "")
-        if mv == "" {
-            pairs.push(("milestone_id", J.Int(0)))
-            actions.push("unassigned milestone".clone())
-        } else if mv == "0" {
-            pairs.push(("milestone_id", J.Int(0)))
-            actions.push("added milestone \"0\"")
-        } else {
-            let .Some(mid) = mr_milestone_id(t, repo, mv.clone(), mut r) else { return }
-            pairs.push(("milestone_id", J.Int(mid)))
-            actions.push("added milestone \"$mv\"")
-        }
+}
+
+fn mr_update_milestone(t: Target, repo: RepoRef, p: Parsed, mut pairs: Vec<(str, J)>, mut actions: Vec<str>, mut r: CmdResult) -> bool needs { http.Client } {
+    if !p.has("milestone") { return true }
+    let mv = p.value("milestone", "")
+    if mv == "" {
+        pairs.push(("milestone_id", J.Int(0)))
+        actions.push("unassigned milestone".clone())
+    } else if mv == "0" {
+        pairs.push(("milestone_id", J.Int(0)))
+        actions.push("added milestone \"0\"")
+    } else {
+        let .Some(mid) = mr_milestone_id(t, repo, mv.clone(), mut r) else { return false }
+        pairs.push(("milestone_id", J.Int(mid)))
+        actions.push("added milestone \"$mv\"")
     }
-    if p.has("unassign") && p.bool_of("unassign") {
-        pairs.push(("assignee_ids", mr_ids_j([0])))
-        actions.push("unassigned all users".clone())
-    }
-    let assignee_items = p.sliced("assignee")
-    if assignee_items.len() > 0 {
-        let existing_ids = mr_existing_ids(m, "assignees")
-        let existing_names = mr_existing_names(m, "assignees")
-        let aacts = mr_assign_actions(assignee_items.clone(), false)
-        for act in aacts { actions.push(act.clone()) }
-        let .Some(ids) = mr_parse_assignments(assignee_items, existing_ids, existing_names, t, mut r) else { return }
-        pairs.push(("assignee_ids", mr_ids_j(ids)))
-    }
-    let reviewer_items = p.sliced("reviewer")
-    if reviewer_items.len() > 0 {
-        let existing_ids = mr_existing_ids(m, "reviewers")
-        let existing_names = mr_existing_names(m, "reviewers")
-        let racts = mr_assign_actions(reviewer_items.clone(), true)
-        for act in racts { actions.push(act.clone()) }
-        let .Some(ids) = mr_parse_assignments(reviewer_items, existing_ids, existing_names, t, mut r) else { return }
-        pairs.push(("reviewer_ids", mr_ids_j(ids)))
-    }
+    true
+}
+
+fn mr_update_people(t: Target, m: J, p: Parsed, slice_key: str, field_key: str, out_key: str, reviewer: bool, mut pairs: Vec<(str, J)>, mut actions: Vec<str>, mut r: CmdResult) -> bool needs { http.Client } {
+    let items = p.sliced(slice_key)
+    if items.len() == 0 { return true }
+    let existing_ids = mr_existing_ids(m, field_key)
+    let existing_names = mr_existing_names(m, field_key)
+    let acts = mr_assign_actions(items.clone(), reviewer)
+    for act in acts { actions.push(act.clone()) }
+    let .Some(ids) = mr_parse_assignments(items, existing_ids, existing_names, t, mut r) else { return false }
+    pairs.push((out_key.clone(), mr_ids_j(ids)))
+    true
+}
+
+fn mr_update_toggles(p: Parsed, m: J, mut pairs: Vec<(str, J)>, mut actions: Vec<str>) {
     if p.bool_of("remove-source-branch") {
         let cur = j_bool(m, "force_remove_source_branch")
         pairs.push(("remove_source_branch", J.Bool(!cur)))
@@ -2476,7 +2525,9 @@ fn mr_update(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, s
         pairs.push(("merge_after", J.Str(merge_after.clone())))
         actions.push("set merge after to $merge_after")
     }
+}
 
+fn mr_update_rerequest_ids(m: J, rer_names: Vec<str>, mut r: CmdResult) -> Option<(Vec<i64>, Vec<str>)> {
     let rer_ids: Vec<i64> = []
     let rer_users: Vec<str> = []
     if rer_names.len() > 0 {
@@ -2486,7 +2537,7 @@ fn mr_update(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, s
             let clean = if n.starts_with("@") { n[1..n.len()].clone() } else { n.clone() }
             if clean == "" {
                 r.fail("--re-request-review: usernames must not be blank")
-                return
+                return .None
             }
             let found_id: i64 = 0
             let found_name = ""
@@ -2499,7 +2550,7 @@ fn mr_update(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, s
             }
             if found_id <= 0 {
                 r.fail("--re-request-review: $clean is not a reviewer of this merge request")
-                return
+                return .None
             }
             if !rer_ids.contains(found_id) {
                 rer_ids.push(found_id)
@@ -2507,19 +2558,10 @@ fn mr_update(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, s
             }
         }
     }
+    .Some((rer_ids, rer_users))
+}
 
-    let do_put = pairs.len() > 0 || rer_ids.len() == 0
-    let last_reply: Option<Reply> = .None
-    let mr_after = m.clone()
-    if do_put {
-        if outfmt != "json" { r.write("- Updating merge request !$iid\n") }
-        let body = pairs_json(pairs)
-        let .Some(rp) = mr_put_json(t, mr_mr_path(repo, iid), body, mut r) else { return }
-        last_reply = .Some(rp.clone())
-        let .Some(m2) = mr_reply_j(rp, mut r) else { return }
-        mr_after = m2
-    }
-
+fn mr_update_run_rerequests(t: Target, repo: RepoRef, iid: i64, rer_ids: Vec<i64>, rer_users: Vec<str>, mut actions: Vec<str>, mut r: CmdResult) -> Vec<str> needs { http.Client } {
     let errs: Vec<str> = []
     for i in 0..rer_ids.len() {
         let rid = rer_ids[i]
@@ -2531,7 +2573,10 @@ fn mr_update(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, s
             errs.push("failed to re-request review from @$rname: $rerr")
         }
     }
+    errs
+}
 
+fn mr_update_finish(outfmt: str, jq: str, last_reply: Option<Reply>, mr_after: J, actions: Vec<str>, errs: Vec<str>, mut r: CmdResult) {
     if outfmt == "json" {
         match last_reply {
             .Some(rp) => mr_emit_raw(rp, jq, mut r),
@@ -2545,26 +2590,82 @@ fn mr_update(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, s
     if errs.len() > 0 { r.fail(errs[0].clone()) }
 }
 
+fn mr_update(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [
+        val("repo", 'R'), val("output", 'F'), val("jq", 0),
+        val("state", 0), sw("draft", 0), sw("ready", 'r'), sw("wip", 0),
+        val("title", 't'), sw("lock-discussion", 0), sw("unlock-discussion", 0),
+        val("description", 'd'), val("description-file", 0),
+        val("label", 'l'), val("unlabel", 'u'),
+        val("assignee", 'a'), val("reviewer", 0), val("re-request-review", 0),
+        sw("unassign", 0), sw("squash-before-merge", 0), sw("remove-source-branch", 0),
+        val("milestone", 'm'), val("target-branch", 0), val("merge-after", 0),
+        sw("fill", 'f'), sw("fill-title", 0), sw("fill-description", 0),
+        sw("fill-commit-body", 0), sw("yes", 'y'), val("attach", 0), val("template", 0),
+    ]
+    let .Some(p) = mr_parse(words, specs, mut r) else { return }
+    if p.help() {
+        r.write("Usage: glab mr update [<id> | <branch>] [flags]\n\nUpdate a merge request.\n")
+        return
+    }
+    let .Some(outfmt) = mr_output_format(p, mut r) else { return }
+    let jq = mr_q(p)
+    let .Some(arg) = mr_single_arg(p, mut r) else { return }
+    if !mr_update_validate(p, mut r) { return }
+    let rer_names = mr_update_rer_names(p)
+    if p.has("re-request-review") && rer_names.len() == 0 {
+        r.fail("--re-request-review requires at least one username")
+        return
+    }
+
+    let .Some((t, repo)) = mr_target_repo(cfg, p, mut r) else { return }
+    let state = p.value("state", "any")
+    let .Some(m) = mr_resolve_full(t, repo, arg, state, mut r) else { return }
+    let iid = j_int(m, "iid")
+    let actions: Vec<str> = []
+
+    let .Some(dp) = mr_update_description(p, mut r) else { return }
+    let (desc_val, mut_desc) = dp
+    let fill = p.bool_of("fill")
+    let fill_title = p.bool_of("fill-title")
+    let pairs: Vec<(str, J)> = []
+    mr_update_title(m.clone(), p, fill, fill_title, mut pairs, mut actions)
+    mr_update_basic_pairs(p, desc_val, mut_desc, mut pairs, mut actions)
+    if !mr_update_milestone(t, repo, p, mut pairs, mut actions, mut r) { return }
+    if p.has("unassign") && p.bool_of("unassign") {
+        pairs.push(("assignee_ids", mr_ids_j([0])))
+        actions.push("unassigned all users".clone())
+    }
+    if !mr_update_people(t, m.clone(), p, "assignee", "assignees", "assignee_ids", false, mut pairs, mut actions, mut r) { return }
+    if !mr_update_people(t, m.clone(), p, "reviewer", "reviewers", "reviewer_ids", true, mut pairs, mut actions, mut r) { return }
+    mr_update_toggles(p, m.clone(), mut pairs, mut actions)
+    let .Some(rr) = mr_update_rerequest_ids(m.clone(), rer_names, mut r) else { return }
+    let (rer_ids, rer_users) = rr
+
+    let do_put = pairs.len() > 0 || rer_ids.len() == 0
+    let last_reply: Option<Reply> = .None
+    let mr_after = m.clone()
+    if do_put {
+        if outfmt != "json" { r.write("- Updating merge request !$iid\n") }
+        let body = pairs_json(pairs)
+        let .Some(rp) = mr_put_json(t, mr_mr_path(repo, iid), body, mut r) else { return }
+        last_reply = .Some(rp.clone())
+        let .Some(m2) = mr_reply_j(rp, mut r) else { return }
+        mr_after = m2
+    }
+
+    let errs = mr_update_run_rerequests(t, repo, iid, rer_ids, rer_users, mut actions, mut r)
+    mr_update_finish(outfmt, jq, last_reply, mr_after, actions, errs, mut r)
+}
+
 // ---------------------------------------------------------------------------
 // Notes
 // ---------------------------------------------------------------------------
 
 fn mr_list_notes(t: Target, repo: RepoRef, iid: i64, mut r: CmdResult) -> Option<Vec<J>> needs { http.Client } {
-    let next = "${mr_mr_path(repo, iid)}/notes?per_page=30"
-    let all: Vec<J> = []
-    let loops: u64 = 0
-    while next != "" && loops < 500 {
-        let .Some(rp) = mr_get_ok(t, next, mut r) else { return .None }
-        let link = match rp.header("Link") { .Some(v) => v, .None => "" }
-        let .Some(j) = mr_reply_j(rp, mut r) else { return .None }
-        match j { .Arr(xs) => { for x in xs { all.push(x.clone()) } }, _ => () }
-        next = ""
-        match link_next(link) {
-            .Some(u) => { next = u.clone() },
-            .None => (),
-        }
-        loops += 1
-    }
+    let first = "${mr_mr_path(repo, iid)}/notes?per_page=30"
+    let .Some(pair) = mr_paged_get(t, first, mut r) else { return .None }
+    let (all, _date) = pair
     .Some(all)
 }
 
@@ -2618,11 +2719,7 @@ fn mr_find_discussion_prefix(discs: Vec<J>, prefix: str, mut r: CmdResult) -> Op
 }
 
 fn mr_put_resolve_note(t: Target, repo: RepoRef, iid: i64, note_id: i64, resolved: bool, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
-    let .Some(discs) = mr_fetch_discussions_all(t, repo, iid, mut r) else { return .None }
-    let .Some(pair) = mr_find_note(discs, note_id) else {
-        r.fail("note $note_id not found in merge request !$iid")
-        return .None
-    }
+    let .Some(pair) = mr_find_note_disc(t, repo, iid, note_id, mut r) else { return .None }
     let (disc_id, _note) = pair
     let body = pairs_json([("resolved", J.Bool(resolved))])
     mr_put_json(t, "${mr_mr_path(repo, iid)}/discussions/$disc_id", body, mut r)
@@ -2652,6 +2749,170 @@ fn mr_note_helper_body(p: Parsed, file_body: bool, mut r: CmdResult) -> Option<s
     .Some(body)
 }
 
+fn mr_note_required_body(p: Parsed, file_body: bool, mut r: CmdResult) -> Option<str> needs { std.sys.Stdio, std.sys.Fs } {
+    let .Some(body) = mr_note_helper_body(p, file_body, mut r) else { return .None }
+    if body.trim().len() == 0 {
+        r.fail("aborted: note has an empty message")
+        return .None
+    }
+    .Some(body)
+}
+
+fn mr_note_post_done(rp: Reply, outfmt: str, jq: str, url: str, mut r: CmdResult) -> Option<J> {
+    if rp.status == 202 {
+        if outfmt == "json" { mr_emit_raw(rp, jq, mut r) }
+        else { r.write("Submitted quick actions only, so no comment was created. $url\n") }
+        return .None
+    }
+    if outfmt == "json" {
+        mr_emit_raw(rp, jq, mut r)
+        return .None
+    }
+    mr_reply_j(rp, mut r)
+}
+
+fn mr_note_finish_created(rp: Reply, outfmt: str, jq: str, url: str, mut r: CmdResult) {
+    let .Some(nj) = mr_note_post_done(rp, outfmt, jq, url.clone(), mut r) else { return }
+    let nid = j_int(nj, "id")
+    r.write("$url#note_$nid\n")
+}
+
+struct mr_NoteCreateOpts { reply: str, internal: bool, resolvable: bool }
+
+fn mr_note_create_check_groups(p: Parsed, mut r: CmdResult) -> bool {
+    if p.has("reply") && p.has("unique") {
+        r.fail("if any flags in the group [reply unique] are set none of the others can be; [reply unique] were all set")
+        return false
+    }
+    if p.has("reply") && p.has("file") {
+        r.fail("if any flags in the group [file reply] are set none of the others can be; [file reply] were all set")
+        return false
+    }
+    if p.has("unique") && p.has("file") {
+        r.fail("if any flags in the group [file unique] are set none of the others can be; [file unique] were all set")
+        return false
+    }
+    if p.has("line") && p.has("old-line") {
+        r.fail("if any flags in the group [line old-line] are set none of the others can be; [line old-line] were all set")
+        return false
+    }
+    if p.has("internal") && p.has("file") {
+        r.fail("if any flags in the group [file internal] are set none of the others can be; [file internal] were all set")
+        return false
+    }
+    if p.has("unique") && p.has("attach") {
+        r.fail("if any flags in the group [attach unique] are set none of the others can be; [attach unique] were all set")
+        return false
+    }
+    true
+}
+
+fn mr_note_create_opts(p: Parsed, mut r: CmdResult) -> Option<mr_NoteCreateOpts> {
+    if !mr_note_create_check_groups(p, mut r) { return .None }
+    let reply = p.value("reply", "")
+    let file = p.value("file", "")
+    let line = p.value("line", "")
+    let old_line = p.value("old-line", "")
+    let internal = p.bool_of("internal")
+    let resolvable = true
+    if p.has("resolvable") { resolvable = p.bool_of("resolvable") }
+    if internal && reply == "" {
+        if p.has("resolvable") && resolvable {
+            r.fail("--internal cannot be used with --resolvable=true")
+            return .None
+        }
+        resolvable = false
+    }
+    if !resolvable && reply != "" {
+        r.fail("--resolvable=false cannot be used with --reply")
+        return .None
+    }
+    if !resolvable && file != "" {
+        r.fail("--resolvable=false cannot be used with --file, --line, or --old-line")
+        return .None
+    }
+    if (line != "" || old_line != "") && file == "" {
+        r.fail("--line and --old-line require --file")
+        return .None
+    }
+    if reply != "" && reply.len() < 8 {
+        r.fail("discussion ID prefix must be at least 8 characters, got ${reply.len()}")
+        return .None
+    }
+    .Some(mr_NoteCreateOpts { reply: reply, internal: internal, resolvable: resolvable })
+}
+
+fn mr_note_list_keep(d: J, ntype: str, nstate: str, file_path: str) -> bool {
+    let notes = j_arr(d, "notes")
+    if notes.len() == 0 { return false }
+    let first = notes[0].clone()
+    let is_system = j_bool(first, "system")
+    let pos = j_get(first, "position")
+    let is_diff = !is_system && (pos is .Obj(_))
+    let is_general = !is_system && !(pos is .Obj(_))
+    let ok_type = ntype == "all" || (ntype == "system" && is_system) || (ntype == "diff" && is_diff) || (ntype == "general" && is_general)
+    if !ok_type { return false }
+    if nstate != "all" && !mr_disc_state_matches(d.clone(), nstate) { return false }
+    if file_path != "" {
+        if !(pos is .Obj(_)) { return false }
+        let np = j_str(pos, "new_path")
+        let op = j_str(pos, "old_path")
+        if np != file_path && op != file_path { return false }
+    }
+    true
+}
+
+fn mr_note_locate(p: Parsed, cfg: Config, mut r: CmdResult) -> Option<(Target, RepoRef, i64, i64, str, str)> needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let .Some(targ) = mr_note_target(p.rest, mut r) else { return .None }
+    let (mr_args, note_id) = targ
+    if mr_args.len() > 1 {
+        r.fail("accepts at most 2 arg(s), received ${p.rest.len()}")
+        return .None
+    }
+    let arg = if mr_args.len() > 0 { mr_args[0].clone() } else { "".clone() }
+    let .Some((t, repo)) = mr_target_repo(cfg, p, mut r) else { return .None }
+    let .Some(m) = mr_resolve_full(t, repo, arg, "any", mut r) else { return .None }
+    let iid = j_int(m, "iid")
+    let url = j_str(m, "web_url")
+    let .Some(pair) = mr_find_note_disc(t, repo, iid, note_id, mut r) else { return .None }
+    let (disc_id, _note) = pair
+    .Some((t, repo, iid, note_id, disc_id, url))
+}
+
+fn mr_find_note_disc(t: Target, repo: RepoRef, iid: i64, note_id: i64, mut r: CmdResult) -> Option<(str, J)> needs { http.Client } {
+    let .Some(discs) = mr_fetch_discussions_all(t, repo, iid, mut r) else { return .None }
+    let .Some(pair) = mr_find_note(discs, note_id) else {
+        r.fail("note $note_id not found in merge request !$iid")
+        return .None
+    }
+    .Some(pair)
+}
+
+fn mr_disc_resolve_emit(t: Target, repo: RepoRef, iid: i64, disc_id: str, want_resolved: bool, outfmt: str, jq: str, mut r: CmdResult) -> bool needs { http.Client } {
+    let body = pairs_json([("resolved", J.Bool(want_resolved))])
+    let .Some(rp) = mr_put_json(t, "${mr_mr_path(repo, iid)}/discussions/$disc_id", body, mut r) else { return false }
+    if outfmt == "json" {
+        mr_emit_raw(rp, jq, mut r)
+    } else {
+        let past = if want_resolved { "resolved".clone() } else { "reopened".clone() }
+        r.write("✓ Discussion $past (${mr_trunc_disc(disc_id)} in !$iid)\n")
+    }
+    true
+}
+
+fn mr_note_try_resolve(t: Target, repo: RepoRef, iid: i64, raw: str, resolved: bool, label: str, outfmt: str, jq: str, mut r: CmdResult) -> bool needs { http.Client } {
+    if raw == "" { return false }
+    let rid = parse_i64(raw) ?? 0
+    if rid <= 0 { return false }
+    let .Some(rp) = mr_put_resolve_note(t, repo, iid, rid, resolved, mut r) else { return true }
+    if outfmt == "json" {
+        mr_emit_raw(rp, jq, mut r)
+    } else {
+        r.write("✓ Discussion $label (note #$rid in !$iid)\n")
+    }
+    true
+}
+
 fn mr_note_default(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let specs: [FlagSpec] = [
         val("repo", 'R'), val("output", 'F'), val("jq", 0),
@@ -2662,51 +2923,15 @@ fn mr_note_default(words: [str], cfg: Config, mut r: CmdResult) needs { http.Cli
         r.write("Usage: glab mr note [<id> | <branch>] [flags]\n\nComment on a merge request.\n")
         return
     }
-    let .Some(outfmt) = mr_output_format(p, mut r) else { return }
-    let jq = mr_q(p)
-    if p.rest.len() > 1 {
-        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
-        return
-    }
-    let arg = if p.rest.len() > 0 { p.rest[0].clone() } else { "".clone() }
-    let t = target_for(cfg, p.value("repo", ""), "")
-    let .Some(repo) = mr_repo_of(t, mut r) else { return }
-    let .Some(m) = mr_resolve_full(t, repo, arg, "any", mut r) else { return }
+    let .Some(flow) = mr_single_flow(cfg, p, "any", mut r) else { return }
+    let (outfmt, jq, t, repo, m) = flow
     let iid = j_int(m, "iid")
     let url = j_str(m, "web_url")
 
-    let resolve_raw = p.value("resolve", "")
-    let unresolve_raw = p.value("unresolve", "")
-    if resolve_raw != "" {
-        let rid = parse_i64(resolve_raw) ?? 0
-        if rid > 0 {
-            let .Some(rp) = mr_put_resolve_note(t, repo, iid, rid, true, mut r) else { return }
-            if outfmt == "json" {
-                mr_emit_raw(rp, jq, mut r)
-            } else {
-                r.write("✓ Discussion resolved (note #$rid in !$iid)\n")
-            }
-            return
-        }
-    }
-    if unresolve_raw != "" {
-        let rid = parse_i64(unresolve_raw) ?? 0
-        if rid > 0 {
-            let .Some(rp) = mr_put_resolve_note(t, repo, iid, rid, false, mut r) else { return }
-            if outfmt == "json" {
-                mr_emit_raw(rp, jq, mut r)
-            } else {
-                r.write("✓ Discussion unresolved (note #$rid in !$iid)\n")
-            }
-            return
-        }
-    }
+    if mr_note_try_resolve(t, repo, iid, p.value("resolve", ""), true, "resolved", outfmt, jq, mut r) { return }
+    if mr_note_try_resolve(t, repo, iid, p.value("unresolve", ""), false, "unresolved", outfmt, jq, mut r) { return }
 
-    let .Some(body) = mr_note_helper_body(p, true, mut r) else { return }
-    if body.trim().len() == 0 {
-        r.fail("aborted: note has an empty message")
-        return
-    }
+    let .Some(body) = mr_note_required_body(p, true, mut r) else { return }
     if p.bool_of("unique") {
         let .Some(found) = mr_dedupe_note(t, repo, iid, body.clone(), url.clone(), mut r) else { return }
         if found { return }
@@ -2735,76 +2960,17 @@ fn mr_note_create(words: [str], cfg: Config, mut r: CmdResult) needs { http.Clie
     }
     let .Some(outfmt) = mr_output_format(p, mut r) else { return }
     let jq = mr_q(p)
-    if p.rest.len() > 1 {
-        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
-        return
-    }
-    if p.has("reply") && p.has("unique") {
-        r.fail("if any flags in the group [reply unique] are set none of the others can be; [reply unique] were all set")
-        return
-    }
-    if p.has("reply") && p.has("file") {
-        r.fail("if any flags in the group [file reply] are set none of the others can be; [file reply] were all set")
-        return
-    }
-    if p.has("unique") && p.has("file") {
-        r.fail("if any flags in the group [file unique] are set none of the others can be; [file unique] were all set")
-        return
-    }
-    if p.has("line") && p.has("old-line") {
-        r.fail("if any flags in the group [line old-line] are set none of the others can be; [line old-line] were all set")
-        return
-    }
-    if p.has("internal") && p.has("file") {
-        r.fail("if any flags in the group [file internal] are set none of the others can be; [file internal] were all set")
-        return
-    }
-    if p.has("unique") && p.has("attach") {
-        r.fail("if any flags in the group [attach unique] are set none of the others can be; [attach unique] were all set")
-        return
-    }
-    let reply = p.value("reply", "")
-    let file = p.value("file", "")
-    let line = p.value("line", "")
-    let old_line = p.value("old-line", "")
-    let internal = p.bool_of("internal")
-    let resolvable = true
-    if p.has("resolvable") { resolvable = p.bool_of("resolvable") }
-    if internal && reply == "" {
-        if p.has("resolvable") && resolvable {
-            r.fail("--internal cannot be used with --resolvable=true")
-            return
-        }
-        resolvable = false
-    }
-    if !resolvable && reply != "" {
-        r.fail("--resolvable=false cannot be used with --reply")
-        return
-    }
-    if !resolvable && file != "" {
-        r.fail("--resolvable=false cannot be used with --file, --line, or --old-line")
-        return
-    }
-    if (line != "" || old_line != "") && file == "" {
-        r.fail("--line and --old-line require --file")
-        return
-    }
-    if reply != "" && reply.len() < 8 {
-        r.fail("discussion ID prefix must be at least 8 characters, got ${reply.len()}")
-        return
-    }
-    let arg = if p.rest.len() > 0 { p.rest[0].clone() } else { "".clone() }
-    let t = target_for(cfg, p.value("repo", ""), "")
-    let .Some(repo) = mr_repo_of(t, mut r) else { return }
+    let .Some(arg) = mr_single_arg(p, mut r) else { return }
+    let .Some(opts) = mr_note_create_opts(p, mut r) else { return }
+    let reply = opts.reply.clone()
+    let internal = opts.internal
+    let resolvable = opts.resolvable
+    let .Some((t, repo)) = mr_target_repo(cfg, p, mut r) else { return }
     let .Some(m) = mr_resolve_full(t, repo, arg, "any", mut r) else { return }
     let iid = j_int(m, "iid")
     let url = j_str(m, "web_url")
 
-    let .Some(body) = mr_note_helper_body(p, false, mut r) else { return }
-    if body.trim().len() == 0 {
-        r.fail("aborted: note has an empty message")
-        return
-    }
+    let .Some(body) = mr_note_required_body(p, false, mut r) else { return }
 
     if reply != "" {
         let .Some(discs) = mr_fetch_discussions_all(t, repo, iid, mut r) else { return }
@@ -2818,18 +2984,7 @@ fn mr_note_create(words: [str], cfg: Config, mut r: CmdResult) needs { http.Clie
         }
         let post = pairs_json([("body", J.Str(body))])
         let .Some(rp) = mr_post_json(t, "${mr_mr_path(repo, iid)}/discussions/$disc_id/notes", post, mut r) else { return }
-        if rp.status == 202 {
-            if outfmt == "json" { mr_emit_raw(rp, jq, mut r) }
-            else { r.write("Submitted quick actions only, so no comment was created. $url\n") }
-            return
-        }
-        if outfmt == "json" {
-            mr_emit_raw(rp, jq, mut r)
-            return
-        }
-        let .Some(nj) = mr_reply_j(rp, mut r) else { return }
-        let nid = j_int(nj, "id")
-        r.write("$url#note_$nid\n")
+        mr_note_finish_created(rp, outfmt, jq, url.clone(), mut r)
         return
     }
 
@@ -2843,33 +2998,13 @@ fn mr_note_create(words: [str], cfg: Config, mut r: CmdResult) needs { http.Clie
         if internal { pairs.push(("internal", J.Bool(true))) }
         let post = pairs_json(pairs)
         let .Some(rp) = mr_post_json(t, "${mr_mr_path(repo, iid)}/notes", post, mut r) else { return }
-        if rp.status == 202 {
-            if outfmt == "json" { mr_emit_raw(rp, jq, mut r) }
-            else { r.write("Submitted quick actions only, so no comment was created. $url\n") }
-            return
-        }
-        if outfmt == "json" {
-            mr_emit_raw(rp, jq, mut r)
-            return
-        }
-        let .Some(nj) = mr_reply_j(rp, mut r) else { return }
-        let nid = j_int(nj, "id")
-        r.write("$url#note_$nid\n")
+        mr_note_finish_created(rp, outfmt, jq, url.clone(), mut r)
         return
     }
 
     let post = pairs_json([("body", J.Str(body))])
     let .Some(rp) = mr_post_json(t, "${mr_mr_path(repo, iid)}/discussions", post, mut r) else { return }
-    if rp.status == 202 {
-        if outfmt == "json" { mr_emit_raw(rp, jq, mut r) }
-        else { r.write("Submitted quick actions only, so no comment was created. $url\n") }
-        return
-    }
-    if outfmt == "json" {
-        mr_emit_raw(rp, jq, mut r)
-        return
-    }
-    let .Some(dj) = mr_reply_j(rp, mut r) else { return }
+    let .Some(dj) = mr_note_post_done(rp, outfmt, jq, url.clone(), mut r) else { return }
     let notes = j_arr(dj, "notes")
     if notes.len() == 0 {
         r.fail("discussion created but returned no notes")
@@ -2903,10 +3038,7 @@ fn mr_note_list(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client
     }
     let .Some(outfmt) = mr_output_format(p, mut r) else { return }
     let jq = mr_q(p)
-    if p.rest.len() > 1 {
-        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
-        return
-    }
+    let .Some(arg) = mr_single_arg(p, mut r) else { return }
     let ntype = p.value("type", "all")
     let nstate = p.value("state", "all")
     if ntype != "all" && ntype != "general" && ntype != "diff" && ntype != "system" {
@@ -2918,9 +3050,7 @@ fn mr_note_list(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client
         return
     }
     let file_path = p.value("file", "")
-    let arg = if p.rest.len() > 0 { p.rest[0].clone() } else { "".clone() }
-    let t = target_for(cfg, p.value("repo", ""), "")
-    let .Some(repo) = mr_repo_of(t, mut r) else { return }
+    let .Some((t, repo)) = mr_target_repo(cfg, p, mut r) else { return }
     let .Some(m) = mr_resolve_full(t, repo, arg, "any", mut r) else { return }
     let iid = j_int(m, "iid")
     let .Some(meta) = mr_fetch_discussions_meta(t, repo, iid, 1, 30, "", mut r) else { return }
@@ -2928,23 +3058,9 @@ fn mr_note_list(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client
     let now_epoch = mr_http_date_epoch(date)
     let filtered: Vec<J> = []
     for d in discs {
-        let notes = j_arr(d, "notes")
-        if notes.len() == 0 { continue }
-        let first = notes[0].clone()
-        let is_system = j_bool(first, "system")
-        let pos = j_get(first, "position")
-        let is_diff = !is_system && (pos is .Obj(_))
-        let is_general = !is_system && !(pos is .Obj(_))
-        let ok_type = ntype == "all" || (ntype == "system" && is_system) || (ntype == "diff" && is_diff) || (ntype == "general" && is_general)
-        if !ok_type { continue }
-        if nstate != "all" && !mr_disc_state_matches(d, nstate) { continue }
-        if file_path != "" {
-            if !(pos is .Obj(_)) { continue }
-            let np = j_str(pos, "new_path")
-            let op = j_str(pos, "old_path")
-            if np != file_path && op != file_path { continue }
+        if mr_note_list_keep(d.clone(), ntype.clone(), nstate.clone(), file_path.clone()) {
+            filtered.push(d.clone())
         }
-        filtered.push(d.clone())
     }
     if outfmt == "json" {
         mr_emit_value(mr_norm_json(.Arr(filtered)), jq, mut r)
@@ -2998,37 +3114,12 @@ fn mr_note_update(words: [str], cfg: Config, mut r: CmdResult) needs { http.Clie
     if p.help() { r.write("Usage: glab mr note update {[<id> | <branch>] <note-id> | <note-url>}\n"); return }
     let .Some(outfmt) = mr_output_format(p, mut r) else { return }
     let jq = mr_q(p)
-    let .Some(targ) = mr_note_target(p.rest, mut r) else { return }
-    let (mr_args, note_id) = targ
-    if mr_args.len() > 1 {
-        r.fail("accepts at most 2 arg(s), received ${p.rest.len()}")
-        return
-    }
-    let arg = if mr_args.len() > 0 { mr_args[0].clone() } else { "".clone() }
-    let t = target_for(cfg, p.value("repo", ""), "")
-    let .Some(repo) = mr_repo_of(t, mut r) else { return }
-    let .Some(m) = mr_resolve_full(t, repo, arg, "any", mut r) else { return }
-    let iid = j_int(m, "iid")
-    let url = j_str(m, "web_url")
-    let .Some(discs) = mr_fetch_discussions_all(t, repo, iid, mut r) else { return }
-    let .Some(pair) = mr_find_note(discs, note_id) else {
-        r.fail("note $note_id not found in merge request !$iid")
-        return
-    }
-    let (disc_id, note) = pair
-    let .Some(body) = mr_note_helper_body(p, false, mut r) else { return }
-    if body.trim().len() == 0 {
-        let _ = note
-        r.fail("aborted: note has an empty message")
-        return
-    }
+    let .Some(loc) = mr_note_locate(p, cfg, mut r) else { return }
+    let (t, repo, iid, note_id, disc_id, url) = loc
+    let .Some(body) = mr_note_required_body(p, false, mut r) else { return }
     let post = pairs_json([("body", J.Str(body))])
     let .Some(rp) = mr_put_json(t, "${mr_mr_path(repo, iid)}/discussions/$disc_id/notes/$note_id", post, mut r) else { return }
-    if outfmt == "json" {
-        mr_emit_raw(rp, jq, mut r)
-    } else {
-        r.write("$url#note_$note_id\n")
-    }
+    mr_emit_or_text(rp, outfmt, jq, "$url#note_$note_id\n", mut r)
 }
 
 fn mr_note_delete(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -3037,33 +3128,14 @@ fn mr_note_delete(words: [str], cfg: Config, mut r: CmdResult) needs { http.Clie
     if p.help() { r.write("Usage: glab mr note delete {[<id> | <branch>] <note-id> | <note-url>}\n"); return }
     let .Some(outfmt) = mr_output_format(p, mut r) else { return }
     let jq = mr_q(p)
-    let .Some(targ) = mr_note_target(p.rest, mut r) else { return }
-    let (mr_args, note_id) = targ
-    if mr_args.len() > 1 {
-        r.fail("accepts at most 2 arg(s), received ${p.rest.len()}")
-        return
-    }
-    let arg = if mr_args.len() > 0 { mr_args[0].clone() } else { "".clone() }
-    let t = target_for(cfg, p.value("repo", ""), "")
-    let .Some(repo) = mr_repo_of(t, mut r) else { return }
-    let .Some(m) = mr_resolve_full(t, repo, arg, "any", mut r) else { return }
-    let iid = j_int(m, "iid")
-    let .Some(discs) = mr_fetch_discussions_all(t, repo, iid, mut r) else { return }
-    let .Some(pair) = mr_find_note(discs, note_id) else {
-        r.fail("note $note_id not found in merge request !$iid")
-        return
-    }
-    let (disc_id, _note) = pair
+    let .Some(loc) = mr_note_locate(p, cfg, mut r) else { return }
+    let (t, repo, iid, note_id, disc_id, _url) = loc
     if !p.bool_of("yes") {
         r.fail("--yes required when not running interactively")
         return
     }
     let .Some(rp) = mr_delete_req(t, "${mr_mr_path(repo, iid)}/discussions/$disc_id/notes/$note_id", mut r) else { return }
-    if outfmt == "json" {
-        mr_emit_raw(rp, jq, mut r)
-    } else {
-        r.write("✓ Deleted note $note_id from !$iid\n")
-    }
+    mr_emit_or_text(rp, outfmt, jq, "✓ Deleted note $note_id from !$iid\n", mut r)
 }
 
 fn mr_note_resolve_cmd(words: [str], cfg: Config, want_resolved: bool, action: str, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -3100,16 +3172,7 @@ fn mr_note_resolve_cmd(words: [str], cfg: Config, want_resolved: bool, action: s
                 return
             }
             let .Some(by_prefix) = mr_find_discussion_prefix(discs, ident.clone(), mut r) else { return }
-            disc_id = by_prefix
-            // fall through to resolve
-            let body = pairs_json([("resolved", J.Bool(want_resolved))])
-            let .Some(rp) = mr_put_json(t, "${mr_mr_path(repo, iid)}/discussions/$disc_id", body, mut r) else { return }
-            if outfmt == "json" {
-                mr_emit_raw(rp, jq, mut r)
-            } else {
-                let past = if want_resolved { "resolved".clone() } else { "reopened".clone() }
-                r.write("✓ Discussion $past (${mr_trunc_disc(disc_id)} in !$iid)\n")
-            }
+            let _ = mr_disc_resolve_emit(t, repo, iid, by_prefix, want_resolved, outfmt, jq, mut r)
             return
         }
         let (did, _note) = pair
@@ -3118,14 +3181,7 @@ fn mr_note_resolve_cmd(words: [str], cfg: Config, want_resolved: bool, action: s
         let .Some(did) = mr_find_discussion_prefix(discs, ident.clone(), mut r) else { return }
         disc_id = did
     }
-    let body = pairs_json([("resolved", J.Bool(want_resolved))])
-    let .Some(rp) = mr_put_json(t, "${mr_mr_path(repo, iid)}/discussions/$disc_id", body, mut r) else { return }
-    if outfmt == "json" {
-        mr_emit_raw(rp, jq, mut r)
-    } else {
-        let past = if want_resolved { "resolved".clone() } else { "reopened".clone() }
-        r.write("✓ Discussion $past (${mr_trunc_disc(disc_id)} in !$iid)\n")
-    }
+    let _ = mr_disc_resolve_emit(t, repo, iid, disc_id, want_resolved, outfmt, jq, mut r)
 }
 
 fn mr_note(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -3156,17 +3212,7 @@ fn mr_note(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std
 // Entry point
 // ---------------------------------------------------------------------------
 
-pub fn run_mr(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    if words.len() == 0 {
-        r.write("Usage: glab mr <command> [flags]\n\nCreate, view, and manage merge requests.\n")
-        return r.clone()
-    }
-    let sub = words[0].clone()
-    if sub == "-h" || sub == "--help" || sub == "help" {
-        r.write("Usage: glab mr <command> [flags]\n\nCommands: list, view, diff, create, update, close, reopen, merge, approve, revoke, delete, note, todo, subscribe, unsubscribe, rebase, issues, for\n")
-        return r.clone()
-    }
-    let rest = words[1..words.len()]
+fn mr_dispatch_primary(sub: str, rest: [str], cfg: Config, mut r: CmdResult) -> bool needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if sub == "list" || sub == "ls" {
         mr_list(rest, cfg, mut r)
     } else if sub == "view" || sub == "show" {
@@ -3183,7 +3229,14 @@ pub fn run_mr(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { 
         mr_merge(rest, cfg, mut r)
     } else if sub == "update" {
         mr_update(rest, cfg, mut r)
-    } else if sub == "approve" {
+    } else {
+        return false
+    }
+    true
+}
+
+fn mr_dispatch_secondary(sub: str, rest: [str], cfg: Config, mut r: CmdResult) -> bool needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if sub == "approve" {
         mr_approve(rest, cfg, mut r)
     } else if sub == "revoke" || sub == "unapprove" {
         mr_revoke(rest, cfg, mut r)
@@ -3204,7 +3257,24 @@ pub fn run_mr(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { 
     } else if sub == "for" || sub == "new-for" || sub == "create-for" || sub == "for-issue" {
         mr_for(rest, cfg, mut r)
     } else {
-        r.fail("unknown command \"$sub\" for \"glab mr\"")
+        return false
     }
+    true
+}
+
+pub fn run_mr(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 {
+        r.write("Usage: glab mr <command> [flags]\n\nCreate, view, and manage merge requests.\n")
+        return r.clone()
+    }
+    let sub = words[0].clone()
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        r.write("Usage: glab mr <command> [flags]\n\nCommands: list, view, diff, create, update, close, reopen, merge, approve, revoke, delete, note, todo, subscribe, unsubscribe, rebase, issues, for\n")
+        return r.clone()
+    }
+    let rest = words[1..words.len()]
+    if mr_dispatch_primary(sub.clone(), rest.clone(), cfg.clone(), mut r) { return r.clone() }
+    if mr_dispatch_secondary(sub.clone(), rest.clone(), cfg.clone(), mut r) { return r.clone() }
+    r.fail("unknown command \"$sub\" for \"glab mr\"")
     r.clone()
 }

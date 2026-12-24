@@ -1,0 +1,233 @@
+/// snippet commands.
+namespace blab
+
+// ---------- snippet ----------
+
+const res1_snippet_help: str = "Create snippets.\n\nUSAGE\n  glab snippet <command> [flags]\n\nCOMMANDS\n  create    Create a new snippet.\n  delete    Delete a snippet.\n  list      List snippets.\n  update    Update an existing snippet.\n  view      View a snippet.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+fn res1_snippet_specs_common() -> Vec<FlagSpec> {
+    resx_specs_out_jq_repo()
+}
+
+fn resx_snippet_vis_specs() -> Vec<FlagSpec> {
+    let specs = res1_snippet_specs_common()
+    specs.push(val("title", 't'))
+    specs.push(val("filename", 'f'))
+    specs.push(val("description", 'd'))
+    specs.push(val("visibility", 'v'))
+    specs.push(sw("personal", 'p'))
+    specs.push(sw("public", 0))
+    specs.push(sw("private", 0))
+    specs.push(sw("internal", 0))
+    specs
+}
+
+fn res1_snippet_file(fname: str, content: str) -> J {
+    let ps: Vec<Pair> = []
+    ps.push(Pair { key: "file_path", val: .Str(fname.clone()) })
+    ps.push(Pair { key: "content", val: .Str(content.clone()) })
+    .Obj(ps)
+}
+
+fn res1_snippet_visibility(p: Parsed) -> str {
+    if p.bool_of("public") { return "public" }
+    if p.bool_of("private") { return "private" }
+    if p.bool_of("internal") { return "internal" }
+    p.value("visibility", "private")
+}
+
+fn res1_snippet_base(cfg: Config, personal: bool, repo: str, mut r: CmdResult) -> Option<(Target, str, str)> needs { std.sys.Env, std.sys.Fs } {
+    if personal {
+        let t = target_for(cfg, "", "")
+        return .Some((t, "snippets".clone(), "personal space".clone()))
+    }
+    let .Some((t, pp, full)) = res1_proj(cfg, repo, mut r) else { return .None }
+    .Some((t, "$pp/snippets", full))
+}
+
+fn resx_snippet_target(cfg: Config, p: Parsed, mut r: CmdResult) -> Option<(Target, str, str)> needs { std.sys.Env, std.sys.Fs } {
+    res1_snippet_base(cfg, p.bool_of("personal"), p.value("repo", ""), mut r)
+}
+
+fn resx_snippet_create(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = resx_snippet_vis_specs()
+    specs.push(sw("multiple", 'm'))
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab snippet create -t <title> <file1> [<file2>...] [flags]\n\nFLAGS\n  -d --description  Description of the snippet.\n  -f --filename     Filename of the snippet in GitLab.\n  -h --help         Show help for this command.\n  -m --multiple     Allow creating a snippet from multiple files.\n  -F --output       Format output as: text, json.\n  --jq              Filter JSON output with a jq expression.\n  -p --personal     Create a personal snippet.\n  -R --repo         Select another repository.\n  -t --title        (required) Title of the snippet.\n  -v --visibility   Limit by visibility: 'public', 'internal', or 'private'. (private)\n  --public          Set visibility to public.\n  --private         Set visibility to private.\n  --internal        Set visibility to internal.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let title = p.value("title", "")
+    if title == "" {
+        r.fail("--title required for snippets")
+        return
+    }
+    let vis = res1_snippet_visibility(p)
+    if vis != "public" && vis != "internal" && vis != "private" {
+        r.fail("invalid visibility: $vis")
+        return
+    }
+    let display_name = p.value("filename", "")
+    let files: Vec<J> = []
+    if p.rest.len() == 0 {
+        if display_name == "" {
+            r.fail("if 'path' is not provided, 'filename' and stdin are required")
+            return
+        }
+        let content = res1_stdin_raw()
+        files.push(res1_snippet_file(display_name.clone(), content))
+    } else {
+        for i in 0..p.rest.len() {
+            let path = p.rest[i].clone()
+            let fname = if p.rest.len() == 1 && display_name != "" { display_name.clone() } else { path.clone() }
+            let content = match read_file_text(path.clone()) {
+                .Some(c) => c,
+                .None => {
+                    r.fail("failed to read snippet from file \"$path\"")
+                    return
+                },
+            }
+            files.push(res1_snippet_file(fname, content))
+        }
+    }
+    let .Some((t, base, where_text)) = resx_snippet_target(cfg, p, mut r) else { return }
+    let pairs: Vec<(str, J)> = []
+    pairs.push(("title", .Str(title.clone())))
+    pairs.push(("description", .Str(p.value("description", ""))))
+    pairs.push(("visibility", .Str(vis.clone())))
+    pairs.push(("files", .Arr(files.clone())))
+    let body = pairs_json(pairs)
+    r.errln("- Creating snippet in $where_text")
+    let .Some(reply) = res1_post(t, base.clone(), body, mut r) else { return }
+    if resx_json_emit(out, jq, reply, mut r) { return }
+    let url = match reply_json(reply) {
+        .Some(j) => res1_j_text(j, "web_url"),
+        .None => "".clone(),
+    }
+    r.writeln(url)
+}
+
+fn resx_snippet_list(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res1_snippet_specs_common()
+    specs.push(val("page", 'p'))
+    specs.push(val("per-page", 'P'))
+    specs.push(sw("personal", 0))
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab snippet list [flags]\n\nFLAGS\n  -h --help        Show help for this command.\n  --jq             Filter JSON output with a jq expression.\n  -F --output      Format output as: text, json. (text)\n  -p --page        Page number. (1)\n  -P --per-page    Number of items to list per page. (20)\n  --personal       List personal snippets.\n  -R --repo        Select another repository.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let .Some((t, base, _)) = resx_snippet_target(cfg, p, mut r) else { return }
+    let q = res1_page_params(p, "1", "20")
+    let path = res1_with_query(base.clone(), q)
+    let .Some((_, items)) = resx_get_items(t, path, out, jq, mut r) else { return }
+    if items.len() == 0 {
+        r.writeln("No snippets found.")
+        return
+    }
+    let rows: Vec<Vec<str>> = []
+    rows.push(["ID".clone(), "Title".clone(), "File Name".clone(), "Visibility".clone(), "Updated At".clone()])
+    for item in items {
+        let row: Vec<str> = []
+        row.push(res1_j_num_text(item, "id"))
+        row.push(res1_j_text(item, "title"))
+        row.push(res1_j_text(item, "file_name"))
+        row.push(res1_j_text(item, "visibility"))
+        row.push(res1_j_text(item, "updated_at"))
+        rows.push(row)
+    }
+    r.writeln(res1_table_str(rows))
+}
+
+fn resx_snippet_view(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res1_snippet_specs_common()
+    specs.push(sw("personal", 0))
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab snippet view <id> [flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json.\n  --jq         Filter JSON output with a jq expression.\n  --personal   View a personal snippet.\n  -R --repo    Select another repository.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let .Some(id) = resx_one_arg(p, mut r) else { return }
+    let .Some((t, base, _)) = resx_snippet_target(cfg, p, mut r) else { return }
+    let .Some(reply) = res1_get(t, "$base/${pct_encode(id)}", mut r) else { return }
+    if resx_json_emit(out, jq, reply, mut r) { return }
+    let .Some(j) = reply_json(reply) else { return }
+    let body = "Title: ${res1_j_text(j, "title")}\nDescription: ${res1_j_text(j, "description")}\nVisibility: ${res1_j_text(j, "visibility")}\nFile Name: ${res1_j_text(j, "file_name")}\nWeb URL: ${res1_j_text(j, "web_url")}\n"
+    r.write(body)
+    let content = res1_j_text(j, "content")
+    if content != "" { r.writeln(content) }
+}
+
+fn resx_snippet_delete(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res1_snippet_specs_common()
+    specs.push(sw("personal", 0))
+    specs.push(sw("yes", 'y'))
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab snippet delete <id> [flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json.\n  --jq         Filter JSON output with a jq expression.\n  --personal   Delete a personal snippet.\n  -R --repo    Select another repository.\n  -y --yes     Skip confirmation prompt.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let .Some(id) = resx_one_arg(p, mut r) else { return }
+    let .Some((t, base, _)) = resx_snippet_target(cfg, p, mut r) else { return }
+    let .Some(reply) = res1_delete(t, "$base/${pct_encode(id.clone())}", mut r) else { return }
+    if resx_json_emit(out, jq, reply, mut r) { return }
+    r.writeln("Deleted snippet with ID $id.")
+}
+
+fn resx_snippet_update(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = resx_snippet_vis_specs()
+    specs.push(val("content", 0))
+    let .Some(p) = res1_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write("USAGE\n  glab snippet update <id> [flags]\n\nFLAGS\n  --content         Content of the snippet.\n  -d --description  Description of the snippet.\n  -f --filename     Filename of the snippet in GitLab.\n  -h --help         Show help for this command.\n  -F --output       Format output as: text, json.\n  --jq              Filter JSON output with a jq expression.\n  -p --personal     Update a personal snippet.\n  -R --repo         Select another repository.\n  -t --title        Title of the snippet.\n  -v --visibility   Limit by visibility: 'public', 'internal', or 'private'.\n")
+        return
+    }
+    let .Some((out, jq)) = res1_json_flag_check(p, mut r) else { return }
+    let .Some(id) = resx_one_arg(p, mut r) else { return }
+    let pairs: Vec<(str, J)> = []
+    if p.has("title") { pairs.push(("title", .Str(p.value("title", "")))) }
+    if p.has("filename") { pairs.push(("file_name", .Str(p.value("filename", "")))) }
+    if p.has("description") { pairs.push(("description", .Str(p.value("description", "")))) }
+    if p.has("visibility") || p.bool_of("public") || p.bool_of("private") || p.bool_of("internal") {
+        pairs.push(("visibility", .Str(res1_snippet_visibility(p))))
+    }
+    if p.has("content") { pairs.push(("content", .Str(p.value("content", "")))) }
+    let .Some((t, base, _)) = resx_snippet_target(cfg, p, mut r) else { return }
+    let .Some(reply) = res1_put(t, "$base/${pct_encode(id.clone())}", pairs_json(pairs), mut r) else { return }
+    if resx_json_emit(out, jq, reply, mut r) { return }
+    r.writeln("Updated snippet with ID $id.")
+}
+
+fn res1_run_snippet(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some((sub, args)) = resx_sub_args(words, res1_snippet_help, mut r) else { return }
+    if sub == "create" || sub == "new" {
+        resx_snippet_create(args, cfg, mut r)
+        return
+    }
+    if sub == "list" || sub == "ls" {
+        resx_snippet_list(args, cfg, mut r)
+        return
+    }
+    if sub == "view" || sub == "get" {
+        resx_snippet_view(args, cfg, mut r)
+        return
+    }
+    if sub == "delete" || sub == "rm" || sub == "remove" {
+        resx_snippet_delete(args, cfg, mut r)
+        return
+    }
+    if sub == "update" || sub == "edit" {
+        resx_snippet_update(args, cfg, mut r)
+        return
+    }
+    r.fail("unknown command \"$sub\" for \"glab snippet\"")
+}
+
+pub fn run_snippet(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    res1_run_snippet(words, cfg, mut r)
+    r.clone()
+}

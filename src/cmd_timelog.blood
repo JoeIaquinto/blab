@@ -1,0 +1,184 @@
+/// timelog commands.
+namespace blab
+
+// ---------- timelog ----------
+
+const RES3_TIMELOG_HELP: str = "Report on time logged on issues and merge requests.\n\nUSAGE\n  glab timelog <command> [flags]\n\nCOMMANDS\n  list [--flags]  List time logged on issues and merge requests.\n\nFLAGS\n  -h --help  Show help for this command.\n"
+
+const RES3_TIMELOG_LIST_HELP: str = "List time logged on issues and merge requests.\n\nUSAGE\n  glab timelog list [flags]\n\nFLAGS\n  --end-date    List time logged on or before this date, in `YYYY-MM-DD` format.\n  -g --group    List time logged in a group and its subgroups.\n  -h --help     Show help for this command.\n  --jq          Filter JSON output with a jq expression.\n  -F --output   Format output as: text, json. (text)\n  -R --repo     Select another repository.\n  --start-date  List time logged on or after this date, in `YYYY-MM-DD` format.\n  --user        List only the time logged by this `username`. Use @me for yourself.\n"
+
+fn res3_timelog_query(field: str) -> str {
+    let prefix = "\nquery ListTimelogs($$fullPath: ID!, $$startDate: Time, $$endDate: Time, $$username: String, $$after: String) {\n\t"
+    let body = "(fullPath: $$fullPath) {\n\t\ttimelogs(startDate: $$startDate, endDate: $$endDate, username: $$username, sort: SPENT_AT_DESC, first: 100, after: $$after) {\n\t\t\tnodes {\n\t\t\t\tspentAt\n\t\t\t\ttimeSpent\n\t\t\t\tsummary\n\t\t\t\tuser {\n\t\t\t\t\tusername\n\t\t\t\t}\n\t\t\t\tproject {\n\t\t\t\t\tfullPath\n\t\t\t\t}\n\t\t\t\tissue {\n\t\t\t\t\tiid\n\t\t\t\t\ttitle\n\t\t\t\t\twebUrl\n\t\t\t\t}\n\t\t\t\tmergeRequest {\n\t\t\t\t\tiid\n\t\t\t\t\ttitle\n\t\t\t\t\twebUrl\n\t\t\t\t}\n\t\t\t}\n\t\t\tpageInfo {\n\t\t\t\tendCursor\n\t\t\t\thasNextPage\n\t\t\t}\n\t\t}\n\t}\n}\n"
+    let out = std.bytes.Bytes.new()
+    out.push_str(prefix)
+    out.push_str(field.clone())
+    out.push_str(body)
+    out.to_str() ?? ""
+}
+
+fn res3_timelog_dates(p: Parsed, mut r: CmdResult) -> Option<(str, str)> {
+    let start_date = p.value("start-date", "")
+    let end_date = p.value("end-date", "")
+    if start_date != "" && !res3_is_date_ymd(start_date.clone()) {
+        r.fail("invalid argument \"$start_date\" for \"--start-date\" flag: expected YYYY-MM-DD")
+        return .None
+    }
+    if end_date != "" && !res3_is_date_ymd(end_date.clone()) {
+        r.fail("invalid argument \"$end_date\" for \"--end-date\" flag: expected YYYY-MM-DD")
+        return .None
+    }
+    if start_date != "" && end_date != "" && end_date < start_date {
+        r.fail("invalid date range: --end-date is before --start-date")
+        return .None
+    }
+    .Some((start_date, end_date))
+}
+
+fn res3_timelog_scope(cfg: Config, group: str, repo_flag: str, mut r: CmdResult) -> Option<(Target, str, bool)> needs { std.sys.Env, std.sys.Fs } {
+    if group != "" {
+        return .Some((target_for(cfg, "", ""), group.clone(), true))
+    }
+    let .Some((tg, _pp, fl)) = res3_proj(cfg, repo_flag, mut r) else { return .None }
+    .Some((tg, fl, false))
+}
+
+fn res3_timelog_username(t: Target, raw: str, mut r: CmdResult) -> Option<str> needs { http.Client } {
+    if raw == "@me" {
+        let .Some(ureply) = res3_get(t, "user", mut r) else { return .None }
+        let .Some(uj) = res3_json_reply(ureply, mut r) else { return .None }
+        return .Some(j_str(uj, "username"))
+    }
+    if raw.starts_with("@") { return .Some(raw[1..raw.len()].clone()) }
+    .Some(raw.clone())
+}
+
+fn res3_timelog_fetch(t: Target, query: str, field: str, is_group: bool, full: str, start_date: str, end_date: str, username: str, mut r: CmdResult) -> Option<Vec<J>> needs { http.Client } {
+    let all_nodes: Vec<J> = []
+    let after = ""
+    let pages: u64 = 0
+    let done = false
+    while !done {
+        let vars: Vec<(str, J)> = []
+        if after != "" { vars.push(("after", .Str(after.clone()))) }
+        if end_date != "" { vars.push(("endDate", .Str(end_date.clone()))) }
+        vars.push(("fullPath", .Str(full.clone())))
+        if start_date != "" { vars.push(("startDate", .Str(start_date.clone()))) }
+        if username != "" { vars.push(("username", .Str(username.clone()))) }
+        let .Some(reply) = res3_graphql(t, query.clone(), res3_obj_sorted(vars), mut r) else { return .None }
+        let .Some(j) = res3_json_reply(reply, mut r) else { return .None }
+        let gerr = res3_gql_errors_text(j)
+        if gerr != "" {
+            r.fail("failed to list timelogs: $gerr")
+            return .None
+        }
+        let data = j_get(j, "data")
+        let ns = if is_group { j_get(data, "group") } else { j_get(data, "project") }
+        if ns is .Null {
+            r.fail("$field not found: $full")
+            return .None
+        }
+        let tl = j_get(ns, "timelogs")
+        if tl is .Null {
+            r.fail("$field not found: $full")
+            return .None
+        }
+        let nodes = j_arr(tl, "nodes")
+        for n in nodes { all_nodes.push(n.clone()) }
+        let pinfo = j_get(tl, "pageInfo")
+        let has_next = j_bool(pinfo, "hasNextPage")
+        let cursor = j_str(pinfo, "endCursor")
+        pages += 1
+        if !has_next || cursor == "" || pages > 1000 {
+            done = true
+        } else {
+            after = cursor
+        }
+    }
+    .Some(all_nodes)
+}
+
+fn res3_timelog_print(all_nodes: Vec<J>, is_group: bool, full: str, mut r: CmdResult) {
+    if all_nodes.len() == 0 {
+        r.writeln("No time logged in $full.")
+        return
+    }
+    r.writeln("DATE\tUSER\tTIME\tITEM\tTITLE\tSUMMARY")
+    let total: i64 = 0
+    for node in all_nodes {
+        let secs = res3_j_int(node, "timeSpent")
+        total += secs
+        let spent = j_str(node, "spentAt")
+        let date = if spent.len() >= 10 { spent[0..10].clone() } else { spent.clone() }
+        let user = res3_j_nested_text(node, "user", "username")
+        let dur = res3_duration(secs)
+        let issue = j_get(node, "issue")
+        let mr = j_get(node, "mergeRequest")
+        let prefix = if is_group { res3_j_nested_text(node, "project", "fullPath") } else { "".clone() }
+        let ref = ""
+        let item_title = ""
+        if !(issue is .Null) {
+            let iid = res3_j_nested_text(node, "issue", "iid")
+            ref = "$prefix#$iid"
+            item_title = res3_j_nested_text(node, "issue", "title")
+        } else if !(mr is .Null) {
+            let iid = res3_j_nested_text(node, "mergeRequest", "iid")
+            ref = "$prefix!$iid"
+            item_title = res3_j_nested_text(node, "mergeRequest", "title")
+        }
+        let summary = j_str(node, "summary")
+        let summ = if summary != "" { summary } else { "-".clone() }
+        r.writeln("$date\t$user\t$dur\t$ref\t$item_title\t$summ")
+    }
+    let total_s = res3_duration(total)
+    let count_word = if all_nodes.len() == 1 { "time log".clone() } else { "time logs".clone() }
+    r.writeln("")
+    r.writeln("Total: $total_s (${all_nodes.len()} $count_word)")
+}
+
+pub fn run_timelog(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    res3_do_timelog(words, cfg, mut r)
+    r.clone()
+}
+
+fn res3_do_timelog(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 || words[0] == "-h" || words[0] == "--help" {
+        r.write(RES3_TIMELOG_HELP)
+    } else {
+        let sub = words[0].clone()
+        let args: Vec<str> = []
+        for i in 1..words.len() { args.push(words[i].clone()) }
+        if sub != "list" && sub != "ls" {
+            r.fail("unknown command \"$sub\" for \"glab timelog\"")
+        } else {
+            res3_timelog_list(args, cfg, mut r)
+        }
+    }
+}
+
+fn res3_timelog_list(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res3_aux_scope_specs()
+    specs.push(val("user", 0))
+    specs.push(val("start-date", 0))
+    specs.push(val("end-date", 0))
+    let p = match res3_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(RES3_TIMELOG_LIST_HELP)
+        return
+    }
+    let .Some((out, jq)) = res3_json_flag_check(p, mut r) else { return }
+    let .Some((group, repo_flag)) = res3_aux_group_repo(p, mut r) else { return }
+    let .Some((start_date, end_date)) = res3_timelog_dates(p, mut r) else { return }
+    let .Some((t, full, is_group)) = res3_timelog_scope(cfg, group, repo_flag, mut r) else { return }
+    let .Some(mut_user) = res3_timelog_username(t, p.value("user", ""), mut r) else { return }
+    let field = if is_group { "group".clone() } else { "project".clone() }
+    let query = res3_timelog_query(field.clone())
+    let .Some(all_nodes) = res3_timelog_fetch(t, query, field, is_group, full.clone(), start_date, end_date, mut_user, mut r) else { return }
+    if out == "json" {
+        let norm: Vec<J> = []
+        for n in all_nodes { norm.push(res3_norm_timelog_node(n.clone())) }
+        res3_emit_value(.Arr(norm), jq, mut r)
+        return
+    }
+    res3_timelog_print(all_nodes, is_group, full, mut r)
+}

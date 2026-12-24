@@ -1,0 +1,714 @@
+/// work-items commands.
+namespace blab
+
+// ---------- work-items ----------
+
+const RES3_WI_HELP: str = "Work with GitLab work items.\n\nUSAGE\n  glab work-items <command> [flags]\n\nCOMMANDS\n  create [--flags]        Create work items in a project or group.\n  delete <iid> [--flags]  Delete a work item in a project or group.\n  list [--flags]          List work items in a project or group.\n  update <iid> [--flags]  Update work items in a project or group.\n\nFLAGS\n  -h --help  Show help for this command.\n"
+
+const RES3_WI_LIST_HELP: str = "List work items in a project or group.\n\nUSAGE\n  glab work-items list [flags]\n\nFLAGS\n  --after           Fetch items after this cursor (for pagination)\n  --closed-after    Show work items closed on or after <date>.\n  --closed-before   Show work items closed before <date>.\n  --created-after   Show work items created on or after <date>.\n  --created-before  Show work items created before <date>.\n  --due-after       Show work items due on or after <date>.\n  --due-before      Show work items due before <date>.\n  -g --group        List work items for a group or subgroup.\n  -h --help         Show help for this command.\n  --jq              Filter JSON output with a jq expression.\n  -F --output       Format output as: text, json. (text)\n  -P --per-page     Number of items to list per page (max 100) (20)\n  -R --repo         Select another repository.\n  --state           Filter by state: opened, closed, all. (opened)\n  -t --type         Filter by work item type (epic, issue, task, etc.) Multiple types can be comma-separated or specified by repeating the flag.\n  --updated-after   Show work items updated on or after <date>.\n  --updated-before  Show work items updated before <date>.\n"
+
+const RES3_WI_CREATE_HELP: str = "Create work items in a project or group.\n\nUSAGE\n  glab work-items create [flags]\n\nFLAGS\n  --attach            (Experimental) Upload a file and reference it at the end of the description.\n  -c --confidential   Mark work item confidential.\n  -d --description    Description of the work item. Set to \"-\" to open an editor.\n  --description-file  Read the work item description from a file. Use \"-\" to read from standard input.\n  -g --group          Create work items for a group or subgroup.\n  -h --help           Show help for this command.\n  --iteration         Add the work item to the iteration with this ID.\n  --jq                Filter JSON output with a jq expression.\n  -F --output         Format output as: text, json. (text)\n  --parent            Set the parent work item by <id>, reference, or URL.\n  -R --repo           Select another repository.\n  -t --title          Add a title for the work item.\n  -T --type           Type of work item (epic, incident, issue, key_result, objective, requirement, task, test_case, ticket).\n"
+
+const RES3_WI_UPDATE_HELP: str = "Update work items in a project or group.\n\nUSAGE\n  glab work-items update <iid> [flags]\n\nFLAGS\n  -a --assignee        Update the work item assignee with the supplied GitLab usernames.\n  --description-file   Read the work item description from a file. Use \"-\" to read from standard input.\n  -d --description     Update the description for the work item.\n  --duedate            Update the due date for the work item.\n  -g --group           Update work items for a group or subgroup.\n  -h --help            Show help for this command.\n  --iteration          Move the work item to the iteration with this ID.\n  --jq                 Filter JSON output with a jq expression.\n  -m --milestone       Update the work item milestone with the title or ID.\n  -F --output          Format output as: text, json. (text)\n  --parent             Set the parent work item by <id>, reference, or URL.\n  -R --repo            Select another repository.\n  --startdate          Update the start date for the work item.\n  --status             Set the work item status: todo, in-progress, done, wont-do, or duplicate.\n  -t --title           Update the title for the work item.\n  -w --weight          Update the weight value for the work item.\n"
+
+const RES3_WI_DELETE_HELP: str = "Delete a work item by its internal ID (IID). This action cannot be undone.\n\nUSAGE\n  glab work-items delete <iid> [flags]\n\nFLAGS\n  -g --group   Delete a work items from a group or subgroup.\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  -F --output  Format output as: text, json. (text)\n  -R --repo    Select another repository.\n"
+
+fn res3_wi_type_id(name_in: str) -> Option<str> {
+    let name = ascii_lower(name_in.trim().clone())
+    if name == "issue" { return .Some("gid://gitlab/WorkItems::Type/1".clone()) }
+    if name == "incident" { return .Some("gid://gitlab/WorkItems::Type/2".clone()) }
+    if name == "test_case" { return .Some("gid://gitlab/WorkItems::Type/3".clone()) }
+    if name == "requirement" { return .Some("gid://gitlab/WorkItems::Type/4".clone()) }
+    if name == "task" { return .Some("gid://gitlab/WorkItems::Type/5".clone()) }
+    if name == "objective" { return .Some("gid://gitlab/WorkItems::Type/6".clone()) }
+    if name == "key_result" { return .Some("gid://gitlab/WorkItems::Type/7".clone()) }
+    if name == "epic" { return .Some("gid://gitlab/WorkItems::Type/8".clone()) }
+    if name == "ticket" { return .Some("gid://gitlab/WorkItems::Type/9".clone()) }
+    .None
+}
+
+fn res3_wi_status_id(slug: str) -> Option<str> {
+    if slug == "todo" { return .Some("gid://gitlab/WorkItems::Statuses::SystemDefined::Status/1".clone()) }
+    if slug == "in-progress" { return .Some("gid://gitlab/WorkItems::Statuses::SystemDefined::Status/2".clone()) }
+    if slug == "done" { return .Some("gid://gitlab/WorkItems::Statuses::SystemDefined::Status/3".clone()) }
+    if slug == "wont-do" { return .Some("gid://gitlab/WorkItems::Statuses::SystemDefined::Status/4".clone()) }
+    if slug == "duplicate" { return .Some("gid://gitlab/WorkItems::Statuses::SystemDefined::Status/5".clone()) }
+    .None
+}
+
+fn res3_wi_get_id_query() -> str {
+    "\n\t\t\tquery GetWorkItemID($$fullPath: ID!, $$iid: String!) {\n\t\t\t\tnamespace(fullPath: $$fullPath) {\n\t\t\t\t\tworkItem(iid: $$iid) {\n\t\t\t\t\t\t  id\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n\t"
+}
+
+fn res3_wi_global_id(t: Target, path: str, iid: str, mut r: CmdResult) -> Option<str> needs { http.Client } {
+    let vars: Vec<(str, J)> = []
+    vars.push(("fullPath", .Str(path.clone())))
+    vars.push(("iid", .Str(iid.clone())))
+    let .Some(j) = res3_wi_graphql_json(t, res3_wi_get_id_query(), vars, mut r) else { return .None }
+    let data = j_get(j, "data")
+    let ns = j_get(data, "namespace")
+    let wi = j_get(ns, "workItem")
+    let id = j_str(wi, "id")
+    if id == "" || id == "null" {
+        r.fail("work item not found: $path#$iid")
+        return .None
+    }
+    .Some(id)
+}
+
+fn res3_wi_parse_ref(ref_in: str, default_path: str) -> Option<(str, str)> {
+    let ref = ref_in.trim().clone()
+    if ref.len() == 0 { return .None }
+    if ref.starts_with("http://") || ref.starts_with("https://") {
+        let sch = ref.find("://") ?? return .None
+        let rest = ref[sch + 3..ref.len()].clone()
+        let slash = rest.find("/") ?? return .None
+        let pathpart = rest[slash + 1..rest.len()].clone()
+        let dash = pathpart.find("/-/") ?? return .None
+        let mut_repo = pathpart[0..dash].clone()
+        let tail = pathpart[dash + 3..pathpart.len()].clone()
+        let last = tail.rfind("/") ?? tail.len()
+        let seg = if last < tail.len() { tail[last + 1..tail.len()].clone() } else { tail.clone() }
+        if parse_u64(seg.clone()) is .None { return .None }
+        if mut_repo.starts_with("groups/") { mut_repo = mut_repo[7..mut_repo.len()].clone() }
+        let repo = pct_decode(mut_repo)
+        return .Some((repo, seg))
+    }
+    if ref.starts_with("#") {
+        let rest = ref[1..ref.len()].clone()
+        let .Some(_) = parse_u64(rest.clone()) else { return .None }
+        return .Some((default_path.clone(), rest))
+    }
+    let hash = ref.find("#") ?? ref.len()
+    let amp = ref.find("&") ?? ref.len()
+    let sep = if hash < amp { hash } else { amp }
+    if sep < ref.len() {
+        let path = ref[0..sep].clone()
+        let iid = ref[sep + 1..ref.len()].clone()
+        if path.len() == 0 { return .None }
+        let .Some(_) = parse_u64(iid.clone()) else { return .None }
+        return .Some((path, iid))
+    }
+    let .Some(_) = parse_u64(ref.clone()) else { return .None }
+    .Some((default_path.clone(), ref))
+}
+
+fn res3_wi_resolve_parent(t: Target, ref: str, default_path: str, mut r: CmdResult) -> Option<str> needs { http.Client } {
+    let .Some((path, iid)) = res3_wi_parse_ref(ref.clone(), default_path) else {
+        r.fail("invalid work item: \"$ref\", expected an ID, reference, or URL")
+        return .None
+    }
+    let .Some(id) = res3_wi_global_id(t, path.clone(), iid.clone(), mut r) else {
+        r.fail("failed to find parent work item $path#$iid")
+        return .None
+    }
+    .Some(id)
+}
+
+fn res3_wi_desc_text(p: Parsed, mut r: CmdResult) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    if p.has("description-file") {
+        return res3_read_desc_file(p.value("description-file", ""), mut r)
+    }
+    .Some(p.value("description", ""))
+}
+
+fn res3_wi_apply_parent(p: Parsed, t: Target, path: str, mut input_pairs: Vec<(str, J)>, mut r: CmdResult) -> bool needs { http.Client } {
+    let parent_ref = p.value("parent", "")
+    if parent_ref == "" { return true }
+    let .Some(parent_id) = res3_wi_resolve_parent(t, parent_ref, path, mut r) else { return false }
+    let hp: Vec<(str, J)> = []
+    hp.push(("parentId", .Str(parent_id)))
+    input_pairs.push(("hierarchyWidget", res3_obj_ordered(hp)))
+    true
+}
+
+fn res3_wi_apply_iteration(p: Parsed, mut input_pairs: Vec<(str, J)>, mut r: CmdResult) -> bool {
+    if !p.has("iteration") { return true }
+    let it_raw = p.value("iteration", "0")
+    let .Some(it) = parse_i64(it_raw.clone()) else {
+        r.fail("invalid argument \"$it_raw\" for \"--iteration\" flag")
+        return false
+    }
+    let ip: Vec<(str, J)> = []
+    ip.push(("iterationId", .Str("gid://gitlab/Iteration/$it")))
+    input_pairs.push(("iterationWidget", res3_obj_ordered(ip)))
+    true
+}
+
+fn res3_wi_milestone_by_title(t: Target, base: str, path: str, label: str, milestone: str, mut r: CmdResult) -> Option<str> needs { http.Client } {
+    let mp = res3_with_query("$base/${pct_encode(path.clone())}/milestones", [("per_page", "30".clone()), ("title", milestone.clone())])
+    let .Some(mr) = res3_get(t, mp, mut r) else { return .None }
+    let .Some(mj) = res3_json_reply(mr, mut r) else { return .None }
+    let ms = match mj { .Arr(xs) => xs, _ => [] }
+    if ms.len() == 0 {
+        r.fail("failed to find $label milestone by title")
+        return .None
+    }
+    let mid_num = res3_j_num_text(ms[0], "id")
+    .Some("gid://gitlab/Milestone/$mid_num")
+}
+
+fn res3_wi_apply_milestone(p: Parsed, t: Target, path: str, is_group: bool, mut input_pairs: Vec<(str, J)>, mut r: CmdResult) -> bool needs { http.Client } {
+    let milestone = p.value("milestone", "")
+    if milestone == "" { return true }
+    let mid = ""
+    if parse_i64(milestone.clone()) is .Some(_) {
+        mid = "gid://gitlab/Milestone/$milestone"
+    } else if is_group {
+        let .Some(m) = res3_wi_milestone_by_title(t, "groups", path, "group", milestone, mut r) else { return false }
+        mid = m
+    } else {
+        let .Some(m) = res3_wi_milestone_by_title(t, "projects", path, "project", milestone, mut r) else { return false }
+        mid = m
+    }
+    let mw: Vec<(str, J)> = []
+    mw.push(("milestoneId", .Str(mid)))
+    input_pairs.push(("milestoneWidget", res3_obj_ordered(mw)))
+    true
+}
+
+fn res3_wi_apply_dates(p: Parsed, mut input_pairs: Vec<(str, J)>, mut r: CmdResult) -> bool {
+    let startdate = p.value("startdate", "")
+    let duedate = p.value("duedate", "")
+    if startdate != "" && !(res3_is_date_ymd(startdate.clone()) || startdate.contains("T")) {
+        r.fail("--startdate must be ISO 8601 (YYYY-MM-DD), got \"$startdate\"")
+        return false
+    }
+    if duedate != "" && !(res3_is_date_ymd(duedate.clone()) || duedate.contains("T")) {
+        r.fail("--duedate must be ISO 8601 (YYYY-MM-DD), got \"$duedate\"")
+        return false
+    }
+    if startdate != "" || duedate != "" {
+        let sd: Vec<(str, J)> = []
+        if startdate != "" { sd.push(("startDate", .Str(startdate))) }
+        if duedate != "" { sd.push(("dueDate", .Str(duedate))) }
+        input_pairs.push(("startAndDueDateWidget", res3_obj_ordered(sd)))
+    }
+    true
+}
+
+fn res3_wi_apply_weight(p: Parsed, mut input_pairs: Vec<(str, J)>, mut r: CmdResult) -> bool {
+    if !p.has("weight") { return true }
+    let w_raw = p.value("weight", "0")
+    let .Some(w) = parse_i64(w_raw.clone()) else {
+        r.fail("invalid argument \"$w_raw\" for \"--weight\" flag")
+        return false
+    }
+    let wp: Vec<(str, J)> = []
+    wp.push(("weight", .Int(w)))
+    input_pairs.push(("weightWidget", res3_obj_ordered(wp)))
+    true
+}
+
+fn res3_wi_apply_status(p: Parsed, mut input_pairs: Vec<(str, J)>, mut r: CmdResult) -> bool {
+    if !p.has("status") { return true }
+    let status = p.value("status", "")
+    let .Some(sid) = res3_wi_status_id(status.clone()) else {
+        r.fail("--status must be one of: todo, in-progress, done, wont-do, duplicate")
+        return false
+    }
+    let sp: Vec<(str, J)> = []
+    sp.push(("status", .Str(sid)))
+    input_pairs.push(("statusWidget", res3_obj_ordered(sp)))
+    true
+}
+
+fn res3_wi_apply_assignees(p: Parsed, t: Target, mut input_pairs: Vec<(str, J)>, mut r: CmdResult) -> bool needs { http.Client } {
+    if !p.has("assignee") { return true }
+    let names = p.sliced("assignee")
+    if names.len() == 0 { return true }
+    let ids: Vec<J> = []
+    for name in names {
+        let .Some(uid) = res3_user_id_by_name(t, name.clone(), mut r) else { return false }
+        ids.push(.Str("gid://gitlab/User/$uid"))
+    }
+    let ap: Vec<(str, J)> = []
+    ap.push(("assigneeIds", .Arr(ids)))
+    input_pairs.push(("assigneesWidget", res3_obj_ordered(ap)))
+    true
+}
+
+fn res3_wi_apply_title_desc(p: Parsed, mut input_pairs: Vec<(str, J)>, mut r: CmdResult) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let title = p.value("title", "")
+    if title != "" { input_pairs.push(("title", .Str(title))) }
+    if p.has("description") || p.has("description-file") {
+        let .Some(mut_desc) = res3_wi_desc_text(p, mut r) else { return false }
+        let dp: Vec<(str, J)> = []
+        dp.push(("description", .Str(mut_desc)))
+        input_pairs.push(("descriptionWidget", res3_obj_ordered(dp)))
+    }
+    true
+}
+
+fn res3_wi_apply_update_fields(p: Parsed, t: Target, path: str, is_group: bool, mut input_pairs: Vec<(str, J)>, mut r: CmdResult) -> bool needs { http.Client, std.sys.Fs, std.sys.Stdio } {
+    if !res3_wi_apply_title_desc(p, mut input_pairs, mut r) { return false }
+    if !res3_wi_apply_assignees(p, t, mut input_pairs, mut r) { return false }
+    if !res3_wi_apply_parent(p, t, path.clone(), mut input_pairs, mut r) { return false }
+    if !res3_wi_apply_milestone(p, t, path.clone(), is_group, mut input_pairs, mut r) { return false }
+    if !res3_wi_apply_dates(p, mut input_pairs, mut r) { return false }
+    if !res3_wi_apply_weight(p, mut input_pairs, mut r) { return false }
+    if !res3_wi_apply_iteration(p, mut input_pairs, mut r) { return false }
+    res3_wi_apply_status(p, mut input_pairs, mut r)
+}
+
+fn res3_wi_graphql_json(t: Target, query: str, vars: Vec<(str, J)>, mut r: CmdResult) -> Option<J> needs { http.Client } {
+    let .Some(reply) = res3_graphql(t, query, res3_obj_sorted(vars), mut r) else { return .None }
+    let .Some(j) = res3_json_reply(reply, mut r) else { return .None }
+    let gerr = res3_gql_errors_text(j)
+    if gerr != "" {
+        r.fail("$gerr")
+        return .None
+    }
+    .Some(j)
+}
+
+fn res3_wi_graphql_payload(t: Target, query: str, vars: Vec<(str, J)>, field: str, mut r: CmdResult) -> Option<J> needs { http.Client } {
+    let .Some(j) = res3_wi_graphql_json(t, query, vars, mut r) else { return .None }
+    let data = j_get(j, "data")
+    let payload = j_get(data, field)
+    let perr = res3_messages_text(payload)
+    if perr != "" {
+        r.fail("$perr")
+        return .None
+    }
+    .Some(payload)
+}
+
+fn res3_wi_finish(wi: J, path: str, verb: str, out: str, jq: str, mut r: CmdResult) {
+    if out == "json" {
+        res3_emit_value(wi, jq, mut r)
+        return
+    }
+    r.writeln("- $verb work item in $path")
+    let url = j_str(wi, "webUrl")
+    if url != "" { r.writeln(url) }
+}
+
+fn res3_wi_list_types(p: Parsed, mut r: CmdResult) -> Option<(Vec<str>, Vec<str>)> {
+    let raw = p.sliced("type")
+    let out: Vec<str> = []
+    for tname in raw.clone() {
+        let tl = ascii_lower(tname.trim().clone())
+        if tl == "" {
+            r.fail("empty work item type not allowed")
+            return .None
+        }
+        out.push(ascii_upper(tl))
+    }
+    .Some((raw, out))
+}
+
+fn res3_wi_list_state(p: Parsed, mut r: CmdResult) -> Option<str> {
+    let state = p.value("state", "opened")
+    let closed_after = p.value("closed-after", "")
+    let closed_before = p.value("closed-before", "")
+    let has_closed_filter = closed_after != "" || closed_before != ""
+    let mut_state = state.clone()
+    if has_closed_filter && !p.has("state") { mut_state = "closed".clone() }
+    if mut_state != "opened" && mut_state != "closed" && mut_state != "all" {
+        r.fail("--state must be one of: opened, closed, all")
+        return .None
+    }
+    if has_closed_filter && mut_state == "opened" {
+        r.fail("--closed-after and --closed-before need --state closed or all")
+        return .None
+    }
+    .Some(mut_state)
+}
+
+fn res3_wi_list_check_dates(p: Parsed, date_flags: [str], mut r: CmdResult) -> bool {
+    for name in date_flags {
+        let v = p.value(name.clone(), "")
+        if v != "" && !res3_valid_date_filter(v.clone()) {
+            r.fail("invalid argument \"$v\" for \"--$name\" flag: must be a date (YYYY-MM-DD), an RFC 3339 timestamp, or a relative date such as -7d, 2w, -1m, or 1y")
+            return false
+        }
+    }
+    true
+}
+
+fn res3_wi_build_date_vars(p: Parsed, sorted_flags: [str], sorted_fields: [str]) -> (Vec<(str, J)>, str, str) {
+    let mut_vars: Vec<(str, J)> = []
+    let ddecls = std.bytes.Bytes.new()
+    let dargs = std.bytes.Bytes.new()
+    let rel_vars: Vec<(str, J)> = []
+    for i in 0..sorted_fields.len() {
+        let flag = sorted_flags[i].clone()
+        let field = sorted_fields[i].clone()
+        let raw = p.value(flag, "")
+        if raw == "" { continue }
+        let rel = res3_parse_rel(raw.clone())
+        if rel is .Some(_) {
+            let .Some((amt, unit)) = rel else { continue }
+            let rp: Vec<(str, J)> = []
+            rp.push(("amount", .Int(amt)))
+            rp.push(("unit", .Str(unit)))
+            rel_vars.push((field, res3_obj_ordered(rp)))
+        } else {
+            mut_vars.push((field.clone(), .Str(raw)))
+            ddecls.push_str(", $$")
+            ddecls.push_str(field.clone())
+            ddecls.push_str(": Time")
+            dargs.push_str(", ")
+            dargs.push_str(field.clone())
+            dargs.push_str(": $$")
+            dargs.push_str(field.clone())
+        }
+    }
+    if rel_vars.len() > 0 {
+        ddecls.push_str(", $$relativeDateFilters: WorkItemRelativeDateFiltersInput")
+        dargs.push_str(", relativeDateFilters: $$relativeDateFilters")
+        mut_vars.push(("relativeDateFilters", res3_obj_sorted(rel_vars)))
+    }
+    (mut_vars, ddecls.to_str() ?? "", dargs.to_str() ?? "")
+}
+
+fn res3_wi_list_vars(p: Parsed, path: str, is_group: bool, per_page: u64, mut_state: str, mut_types: Vec<str>, date_vars: Vec<(str, J)>) -> Vec<(str, J)> {
+    let vars = date_vars.clone()
+    let after = p.value("after", "")
+    if after != "" { vars.push(("after", .Str(after))) }
+    vars.push(("first", .Int(per_page.to_i64())))
+    if is_group { vars.push(("groupPath", .Str(path.clone()))) } else { vars.push(("projectPath", .Str(path.clone()))) }
+    if mut_state != "all" { vars.push(("state", .Str(mut_state.clone()))) }
+    if mut_types.len() > 0 {
+        let ta: Vec<J> = []
+        for x in mut_types.clone() { ta.push(.Str(x.clone())) }
+        vars.push(("types", .Arr(ta)))
+    }
+    vars
+}
+
+fn res3_wi_list_nodes(j: J, path: str, is_group: bool, mut r: CmdResult) -> Option<(Vec<J>, bool, str)> {
+    let gerr = res3_gql_errors_text(j)
+    if gerr != "" {
+        r.fail("GraphQL query failed: $gerr")
+        return .None
+    }
+    let data = j_get(j, "data")
+    let root = if is_group { j_get(data, "group") } else { j_get(data, "project") }
+    if root is .Null {
+        let kind = if is_group { "group" } else { "project" }
+        r.fail("$kind not found: $path")
+        return .None
+    }
+    let wi = j_get(root, "workItems")
+    if wi is .Null {
+        let kind = if is_group { "group" } else { "project" }
+        r.fail("$kind not found: $path")
+        return .None
+    }
+    let nodes = j_arr(wi, "nodes")
+    let pinfo = j_get(wi, "pageInfo")
+    let has_next = j_bool(pinfo, "hasNextPage")
+    let cursor = j_str(pinfo, "endCursor")
+    .Some((nodes, has_next, cursor))
+}
+
+fn res3_wi_list_emit_json(nodes: Vec<J>, per_page: u64, has_next: bool, cursor: str, jq: str, mut r: CmdResult) {
+    let pag: Vec<(str, J)> = []
+    pag.push(("has_next", .Bool(has_next)))
+    if has_next && cursor != "" { pag.push(("next_cursor", .Str(cursor.clone()))) }
+    pag.push(("per_page", .Int(per_page.to_i64())))
+    let resp_pairs: Vec<(str, J)> = []
+    resp_pairs.push(("data", .Arr(nodes.clone())))
+    resp_pairs.push(("pagination", res3_obj_ordered(pag)))
+    res3_emit_value(res3_obj_ordered(resp_pairs), jq, mut r)
+}
+
+fn res3_wi_list_print(nodes: Vec<J>, path: str, has_next: bool, cursor: str, group: str, types_raw: Vec<str>, mut_state: str, per_page: u64, out: str, date_flags: [str], p: Parsed, mut r: CmdResult) {
+    r.writeln("TYPE\tIID\tTITLE\tSTATE\tAUTHOR")
+    for node in nodes {
+        let wtype = res3_j_nested_text(node, "workItemType", "name")
+        let iid = j_str(node, "iid")
+        let title = j_str(node, "title")
+        let st = j_str(node, "state")
+        let author = res3_j_nested_text(node, "author", "username")
+        r.writeln("$wtype\t$iid\t$title\t$st\t$author")
+    }
+    if has_next && cursor != "" {
+        let dates: Vec<(str, str)> = []
+        for name in date_flags {
+            dates.push((name.clone(), p.value(name, "")))
+        }
+        let cmd = res3_wi_next_cmd(group, types_raw, mut_state, dates, per_page, out, cursor)
+        r.writeln("")
+        r.writeln("Next page: $cmd")
+    }
+}
+
+fn res3_wi_list_query(is_group: bool, decls: str, args: str) -> str {
+    if is_group {
+        return "\n\tquery ListGroupWorkItems($$groupPath: ID!, $$types: [IssueType!], $$state: IssuableState, $$first: Int, $$after: String$decls) {\n\tgroup(fullPath: $$groupPath) {\n\t\tworkItems(types: $$types, state: $$state, first: $$first, after: $$after$args) {\n\t\t\tnodes {\n\t\t\t\tiid\n\t\t\t\ttitle\n\t\t\t\tstate\n\t\t\t\tworkItemType {\n\t\t\t\t\tname\n\t\t\t\t}\n\t\t\t\tauthor {\n\t\t\t\t\tusername\n\t\t\t\t}\n\t\t\t\twebUrl\n\t\t\t}\n\t\t\tpageInfo {\n\t\t\t\tendCursor\n\t\t\t\thasNextPage\n\t\t\t}\n\t\t}\n\t}\n}\n"
+    }
+    "\n\tquery ListProjectWorkItems($$projectPath: ID!, $$types: [IssueType!], $$state: IssuableState, $$first: Int, $$after: String$decls) {\n\tproject(fullPath: $$projectPath) {\n\t\tworkItems(types: $$types, state: $$state, first: $$first, after: $$after$args) {\n\t\t\tnodes {\n\t\t\t\tiid\n\t\t\t\ttitle\n\t\t\t\tstate\n\t\t\t\tworkItemType {\n\t\t\t\t\tname\n\t\t\t\t}\n\t\t\t\tauthor {\n\t\t\t\t\tusername\n\t\t\t\t}\n\t\t\t\twebUrl\n\t\t\t}\n\t\t\tpageInfo {\n\t\t\t\tendCursor\n\t\t\t\thasNextPage\n\t\t\t}\n\t\t}\n\t}\n}\n"
+}
+
+fn res3_wi_next_cmd(group: str, types: Vec<str>, state: str, dates: Vec<(str, str)>, per_page: u64, out: str, cursor: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("glab work-items list")
+    if group != "" {
+        b.push_str(" -g $group")
+    }
+    if types.len() > 0 {
+        let joined = std.text.join(types.clone(), ",")
+        b.push_str(" --type $joined")
+    }
+    if state != "opened" {
+        b.push_str(" --state $state")
+    }
+    for (name, val) in dates {
+        if val != "" {
+            b.push_str(" --$name $val")
+        }
+    }
+    if per_page != 20 {
+        b.push_str(" --per-page $per_page")
+    }
+    if out != "text" {
+        b.push_str(" --output $out")
+    }
+    b.push_str(" --after ${res3_quote(cursor)}")
+    b.to_str() ?? "glab work-items list"
+}
+
+fn res3_wi_list(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let date_flags: [str] = ["created-after", "created-before", "updated-after", "updated-before", "closed-after", "closed-before", "due-after", "due-before"]
+    let sorted_flags: [str] = ["closed-after", "closed-before", "created-after", "created-before", "due-after", "due-before", "updated-after", "updated-before"]
+    let sorted_fields: [str] = ["closedAfter", "closedBefore", "createdAfter", "createdBefore", "dueAfter", "dueBefore", "updatedAfter", "updatedBefore"]
+    let specs = res3_aux_scope_specs()
+    specs.push(val("state", 0))
+    specs.push(val("after", 0))
+    specs.push(val("per-page", 'P'))
+    specs.push(val("type", 't'))
+    for name in date_flags {
+        specs.push(val(name.clone(), 0))
+    }
+    let p = match res3_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(RES3_WI_LIST_HELP)
+        return
+    }
+    let .Some((out, jq)) = res3_json_flag_check(p, mut r) else { return }
+    let group = p.value("group", "")
+    let repo_flag = p.value("repo", "")
+    let .Some((types_raw, mut_types)) = res3_wi_list_types(p, mut r) else { return }
+    let .Some(per_page) = res3_aux_per_page_range(p, "20", mut r) else { return }
+    let .Some(mut_state) = res3_wi_list_state(p, mut r) else { return }
+    if !res3_wi_list_check_dates(p, date_flags, mut r) { return }
+    let .Some((t, path, is_group)) = res3_scope(cfg, group.clone(), repo_flag, mut r) else { return }
+    let (date_vars, decls, gargs) = res3_wi_build_date_vars(p, sorted_flags, sorted_fields)
+    let query = res3_wi_list_query(is_group, decls, gargs)
+    let vars = res3_wi_list_vars(p, path.clone(), is_group, per_page, mut_state.clone(), mut_types, date_vars)
+    let .Some(reply) = res3_graphql(t, query, res3_obj_sorted(vars), mut r) else { return }
+    let .Some(j) = res3_json_reply(reply, mut r) else { return }
+    let .Some((nodes, has_next, cursor)) = res3_wi_list_nodes(j, path.clone(), is_group, mut r) else { return }
+    if out == "json" {
+        res3_wi_list_emit_json(nodes, per_page, has_next, cursor, jq, mut r)
+        return
+    }
+    if nodes.len() == 0 {
+        r.writeln("No work items found in $path")
+        return
+    }
+    res3_wi_list_print(nodes, path, has_next, cursor, group, types_raw, mut_state, per_page, out, date_flags, p, mut r)
+}
+
+fn res3_messages_text(j: J) -> str {
+    let errs = j_arr(j, "errors")
+    let parts: Vec<str> = []
+    for e in errs {
+        match e {
+            .Str(s) => parts.push(s.clone()),
+            .Obj(_) => {
+                let m = j_str(e, "message")
+                if m != "" { parts.push(m) }
+            },
+            _ => (),
+        }
+    }
+    std.text.join(parts, ", ")
+}
+
+fn res3_wi_create_query() -> str {
+    "\n\tmutation CreateWorkItem($$input: WorkItemCreateInput!) {\n\t  workItemCreate(input: $$input) {\n\t    workItem {\n\t      id\n\t      iid\n\t      workItemType {\n\t        name\n\t      }\n\t      state\n\t      title\n\t      description\n\t      webUrl\n\t      author {\n\t        username\n\t      }\n\t    }\n\t    errors\n\t  }\n\t}\n"
+}
+
+fn res3_wi_create(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res3_aux_scope_specs()
+    specs.push(val("type", 'T'))
+    specs.push(val("title", 't'))
+    specs.push(val("description", 'd'))
+    specs.push(val("description-file", 0))
+    specs.push(sw("confidential", 'c'))
+    specs.push(val("iteration", 0))
+    specs.push(val("parent", 0))
+    specs.push(val("attach", 0))
+    let p = match res3_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(RES3_WI_CREATE_HELP)
+        return
+    }
+    let .Some((out, jq)) = res3_json_flag_check(p, mut r) else { return }
+    let .Some((group, repo_flag)) = res3_aux_group_repo(p, mut r) else { return }
+    if group != "" && p.has("attach") {
+        r.fail("if any flags in the group [group attach] are set none of the others can be")
+        return
+    }
+    if !p.has("type") {
+        r.fail("required flag(s) \"type\" not set")
+        return
+    }
+    let type_raw = p.value("type", "")
+    let .Some(type_id) = res3_wi_type_id(type_raw.clone()) else {
+        r.fail("--type must be one of epic, incident, issue, key_result, objective, requirement, task, test_case, ticket")
+        return
+    }
+    if !p.has("title") {
+        r.fail("--title required for non-interactive mode")
+        return
+    }
+    let title = p.value("title", "")
+    let .Some((t, path, _is_group)) = res3_scope(cfg, group.clone(), repo_flag, mut r) else { return }
+    let .Some(mut_desc) = res3_wi_desc_text(p, mut r) else { return }
+    let input_pairs: Vec<(str, J)> = []
+    input_pairs.push(("namespacePath", .Str(path.clone())))
+    input_pairs.push(("workItemTypeId", .Str(type_id)))
+    input_pairs.push(("title", .Str(title)))
+    if p.bool_of("confidential") {
+        input_pairs.push(("confidential", .Bool(true)))
+    }
+    if mut_desc != "" {
+        let dp: Vec<(str, J)> = []
+        dp.push(("description", .Str(mut_desc.clone())))
+        input_pairs.push(("descriptionWidget", res3_obj_ordered(dp)))
+    }
+    if !res3_wi_apply_parent(p, t, path.clone(), mut input_pairs, mut r) { return }
+    if !res3_wi_apply_iteration(p, mut input_pairs, mut r) { return }
+    let vars: Vec<(str, J)> = []
+    vars.push(("input", res3_obj_ordered(input_pairs)))
+    let .Some(payload) = res3_wi_graphql_payload(t, res3_wi_create_query(), vars, "workItemCreate", mut r) else { return }
+    let wi = j_get(payload, "workItem")
+    if wi is .Null {
+        r.fail("failed to create work item")
+        return
+    }
+    res3_wi_finish(wi, path, "Creating", out, jq, mut r)
+}
+
+fn res3_wi_update_query() -> str {
+    "\n\tmutation UpdateWorkItem($$input: WorkItemUpdateInput!) {\n\t\tworkItemUpdate(input: $$input) {\n\t\t\tworkItem {\n\t\t\t\tid\n\t\t\t\tiid\n\t\t\t\tworkItemType {\n\t\t\t\t\tname\n\t\t\t\t}\n\t\t\t\tstate\n\t\t\t\ttitle\n\t\t\t\tdescription\n\t\t\t\twebUrl\n\t\t\t}\n\t\t\terrors\n\t\t}\n\t}\n"
+}
+
+fn res3_wi_update(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res3_aux_scope_specs()
+    specs.push(val("title", 't'))
+    specs.push(val("description", 'd'))
+    specs.push(val("description-file", 0))
+    specs.push(val("weight", 'w'))
+    specs.push(val("assignee", 'a'))
+    specs.push(val("milestone", 'm'))
+    specs.push(val("startdate", 0))
+    specs.push(val("duedate", 0))
+    specs.push(val("iteration", 0))
+    specs.push(val("parent", 0))
+    specs.push(val("status", 0))
+    specs.push(val("attach", 0))
+    let p = match res3_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(RES3_WI_UPDATE_HELP)
+        return
+    }
+    let .Some((out, jq)) = res3_json_flag_check(p, mut r) else { return }
+    let .Some(iid_arg) = res3_aux_one_arg(p, mut r) else { return }
+    let .Some(iid) = parse_u64(iid_arg.clone()) else {
+        r.fail("invalid work item ID: $iid_arg")
+        return
+    }
+    if iid == 0 {
+        r.fail("invalid work item ID: $iid_arg")
+        return
+    }
+    let .Some((group, repo_flag)) = res3_aux_group_repo(p, mut r) else { return }
+    if group != "" && p.has("attach") {
+        r.fail("if any flags in the group [group attach] are set none of the others can be")
+        return
+    }
+    let .Some((t, path, is_group)) = res3_scope(cfg, group.clone(), repo_flag, mut r) else { return }
+    let .Some(wi_id) = res3_wi_global_id(t, path.clone(), "$iid", mut r) else { return }
+    let input_pairs: Vec<(str, J)> = []
+    input_pairs.push(("id", .Str(wi_id)))
+    if !res3_wi_apply_update_fields(p, t, path.clone(), is_group, mut input_pairs, mut r) { return }
+    let vars: Vec<(str, J)> = []
+    vars.push(("input", res3_obj_ordered(input_pairs)))
+    let .Some(payload) = res3_wi_graphql_payload(t, res3_wi_update_query(), vars, "workItemUpdate", mut r) else { return }
+    let wi = j_get(payload, "workItem")
+    if wi is .Null {
+        r.fail("failed to update work item")
+        return
+    }
+    res3_wi_finish(wi, path, "Updating", out, jq, mut r)
+}
+
+fn res3_wi_delete_query() -> str {
+    "\n\t\t\tmutation DeleteWorkItem($$id: WorkItemID!) {\n\t\t\t\t\tworkItemDelete(input: { id: $$id }) {\n\t\t\t\t\t\t\terrors\n\t\t\t\t\t}\n\t\t\t}\n\t"
+}
+
+fn res3_wi_delete(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res3_aux_scope_specs()
+    let p = match res3_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(RES3_WI_DELETE_HELP)
+        return
+    }
+    let .Some((out, jq)) = res3_json_flag_check(p, mut r) else { return }
+    let .Some(iid_arg) = res3_aux_one_arg(p, mut r) else { return }
+    let .Some(iid) = parse_i64(iid_arg.clone()) else {
+        r.fail("invalid work item ID: $iid_arg")
+        return
+    }
+    if iid <= 0 {
+        r.fail("invalid work item ID: $iid_arg")
+        return
+    }
+    let .Some((group, repo_flag)) = res3_aux_group_repo(p, mut r) else { return }
+    let .Some((t, path, _is_group)) = res3_scope(cfg, group.clone(), repo_flag, mut r) else { return }
+    r.writeln("- Deleting work item in $path")
+    let .Some(wi_id) = res3_wi_global_id(t, path.clone(), "$iid", mut r) else { return }
+    let vars: Vec<(str, J)> = []
+    vars.push(("id", .Str(wi_id)))
+    let .Some(_payload) = res3_wi_graphql_payload(t, res3_wi_delete_query(), vars, "workItemDelete", mut r) else { return }
+    if out == "json" {
+        let rp: Vec<(str, J)> = []
+        rp.push(("deleted_work_item_id", .Int(iid)))
+        res3_emit_value(res3_obj_ordered(rp), jq, mut r)
+        return
+    }
+    r.writeln("$iid")
+}
+
+pub fn run_work_items(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    res3_do_work_items(words, cfg, mut r)
+    r.clone()
+}
+
+fn res3_do_work_items(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 || words[0] == "-h" || words[0] == "--help" {
+        r.write(RES3_WI_HELP)
+    } else {
+        let sub = words[0].clone()
+        let args: Vec<str> = []
+        for i in 1..words.len() { args.push(words[i].clone()) }
+        if sub == "list" || sub == "ls" {
+            res3_wi_list(args, cfg, mut r)
+        } else if sub == "create" || sub == "new" {
+            res3_wi_create(args, cfg, mut r)
+        } else if sub == "update" || sub == "edit" {
+            res3_wi_update(args, cfg, mut r)
+        } else if sub == "delete" || sub == "rm" || sub == "remove" {
+            res3_wi_delete(args, cfg, mut r)
+        } else {
+            r.fail("unknown command \"$sub\" for \"glab work-items\"")
+        }
+    }
+}
+

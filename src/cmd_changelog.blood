@@ -1,0 +1,141 @@
+/// changelog commands.
+namespace blab
+
+// ---------------------------------------------------------------------------
+// changelog
+// ---------------------------------------------------------------------------
+
+fn res4_git_dir_from_cwd() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let cwd = env_text("PWD")
+    let start = if cwd != "" { cwd } else { ".".clone() }
+    let dir = start.clone()
+    let done = false
+    while !done {
+        let dot = "$dir/.git"
+        if file_exists(dot.clone()) {
+            if res4_is_dir(dot.clone()) { return .Some(dot) }
+            let txt = read_file_text(dot) ?? ""
+            let t = txt.trim().clone()
+            if t.starts_with("gitdir:") {
+                let gd = t[7..t.len()].trim().clone()
+                let resolved = if gd.starts_with("/") { gd } else { "$dir/$gd" }
+                return .Some(resolved)
+            }
+        }
+        let parent = std.path.parent(dir.clone()) ?? return .None
+        if parent == dir || parent.len() == 0 { return .None }
+        dir = parent
+    }
+    .None
+}
+
+fn res4_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.list(path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn res4_local_latest_tag() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(gitdir) = res4_git_dir_from_cwd() else { return .None }
+    let tags: Vec<str> = []
+    let packed = read_file_text("$gitdir/packed-refs") ?? ""
+    for line in packed.lines() {
+        let l = line.trim().clone()
+        if l.starts_with("#") || l.len() == 0 { continue }
+        let sp = l.find(" ") ?? l.len()
+        if sp >= l.len() { continue }
+        let refname = l[sp + 1..l.len()].trim().clone()
+        if refname.starts_with("refs/tags/") {
+            let name = refname[10..refname.len()].clone()
+            if !name.ends_with("^{}") && !tags.contains(name.clone()) { tags.push(name) }
+        }
+    }
+    let tagdir = "$gitdir/refs/tags"
+    if res4_is_dir(tagdir.clone()) {
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(tagdir)? } catch { std.sys.IoError { .. } => [] }
+        for e in entries {
+            let name = e.name.clone()
+            if !tags.contains(name.clone()) { tags.push(name) }
+        }
+    }
+    if tags.len() == 0 { return .None }
+    let best = tags[0].clone()
+    for i in 1..tags.len() {
+        if res4_version_cmp(tags[i].clone(), best.clone()) > 0 { best = tags[i].clone() }
+    }
+    .Some(best)
+}
+
+pub fn run_changelog(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 {
+        r.write(RES4_CHANGELOG_HELP)
+        return r.clone()
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    if sub == "-h" || sub == "--help" {
+        r.write(RES4_CHANGELOG_HELP)
+        return r.clone()
+    }
+    if sub != "generate" {
+        r.fail("unknown command \"$sub\" for \"glab changelog\"")
+        return r.clone()
+    }
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("version", 'v'))
+    specs.push(val("config-file", 0))
+    specs.push(val("date", 0))
+    specs.push(val("from", 0))
+    specs.push(val("to", 0))
+    specs.push(val("trailer", 0))
+    specs.push(val("repo", 'R'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return r.clone() }
+    if p.help() {
+        r.write(RES4_CHANGELOG_GENERATE_HELP)
+        return r.clone()
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return r.clone() }
+    if p.rest.len() != 0 {
+        r.fail("unknown command \"${p.rest[0]}\" for \"glab changelog generate\"")
+        return r.clone()
+    }
+    let repo_flag = p.value("repo", "")
+    let .Some((t, ppath, _, _)) = res4_proj(cfg, repo_flag.clone(), mut r) else { return r.clone() }
+    let version = p.value("version", "")
+    let ver = if version != "" {
+        version
+    } else {
+        match res4_local_latest_tag() {
+            .Some(v) => v,
+            .None => {
+                r.fail("no tags found; either fetch tags, or pass a version with --version instead")
+                return r.clone()
+            },
+        }
+    }
+    let pairs: Vec<(str, J)> = []
+    pairs.push(("version", .Str(ver.clone())))
+    if p.value("from", "") != "" { pairs.push(("from", .Str(p.value("from", "")))) }
+    if p.value("to", "") != "" { pairs.push(("to", .Str(p.value("to", "")))) }
+    if p.value("date", "") != "" { pairs.push(("date", .Str(p.value("date", "")))) }
+    if p.value("trailer", "") != "" { pairs.push(("trailer", .Str(p.value("trailer", "")))) }
+    if p.value("config-file", "") != "" { pairs.push(("config_file", .Str(p.value("config-file", "")))) }
+    let path = "$ppath/repository/changelog"
+    let .Some(reply) = res4_post(t, path, pairs_json(pairs), "failed to generate changelog", mut r) else { return r.clone() }
+    if out == "json" {
+        res4_emit_raw(reply, jq, mut r)
+        return r.clone()
+    }
+    let .Some(v) = reply_json(reply) else {
+        r.fail("failed to generate changelog: invalid JSON response")
+        return r.clone()
+    }
+    let notes = res4_j_text(v, "notes")
+    r.write(notes)
+    r.clone()
+}
+

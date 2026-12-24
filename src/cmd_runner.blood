@@ -1,0 +1,397 @@
+/// runner commands.
+namespace blab
+
+// ---------- runner ----------
+
+const RES2_RUNNER_HELP: str = "Manages GitLab CI/CD runners for projects, groups, or the entire instance.\n\nUSAGE\n  glab runner <command> [flags]\n\nCOMMANDS\n  assign <runner-id> [--flags]    Assign a runner to a project.\n  create [--flags]                Create a CI/CD runner.\n  delete <runner-id> [--flags]    Delete a runner.\n  jobs <runner-id> [--flags]      List jobs processed by a runner.\n  list [--flags]                  List runners.\n  managers <runner-id> [--flags]  List runner managers.\n  unassign <runner-id> [--flags]  Unassign a runner from a project.\n  update <runner-id> [--flags]    Update a runner.\n\nFLAGS\n  -h --help   Show help for this command.\n"
+
+fn res2_runner_specs() -> Vec<FlagSpec> {
+    let s: Vec<FlagSpec> = []
+    s.push(val("output", 'F'))
+    s.push(val("jq", 0))
+    s.push(val("repo", 'R'))
+    s
+}
+
+fn res2_runner_row(doc: J) -> Vec<str> {
+    let row: Vec<str> = []
+    row.push(res2_j_num_text(doc.clone(), "id"))
+    row.push(res2_j_text(doc.clone(), "description"))
+    row.push(res2_j_text(doc.clone(), "status"))
+    row.push(res2_bool_text(res2_j_bool(doc, "paused")))
+    row
+}
+
+fn res2_job_project_path(doc: J) -> str {
+    let proj = j_get(doc, "project")
+    if proj is .Null { return "".clone() }
+    res2_j_text(proj, "path_with_namespace")
+}
+
+fn res2_runner_assign_project(cfg: Config, repo_flag: str, mut r: CmdResult) -> Option<(Target, str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let found = resolve_repo(cfg, repo_flag)
+    let .Some(repo) = found else {
+        r.fail("-R is required to specify the project (e.g. owner/repo or full URL)")
+        return .None
+    }
+    let t = target_for(cfg, repo_flag, "")
+    let full = repo.full.clone()
+    let pp = project_path(repo)
+    .Some((t, pp, full))
+}
+
+fn res2_runner_list(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res2_runner_specs()
+    specs.push(val("group", 'g'))
+    specs.push(sw("instance", 'i'))
+    specs.push(val("page", 'p'))
+    specs.push(val("per-page", 'P'))
+    specs.push(val("status", 0))
+    specs.push(val("type", 0))
+    let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write("USAGE\n  glab runner list [flags]\n\nFLAGS\n  -g --group       List runners for a group.\n  -h --help        Show help for this command.\n  -i --instance    List all runners available to the user (instance scope).\n  --jq             Filter JSON output with a jq expression.\n  -F --output      Format output as: text, json. (text)\n  -p --page        Page number. (1)\n  -P --per-page    Number of items to list per page. (30)\n  -R --repo        Select another repository.\n  --status         Filter runners by status.\n  --type           Filter runners by type.\n")
+        return
+    }
+    let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+    if !res2_mutex(p, ["instance".clone(), "group".clone(), "repo".clone()], mut r) { return }
+    if p.rest.len() != 0 {
+        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let repo_flag = p.value("repo", "")
+    let instance = p.bool_of("instance")
+    let group = if instance { "".clone() } else { res2_group_of(p) }
+    let page = p.u64_of("page", 1)
+    let per_page = p.u64_of("per-page", 30)
+    let q: Vec<(str, str)> = [("page", "$page"), ("per_page", "$per_page")]
+    if p.has("status") { q.push(("status", ascii_lower(p.value("status", "")))) }
+    if p.has("type") { q.push(("type", p.value("type", ""))) }
+    let t: Target = target_for(cfg, repo_flag.clone(), "")
+    let path = ""
+    let label = ""
+    if instance {
+        path = res2_with_query("/runners", q)
+        label = "instance".clone()
+    } else if group != "" {
+        path = res2_with_query("${group_path(group)}/runners", q)
+        label = group.clone()
+    } else {
+        let .Some((pt, pp, full)) = res2_proj(cfg, repo_flag, mut r) else { return }
+        t = pt
+        path = res2_with_query("$pp/runners", q)
+        label = full
+    }
+    let .Some(reply) = res2_get(t, path, "failed to list runners", mut r) else { return }
+    if out == "json" {
+        res2_emit_raw(reply, jq, mut r)
+        return
+    }
+    let .Some(doc) = reply_json(reply) else { r.fail("failed to list runners: invalid JSON response"); return }
+    let items = res2_json_array(doc)
+    let total = res2_total_header(reply)
+    let title = res2_list_title("runner", label, page, items.len(), total)
+    let rows: Vec<Vec<str>> = []
+    rows.push(res2_row(["ID".clone(), "Description".clone(), "Status".clone(), "Paused".clone()]))
+    for item in items { rows.push(res2_runner_row(item)) }
+    r.write(title)
+    r.write("\n")
+    r.write(res2_table_ln(rows))
+    r.write("\n")
+}
+
+fn res2_runner_jobs(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res2_runner_specs()
+    specs.push(val("status", 0))
+    specs.push(val("order-by", 0))
+    specs.push(val("sort", 0))
+    specs.push(val("page", 'p'))
+    specs.push(val("per-page", 'P'))
+    let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write("USAGE\n  glab runner jobs <runner-id> [flags]\n\nFLAGS\n  -h --help       Show help for this command.\n  --jq            Filter JSON output with a jq expression.\n  --order-by      Order jobs by: id. (id)\n  -F --output     Format output as: text, json. (text)\n  -p --page       Page number. (1)\n  -P --per-page   Number of items to list per page. (30)\n  -R --repo       Select another repository.\n  --sort          Sort order: asc or desc. (desc)\n  --status        Filter jobs by status: running, success, failed, canceled.\n")
+        return
+    }
+    let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+    if !res2_need_args_exact(p, 1, mut r) { return }
+    let .Some(rid) = res2_parse_id_quoted(p.rest[0].clone(), "runner", mut r) else { return }
+    let page = p.u64_of("page", 1)
+    let per_page = p.u64_of("per-page", 30)
+    let q: Vec<(str, str)> = [("order_by", p.value("order-by", "id")), ("page", "$page"), ("per_page", "$per_page"), ("sort", ascii_lower(p.value("sort", "desc")))]
+    if p.has("status") { q.push(("status", ascii_lower(p.value("status", "")))) }
+    let t = target_for(cfg, p.value("repo", ""), "")
+    let path = res2_with_query("/runners/$rid/jobs", q)
+    let .Some(reply) = res2_get(t, path, "failed to list runner jobs", mut r) else { return }
+    if out == "json" {
+        res2_emit_raw(reply, jq, mut r)
+        return
+    }
+    let .Some(doc) = reply_json(reply) else { r.fail("failed to list runner jobs: invalid JSON response"); return }
+    let items = res2_json_array(doc)
+    let total = res2_total_header(reply)
+    let title = res2_list_title("job", "", page, items.len(), total)
+    let rows: Vec<Vec<str>> = []
+    rows.push(res2_row(["ID".clone(), "Status".clone(), "Stage".clone(), "Name".clone(), "Ref".clone(), "Project".clone()]))
+    for item in items {
+        rows.push(res2_row([
+            res2_j_num_text(item.clone(), "id"),
+            res2_j_text(item.clone(), "status"),
+            res2_j_text(item.clone(), "stage"),
+            res2_j_text(item.clone(), "name"),
+            res2_j_text(item.clone(), "ref"),
+            res2_job_project_path(item),
+        ]))
+    }
+    r.write(title)
+    r.write("\n")
+    r.write(res2_table_ln(rows))
+    r.write("\n")
+}
+
+fn res2_runner_managers(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res2_runner_specs()
+    let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write("USAGE\n  glab runner managers <runner-id> [flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  -F --output  Format output as: text, json. (text)\n  -R --repo    Select another repository.\n")
+        return
+    }
+    let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+    if !res2_need_args_exact(p, 1, mut r) { return }
+    let .Some(rid) = res2_parse_id_quoted(p.rest[0].clone(), "runner", mut r) else { return }
+    let t = target_for(cfg, p.value("repo", ""), "")
+    let path = "/runners/$rid/managers"
+    let .Some(reply) = res2_get(t, path, "failed to list runner managers", mut r) else { return }
+    if out == "json" {
+        res2_emit_raw(reply, jq, mut r)
+        return
+    }
+    let .Some(doc) = reply_json(reply) else { r.fail("failed to list runner managers: invalid JSON response"); return }
+    let items = res2_json_array(doc)
+    let title = res2_list_title("manager", "", 1, items.len(), 0)
+    let rows: Vec<Vec<str>> = []
+    rows.push(res2_row(["ID".clone(), "System ID".clone(), "Version".clone(), "Platform".clone(), "Architecture".clone(), "IP Address".clone(), "Status".clone()]))
+    for item in items {
+        rows.push(res2_row([
+            res2_j_num_text(item.clone(), "id"),
+            res2_j_text(item.clone(), "system_id"),
+            res2_j_text(item.clone(), "version"),
+            res2_j_text(item.clone(), "platform"),
+            res2_j_text(item.clone(), "architecture"),
+            res2_j_text(item.clone(), "ip_address"),
+            res2_j_text(item.clone(), "status"),
+        ]))
+    }
+    r.write(title)
+    r.write("\n")
+    r.write(res2_table_ln(rows))
+    r.write("\n")
+}
+
+fn res2_runner_update(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(sw("pause", 0))
+    specs.push(sw("unpause", 0))
+    specs.push(val("repo", 'R'))
+    let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write("USAGE\n  glab runner update <runner-id> [flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  --pause      Pause the runner.\n  --unpause    Resume a paused runner.\n")
+        return
+    }
+    if !res2_need_args_exact(p, 1, mut r) { return }
+    let .Some(rid) = res2_parse_id_quoted(p.rest[0].clone(), "runner", mut r) else { return }
+    let has_pause = p.has("pause")
+    let has_unpause = p.has("unpause")
+    if has_pause && has_unpause {
+        r.fail("if any flags in the group [pause unpause] are set none of the others can be; [pause unpause] were all set")
+        return
+    }
+    if !has_pause && !has_unpause {
+        r.fail("at least one of the flags in the group [pause unpause] is required")
+        return
+    }
+    let paused = p.bool_of("pause")
+    let pairs: Vec<(str, J)> = [("paused", .Bool(paused))]
+    let t = target_for(cfg, p.value("repo", ""), "")
+    let .Some(reply) = res2_put(t, "/runners/$rid", pairs_json(pairs), "failed to update runner", mut r) else { return }
+    let doc = reply_json(reply) ?? .Null
+    let shown = if doc is .Null { paused } else { res2_j_bool(doc, "paused") }
+    if shown {
+        r.writeln("Runner $rid has been paused and will not accept new jobs.")
+    } else {
+        r.writeln("Runner $rid has been unpaused and is now accepting jobs.")
+    }
+}
+
+fn res2_runner_delete(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(sw("force", 'f'))
+    specs.push(val("repo", 'R'))
+    let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write("USAGE\n  glab runner delete <runner-id> [flags]\n\nFLAGS\n  -f --force   Skip confirmation prompt.\n  -h --help    Show help for this command.\n")
+        return
+    }
+    if !res2_need_args_exact(p, 1, mut r) { return }
+    let .Some(rid) = res2_parse_id_quoted(p.rest[0].clone(), "runner", mut r) else { return }
+    if !p.bool_of("force") {
+        r.fail("--force required when not running interactively")
+        return
+    }
+    let t = target_for(cfg, p.value("repo", ""), "")
+    let .Some(reply) = res2_delete(t, "/runners/$rid", "failed to delete runner", mut r) else { return }
+    let _ = reply
+    r.writeln("Deleted runner $rid")
+}
+
+fn res2_runner_assign(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = [val("repo", 'R')]
+    let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write("USAGE\n  glab runner assign <runner-id> [flags]\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n")
+        return
+    }
+    if !res2_need_args_exact(p, 1, mut r) { return }
+    let .Some(rid) = res2_parse_id_quoted(p.rest[0].clone(), "runner", mut r) else { return }
+    let .Some((t, pp, full)) = res2_runner_assign_project(cfg, p.value("repo", ""), mut r) else { return }
+    let pairs: Vec<(str, J)> = [("runner_id", .Int(rid.to_i64()))]
+    let .Some(reply) = res2_post(t, "$pp/runners", pairs_json(pairs), "failed to assign runner to project", mut r) else { return }
+    let doc = reply_json(reply) ?? .Null
+    let got = if doc is .Null { rid } else { parse_u64(res2_j_num_text(doc, "id")) ?? rid }
+    r.writeln("Runner $got has been assigned to project $full.")
+}
+
+fn res2_runner_unassign(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = [val("repo", 'R')]
+    let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write("USAGE\n  glab runner unassign <runner-id> [flags]\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n")
+        return
+    }
+    if !res2_need_args_exact(p, 1, mut r) { return }
+    let .Some(rid) = res2_parse_id_quoted(p.rest[0].clone(), "runner", mut r) else { return }
+    let .Some((t, pp, full)) = res2_runner_assign_project(cfg, p.value("repo", ""), mut r) else { return }
+    let .Some(reply) = res2_delete(t, "$pp/runners/$rid", "failed to unassign runner from project", mut r) else { return }
+    let _ = reply
+    r.writeln("Runner $rid has been unassigned from project $full.")
+}
+
+fn res2_runner_create_scope(t: Target, cfg: Config, instance: bool, group: str, repo_flag: str, mut r: CmdResult) -> Option<(Target, Vec<(str, J)>)> needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let pairs: Vec<(str, J)> = []
+    if instance {
+        pairs.push(("runner_type", .Str("instance_type".clone())))
+        return .Some((t.clone(), pairs))
+    }
+    if group != "" {
+        let gpath = "/groups/${pct_encode(group.clone())}"
+        let .Some(greply) = res2_get(t, gpath, "failed to look up group \"$group\"", mut r) else { return .None }
+        let .Some(gdoc) = reply_json(greply) else { r.fail("failed to look up group \"$group\": invalid JSON response"); return .None }
+        let gid = res2_j_num_text(gdoc, "id")
+        pairs.push(("runner_type", .Str("group_type".clone())))
+        pairs.push(("group_id", .Int(parse_i64(gid) ?? 0)))
+        return .Some((t.clone(), pairs))
+    }
+    let .Some((pt, pp, full)) = res2_proj(cfg, repo_flag, mut r) else { return .None }
+    let .Some(preply) = res2_get(pt, pp, "failed to look up project \"$full\"", mut r) else { return .None }
+    let .Some(pdoc) = reply_json(preply) else { r.fail("failed to look up project \"$full\": invalid JSON response"); return .None }
+    let pid = res2_j_num_text(pdoc, "id")
+    pairs.push(("runner_type", .Str("project_type".clone())))
+    pairs.push(("project_id", .Int(parse_i64(pid) ?? 0)))
+    .Some((pt, pairs))
+}
+
+fn res2_runner_create(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = res2_runner_specs()
+    specs.push(val("group", 'g'))
+    specs.push(sw("instance", 'i'))
+    specs.push(val("description", 0))
+    specs.push(sw("pause", 0))
+    specs.push(sw("locked", 0))
+    specs.push(sw("run-untagged", 0))
+    specs.push(val("tag", 0))
+    specs.push(val("access-level", 0))
+    specs.push(val("maintenance-note", 0))
+    specs.push(val("maximum-timeout", 0))
+    let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write("USAGE\n  glab runner create [flags]\n\nFLAGS\n  --access-level      Access level: not_protected or ref_protected.\n  --description       Description of the runner.\n  -g --group          Create a runner for the specified group.\n  -h --help           Show help for this command.\n  -i --instance       Create an instance runner.\n  --locked            Lock the runner to its assigned projects.\n  --maintenance-note  Maintenance note (up to 1024 characters).\n  --maximum-timeout   Maximum job duration in seconds for this runner.\n  --jq                Filter JSON output with a jq expression.\n  -F --output         Format output as: text, json. (text)\n  --pause             Pause the runner so it ignores new jobs.\n  -R --repo           Select another repository.\n  --run-untagged      Allow the runner to process jobs without tags.\n  --tag               Runner tags. Multiple tags can be comma-separated or repeated.\n")
+        return
+    }
+    let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+    if !res2_mutex(p, ["repo".clone(), "group".clone(), "instance".clone()], mut r) { return }
+    if p.rest.len() != 0 {
+        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let repo_flag = p.value("repo", "")
+    let instance = p.bool_of("instance")
+    let group = p.value("group", "")
+    let t: Target = target_for(cfg, repo_flag.clone(), "")
+    let .Some((t, pairs)) = res2_runner_create_scope(t, cfg, instance, group, repo_flag, mut r) else { return }
+    if p.has("description") { pairs.push(("description", .Str(p.value("description", "")))) }
+    if p.has("pause") { pairs.push(("paused", .Bool(p.bool_of("pause")))) }
+    if p.has("locked") { pairs.push(("locked", .Bool(p.bool_of("locked")))) }
+    if p.has("run-untagged") { pairs.push(("run_untagged", .Bool(p.bool_of("run-untagged")))) }
+    if p.has("tag") {
+        let ts = p.sliced("tag")
+        let tj: Vec<J> = []
+        for s in ts { tj.push(.Str(s.clone())) }
+        pairs.push(("tag_list", .Arr(tj)))
+    }
+    if p.has("access-level") {
+        let av = p.value("access-level", "")
+        if av != "not_protected" && av != "ref_protected" && av != "" {
+            r.fail("invalid argument \"$av\" for \"--access-level\" flag: must be one of [not_protected ref_protected]")
+            return
+        }
+        pairs.push(("access_level", .Str(av)))
+    }
+    if p.has("maintenance-note") { pairs.push(("maintenance_note", .Str(p.value("maintenance-note", "")))) }
+    if p.has("maximum-timeout") {
+        let tv = p.value("maximum-timeout", "")
+        let n = match parse_i64(tv.clone()) {
+            .Some(x) => x,
+            .None => {
+                r.fail("invalid argument \"$tv\" for \"--maximum-timeout\" flag: strconv.ParseInt: parsing \"$tv\": invalid syntax")
+                return
+            },
+        }
+        pairs.push(("maximum_timeout", .Int(n)))
+    }
+    let .Some(reply) = res2_post(t, "/user/runners", pairs_json(pairs), "failed to create runner", mut r) else { return }
+    if out == "json" {
+        res2_emit_raw(reply, jq, mut r)
+        return
+    }
+    let .Some(doc) = reply_json(reply) else { r.fail("failed to create runner: invalid JSON response"); return }
+    let rid = res2_j_num_text(doc.clone(), "id")
+    let token = res2_j_text(doc.clone(), "token")
+    let exp = res2_j_text(doc.clone(), "token_expires_at")
+    r.writeln("Created runner $rid")
+    if token != "" { r.writeln("Authentication token: $token") }
+    if exp != "" { r.writeln("Token expires at: ${res2_rfc3339(exp)}") }
+    if token != "" { r.errln("Warning: Save the runner authentication token securely. You cannot retrieve it again.") }
+}
+
+fn res2_run_runner(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 || words[0] == "--help" || words[0] == "-h" || words[0] == "help" {
+        r.write(RES2_RUNNER_HELP)
+        return
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    if sub == "list" || sub == "ls" { res2_runner_list(args, cfg, mut r); return }
+    if sub == "jobs" { res2_runner_jobs(args, cfg, mut r); return }
+    if sub == "managers" { res2_runner_managers(args, cfg, mut r); return }
+    if sub == "update" { res2_runner_update(args, cfg, mut r); return }
+    if sub == "delete" || sub == "rm" { res2_runner_delete(args, cfg, mut r); return }
+    if sub == "assign" { res2_runner_assign(args, cfg, mut r); return }
+    if sub == "unassign" { res2_runner_unassign(args, cfg, mut r); return }
+    if sub == "create" || sub == "new" { res2_runner_create(args, cfg, mut r); return }
+    r.fail("unknown command \"$sub\" for \"glab runner\"")
+}
+
+pub fn run_runner(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    res2_run_runner(words, cfg, mut r)
+    r.clone()
+}
