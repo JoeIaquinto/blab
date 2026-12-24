@@ -1,0 +1,3178 @@
+/// CI/CD pipeline and job commands (`glab ci`, `glab job`).
+namespace blab
+
+// ---------- shared helpers ----------
+
+fn ci_bool_text(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+fn ci_parse(words: [str], specs: [FlagSpec], mut r: CmdResult) -> Option<Parsed> {
+    let p = try { parse_flags(words, specs)? } catch {
+        CliErr { message } => {
+            r.fail(message)
+            return .None
+        },
+    }
+    .Some(p)
+}
+
+fn ci_out_check(p: Parsed, mut r: CmdResult) -> Option<(str, str)> {
+    let out = p.value("output", "text")
+    let jq = p.value("jq", "")
+    if p.has("jq") && out != "json" {
+        r.fail("using --jq requires --output=json (got \"$out\")")
+        return .None
+    }
+    .Some((out, jq))
+}
+
+fn ci_call(t: Target, method: str, path: str, move body: Body, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    let reply = try {
+        api_call(t, method, path, move body, [])?
+    } catch {
+        NetErr { message } => {
+            r.fail(message)
+            return .None
+        },
+    }
+    if !status_ok(reply) {
+        r.fail(reply_error(reply))
+        return .None
+    }
+    .Some(reply)
+}
+
+fn ci_call_ctx(t: Target, method: str, path: str, move body: Body, what: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    let reply = try {
+        api_call(t, method, path, move body, [])?
+    } catch {
+        NetErr { message } => {
+            r.fail(message)
+            return .None
+        },
+    }
+    if !status_ok(reply) {
+        if what != "" {
+            r.fail("$what: ${reply_error(reply)}")
+        } else {
+            r.fail(reply_error(reply))
+        }
+        return .None
+    }
+    .Some(reply)
+}
+
+fn ci_get(t: Target, path: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    ci_call(t, "GET", path, Body.None, mut r)
+}
+
+fn ci_post_json(t: Target, path: str, json_body: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    ci_call(t, "POST", path, Body.Json { data: json_body.clone() }, mut r)
+}
+
+fn ci_hex_upper(c: u8) -> u8 {
+    if c < 10 { '0' + c } else { 'A' + (c - 10) }
+}
+
+fn ci_unreserved(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+}
+
+/// Percent-encodes every byte outside RFC 3986 unreserved, with Go's uppercase hex.
+fn ci_pct_encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let d: [u8] = s
+    for c in d {
+        if ci_unreserved(c) {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(ci_hex_upper(c >> 4))
+            out.push_byte(ci_hex_upper(c & 15))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Go's url.QueryEscape: unreserved bytes stay, space becomes '+', others %XX.
+fn ci_query_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let d: [u8] = s
+    for c in d {
+        if ci_unreserved(c) {
+            out.push_byte(c)
+        } else if c == ' ' {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(ci_hex_upper(c >> 4))
+            out.push_byte(ci_hex_upper(c & 15))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn ci_with_query(path: str, pairs: Vec<(str, str)>) -> str {
+    if pairs.len() == 0 { return path.clone() }
+    let keys: Vec<str> = []
+    for (k, _) in pairs {
+        if !keys.contains(k.clone()) { keys.push(k.clone()) }
+    }
+    keys.sort_by({ (a: str, b: str) -> std.Ordering => std.bytes.cmp(a, b) })
+    let q = ""
+    for k in keys {
+        for (pk, pv) in pairs {
+            if pk == k {
+                if q.len() > 0 { q.push("&") }
+                q.push(ci_query_escape(pk.clone()))
+                q.push("=")
+                q.push(ci_query_escape(pv.clone()))
+            }
+        }
+    }
+    "$path?$q"
+}
+
+fn ci_j_text(v: J, key: str) -> str {
+    match j_get(v, key) {
+        .Str(s) => s,
+        .Int(n) => "$n",
+        .Num(x) => ci_fmt_f64(x),
+        .Bool(b) => ci_bool_text(b),
+        _ => "",
+    }
+}
+
+fn ci_j_num_text(v: J, key: str) -> str {
+    match j_get(v, key) {
+        .Int(n) => "$n",
+        .Num(x) => {
+            let n = x.to_i64()
+            "$n"
+        },
+        .Str(s) => s,
+        _ => "",
+    }
+}
+
+fn ci_j_present(v: J, key: str) -> bool {
+    match j_get(v, key) {
+        .Null => false,
+        _ => true,
+    }
+}
+
+fn ci_fmt_f64(x: f64) -> str {
+    let xi = x.to_i64()
+    if x == xi.to_f64() { return "$xi" }
+    let s: str = ""
+    std.text.push_f64_shortest(mut s, x)
+    s
+}
+
+fn ci_j_duration(v: J, key: str) -> str {
+    match j_get(v, key) {
+        .Null => "0".clone(),
+        .Int(n) => "$n",
+        .Num(x) => ci_fmt_f64(x),
+        .Str(s) => s,
+        _ => "0".clone(),
+    }
+}
+
+fn ci_now_epoch() -> i64 needs { std.sys.Fs } {
+    let up = read_file_text("/proc/uptime") ?? ""
+    let stat = read_file_text("/proc/stat") ?? ""
+    if up == "" || stat == "" { return 0 }
+    let uptime: i64 = 0
+    let first = up.trim().clone()
+    let sp = first.find(" ") ?? first.len()
+    let up_txt = first[0..sp].clone()
+    let up_f = try { std.num.parse_f64(up_txt)? } catch { std.Malformed { .. } => 0.0 }
+    uptime = up_f.to_i64()
+    let btime: i64 = 0
+    for line in stat.lines() {
+        let l = line.trim().clone()
+        if l.starts_with("btime ") {
+            let rest = l[6..l.len()].trim().clone()
+            btime = try { std.num.parse_i64(rest)? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+            break
+        }
+    }
+    if btime <= 0 { return 0 }
+    btime + uptime
+}
+
+fn ci_month_num(name: str) -> i64 {
+    let n = ascii_lower(name.trim().clone())
+    if n == "jan" { return 1 }
+    if n == "feb" { return 2 }
+    if n == "mar" { return 3 }
+    if n == "apr" { return 4 }
+    if n == "may" { return 5 }
+    if n == "jun" { return 6 }
+    if n == "jul" { return 7 }
+    if n == "aug" { return 8 }
+    if n == "sep" { return 9 }
+    if n == "oct" { return 10 }
+    if n == "nov" { return 11 }
+    if n == "dec" { return 12 }
+    0
+}
+
+fn ci_pad2(n: i64) -> str {
+    if n < 0 { return "$n" }
+    if n < 10 { return "0$n" }
+    "$n"
+}
+
+/// Parses the Friday-style HTTP Date header into epoch seconds, or 0.
+fn ci_epoch_from_http_date(d: str) -> i64 {
+    let s = d.trim().clone()
+    let parts: Vec<str> = []
+    for p in s.split(" ") {
+        let t = p.trim().clone()
+        if t != "" { parts.push(t) }
+    }
+    if parts.len() < 5 { return 0 }
+    let day = parse_u64(parts[1].clone()) ?? return 0
+    let mon = ci_month_num(parts[2].clone())
+    if mon == 0 { return 0 }
+    let year = parse_u64(parts[3].clone()) ?? return 0
+    let tparts: Vec<str> = parts[4].split(":")
+    if tparts.len() != 3 { return 0 }
+    let hh = parse_u64(tparts[0].clone()) ?? return 0
+    let mm = parse_u64(tparts[1].clone()) ?? return 0
+    let ss = parse_u64(tparts[2].clone()) ?? return 0
+    let date_txt = "${ci_pad4(year.to_i64())}-${ci_pad2(mon)}-${ci_pad2(day.to_i64())}"
+    let ddate = try { std.time.parse_date(date_txt)? } catch { std.Malformed { .. } => return 0 }
+    let days = std.time.days_from_civil(ddate)
+    days * 86400 + hh.to_i64() * 3600 + mm.to_i64() * 60 + ss.to_i64()
+}
+
+fn ci_pad4(n: i64) -> str {
+    if n < 10 { return "000$n" }
+    if n < 100 { return "00$n" }
+    if n < 1000 { return "0$n" }
+    "$n"
+}
+
+/// Wall-clock UTC time in nanoseconds from /proc, so job durations round like glab's.
+fn ci_proc_now_ns() -> i64 needs { std.sys.Fs } {
+    let up = read_file_text("/proc/uptime") ?? ""
+    let stat = read_file_text("/proc/stat") ?? ""
+    if up == "" || stat == "" { return 0 }
+    let first = up.trim().clone()
+    let sp = first.find(" ") ?? first.len()
+    let tok = first[0..sp].clone()
+    let dot = tok.find(".") ?? tok.len()
+    let secs = parse_u64(tok[0..dot].clone()) ?? return 0
+    let frac: i64 = 0
+    let kept: i64 = 0
+    let d: [u8] = tok
+    if dot < d.len() {
+        let i = dot + 1
+        while i < d.len() && kept < 9 {
+            let c = d[i]
+            if c < '0' || c > '9' { break }
+            frac = frac * 10 + (c - '0').to_i64()
+            kept += 1
+            i += 1
+        }
+    }
+    while kept < 9 {
+        frac = frac * 10
+        kept += 1
+    }
+    let btime: i64 = 0
+    for line in stat.lines() {
+        let l = line.trim().clone()
+        if l.starts_with("btime ") {
+            let rest = l[6..l.len()].trim().clone()
+            btime = try { std.num.parse_i64(rest)? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }
+            break
+        }
+    }
+    if btime <= 0 { return 0 }
+    (btime + secs.to_i64()) * 1_000_000_000 + frac
+}
+
+fn ci_now_ns_for_reply(reply: Reply) -> i64 needs { std.sys.Fs } {
+    let n = ci_proc_now_ns()
+    if n > 0 { return n }
+    let s = ci_now_for_reply(reply)
+    s * 1_000_000_000
+}
+
+fn ci_now_for_reply(reply: Reply) -> i64 needs { std.sys.Fs } {
+    let n = ci_now_epoch()
+    if n > 0 { return n }
+    match reply.headers.get("Date") {
+        .Some(d) => ci_epoch_from_http_date(d),
+        .None => 0,
+    }
+}
+
+fn ci_header_str(reply: Reply, name: str) -> str {
+    match reply.headers.get(name) {
+        .Some(v) => v.trim().clone(),
+        .None => "",
+    }
+}
+
+fn ci_header_u64(reply: Reply, name: str) -> u64 {
+    let v = ci_header_str(reply, name)
+    if v != "" { return parse_u64(v) ?? 0 }
+    // Header lookup may be case-sensitive; try the other common spellings.
+    let lower = ascii_lower(name)
+    match reply.headers.get(lower) {
+        .Some(x) => parse_u64(x.trim().clone()) ?? 0,
+        .None => 0,
+    }
+}
+
+fn ci_digit_at(s: str, at: u64) -> i64 {
+    let d: [u8] = s
+    if at >= d.len() { return -1 }
+    let c = d[at]
+    if c >= '0' && c <= '9' { (c - '0').to_i64() } else { -1 }
+}
+
+fn ci_parse2_at(s: str, at: u64) -> i64 {
+    let a = ci_digit_at(s, at)
+    let b = ci_digit_at(s, at + 1)
+    if a < 0 || b < 0 { return -1 }
+    a * 10 + b
+}
+
+/// Parses an RFC 3339 timestamp into nanoseconds since the Unix epoch; 0 when malformed.
+fn ci_parse_ts_ns(s: str) -> i64 {
+    let t = s.trim().clone()
+    if t.len() < 20 { return 0 }
+    if t.byte(4) != '-' || t.byte(7) != '-' { return 0 }
+    if t.byte(10) != 'T' && t.byte(10) != 't' && t.byte(10) != ' ' { return 0 }
+    if t.byte(13) != ':' || t.byte(16) != ':' { return 0 }
+    let y_u = match parse_u64(t[0..4].clone()) {
+        .Some(v) => v,
+        .None => return 0,
+    }
+    let y = y_u.to_i64()
+    let mo = ci_parse2_at(t, 5)
+    let da = ci_parse2_at(t, 8)
+    let hh = ci_parse2_at(t, 11)
+    let mi = ci_parse2_at(t, 14)
+    let ss = ci_parse2_at(t, 17)
+    if y < 1 || mo < 1 || mo > 12 || da < 1 || da > 31 || hh < 0 || hh > 23 || mi < 0 || mi > 59 || ss < 0 || ss > 60 { return 0 }
+    let date_txt = "${ci_pad4(y)}-${ci_pad2(mo)}-${ci_pad2(da)}"
+    let ddate = try { std.time.parse_date(date_txt)? } catch { std.Malformed { .. } => return 0 }
+    let days = std.time.days_from_civil(ddate)
+    let i: u64 = 19
+    let frac: i64 = 0
+    let kept: i64 = 0
+    let d: [u8] = t
+    if i < d.len() && d[i] == '.' {
+        i += 1
+        while i < d.len() {
+            let c = d[i]
+            if c < '0' || c > '9' { break }
+            if kept < 9 {
+                frac = frac * 10 + (c - '0').to_i64()
+                kept += 1
+            }
+            i += 1
+        }
+        while kept < 9 {
+            frac = frac * 10
+            kept += 1
+        }
+    }
+    let off: i64 = 0
+    if i < d.len() {
+        let c = d[i]
+        if c == 'Z' || c == 'z' {
+            off = 0
+        } else if c == '+' || c == '-' {
+            if i + 6 > d.len() { return 0 }
+            let oh = ci_parse2_at(t, i + 1)
+            if oh < 0 || t.byte(i + 3) != ':' { return 0 }
+            let om = ci_parse2_at(t, i + 4)
+            if om < 0 { return 0 }
+            let secs = oh * 3600 + om * 60
+            off = if c == '-' { 0 - secs } else { secs }
+        } else {
+            return 0
+        }
+    }
+    let secs = days * 86400 + hh * 3600 + mi * 60 + ss - off
+    secs * 1_000_000_000 + frac
+}
+
+fn ci_days_to_ymd_parts(epoch: i64) -> (i64, str, i64) {
+    let days = std.i64.div_floor(epoch, 86400)
+    let rem = epoch - days * 86400
+    let d = std.time.civil_from_days(days)
+    (rem, std.time.format_date(d), days)
+}
+
+fn ci_format_epoch_iso(epoch: i64) -> str {
+    let days = std.i64.div_floor(epoch, 86400)
+    let rem = epoch - days * 86400
+    let d = std.time.civil_from_days(days)
+    let ds = std.time.format_date(d)
+    let hh = rem / 3600
+    let mi = (rem - hh * 3600) / 60
+    let ss = rem - hh * 3600 - mi * 60
+    "${ds}T${ci_pad2(hh)}:${ci_pad2(mi)}:${ci_pad2(ss)}Z"
+}
+
+fn ci_frac_text(nanos: i64) -> str {
+    if nanos <= 0 { return "" }
+    let v = nanos
+    let out = ""
+    let divs: [i64; 9] = [100000000, 10000000, 1000000, 100000, 10000, 1000, 100, 10, 1]
+    for dv in divs {
+        let digit = v / dv
+        v = v - digit * dv
+        out.push("$digit")
+    }
+    while out.len() > 0 && out.byte(out.len() - 1) == '0' {
+        out = out[0..out.len() - 1].clone()
+    }
+    out
+}
+
+/// Formats an RFC 3339 timestamp as Go's time.Time.String() in UTC.
+fn ci_fmt_time_glab(raw: str) -> str {
+    let ns = ci_parse_ts_ns(raw)
+    if ns == 0 { return raw.clone() }
+    let secs = std.i64.div_floor(ns, 1_000_000_000)
+    let frac = ns - secs * 1_000_000_000
+    let days = std.i64.div_floor(secs, 86400)
+    let rem = secs - days * 86400
+    let d = std.time.civil_from_days(days)
+    let ds = std.time.format_date(d)
+    let hh = rem / 3600
+    let mi = (rem - hh * 3600) / 60
+    let ss = rem - hh * 3600 - mi * 60
+    let ft = ci_frac_text(frac)
+    let base = "${ds} ${ci_pad2(hh)}:${ci_pad2(mi)}:${ci_pad2(ss)}"
+    if ft == "" { "$base +0000 UTC" } else { "$base.$ft +0000 UTC" }
+}
+
+fn ci_ago_count(n: i64, unit: str) -> str {
+    if n == 1 { "about $n $unit ago" } else { "about $n ${unit}s ago" }
+}
+
+fn ci_pretty_ago(ts: str, now: i64) -> str {
+    let ns = ci_parse_ts_ns(ts)
+    if ns == 0 { return "" }
+    let secs = std.i64.div_floor(ns, 1_000_000_000)
+    let diff = now - secs
+    if diff < 60 { return "less than a minute ago" }
+    if diff < 3600 { return ci_ago_count(diff / 60, "minute") }
+    if diff < 86400 { return ci_ago_count(diff / 3600, "hour") }
+    if diff < 30 * 86400 { return ci_ago_count(diff / 86400, "day") }
+    if diff < 365 * 86400 { return ci_ago_count((diff / 86400) / 30, "month") }
+    ci_ago_count(diff / (86400 * 365), "year")
+}
+
+fn ci_parse_duration_seconds(s: str) -> Option<i64> {
+    let t = s.trim().clone()
+    if t.len() == 0 { return .None }
+    let d: [u8] = t
+    let total: i64 = 0
+    let i: u64 = 0
+    let any = false
+    while i < d.len() {
+        let from = i
+        while i < d.len() && d[i] >= '0' && d[i] <= '9' { i += 1 }
+        if from == i { return .None }
+        let num = parse_u64(t[from..i].clone()) ?? return .None
+        let ufrom = i
+        while i < d.len() && !(d[i] >= '0' && d[i] <= '9') { i += 1 }
+        let unit = t[ufrom..i].clone()
+        let mult: i64 = if unit == "h" {
+            3600
+        } else if unit == "m" {
+            60
+        } else if unit == "s" {
+            1
+        } else if unit == "ms" || unit == "us" || unit == "µs" || unit == "ns" {
+            0
+        } else {
+            return .None
+        }
+        total += num.to_i64() * mult
+        any = true
+    }
+    if !any { return .None }
+    .Some(total)
+}
+
+/// Converts a `--updated-after` / `--updated-before` value to glab's RFC 3339 query form.
+fn ci_date_flag_value(v: str) -> str needs { std.sys.Fs } {
+    let t = v.trim().clone()
+    if t.len() == 0 { return "" }
+    if t.len() == 10 && t.byte(4) == '-' && t.byte(7) == '-' {
+        return "${t}T00:00:00Z"
+    }
+    let has_t = false
+    for i in 0..t.len() {
+        if t.byte(i) == 'T' || t.byte(i) == 't' { has_t = true }
+    }
+    if has_t { return t }
+    let i: u64 = 0
+    let neg = false
+    if t.byte(0) == '-' {
+        neg = true
+        i = 1
+    } else if t.byte(0) == '+' {
+        i = 1
+    }
+    let dstart = i
+    let d: [u8] = t
+    while i < d.len() && d[i] >= '0' && d[i] <= '9' { i += 1 }
+    if dstart == i || i >= d.len() || i + 1 != d.len() { return t }
+    let count = parse_u64(t[dstart..i].clone()) ?? return t
+    let unit = d[i]
+    let days_per: i64 = if unit == 'd' {
+        1
+    } else if unit == 'w' {
+        7
+    } else if unit == 'm' {
+        30
+    } else if unit == 'y' {
+        365
+    } else {
+        return t
+    }
+    let n = count.to_i64()
+    let delta = n * days_per * 86400
+    let now = ci_now_epoch()
+    let target = if neg { now - delta } else { now + delta }
+    let day = std.i64.div_floor(target, 86400)
+    ci_format_epoch_iso(day * 86400)
+}
+
+fn ci_proj(cfg: Config, repo_flag: str, mut r: CmdResult) -> Option<(Target, str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let t = target_for(cfg, repo_flag, "")
+    let found = resolve_repo(cfg, repo_flag)
+    let .Some(repo) = found else {
+        r.fail("not a git repository. Run this command inside a Git repository, or use -R <group/project> to select a project.")
+        return .None
+    }
+    let full = repo.full.clone()
+    let path = "projects/${ci_pct_encode(full.clone())}"
+    .Some((t, path, full))
+}
+
+fn ci_emit_reply(reply: Reply, jq: str, mut r: CmdResult) {
+    let raw = reply.body.view_of()
+    if raw.len() == 0 {
+        let nul: [u8] = [110, 117, 108, 108]
+        match emit_json_raw(nul, jq, mut r.out) {
+            .None => (),
+            .Some(msg) => r.fail(msg),
+        }
+        return
+    }
+    let parsed: Option<J> = try { .Some(norm_generic(parse_json(raw, false)?)) } catch { BadJson { .. } => .None }
+    match parsed {
+        .Some(j) => match emit_json_value(j, jq, mut r.out) {
+            .None => (),
+            .Some(msg) => r.fail(msg),
+        },
+        .None => match emit_json_raw(raw, jq, mut r.out) {
+            .None => (),
+            .Some(msg) => r.fail(msg),
+        },
+    }
+}
+
+fn ci_emit_j(v: J, jq: str, mut r: CmdResult) {
+    match emit_json_value(norm_generic(v), jq, mut r.out) {
+        .None => (),
+        .Some(msg) => r.fail(msg),
+    }
+}
+
+fn ci_list_title(name: str, repo_name: str, page: u64, count: u64, total: u64) -> str {
+    let plural_base = if total != 0 { total } else { count }
+    let word = if plural_base == 1 { name.clone() } else { "${name}s" }
+    let page_info = if page != 0 { "(Page $page)" } else { "".clone() }
+    if count > 0 {
+        let count_info = if total != 0 { "$count of $total" } else { "$count" }
+        return "Showing $count_info $word on $repo_name. $page_info\n"
+    }
+    "No $word available on $repo_name."
+}
+
+fn ci_project_id(t: Target, proj: str, mut r: CmdResult) -> Option<u64> needs { http.Client } {
+    let path = ci_with_query(proj.clone(), [("license".clone(), "true".clone()), ("with_custom_attributes".clone(), "true".clone())])
+    let reply = ci_get(t, path, mut r)?
+    let .Some(j) = reply_json(reply) else {
+        r.fail("invalid JSON response")
+        return .None
+    }
+    if !ci_j_present(j, "id") {
+        r.fail("project not found")
+        return .None
+    }
+    .Some(j_u64(j, "id"))
+}
+
+fn ci_default_branch(t: Target, proj: str) -> str needs { http.Client } {
+    let path = ci_with_query(proj.clone(), [("license".clone(), "true".clone()), ("with_custom_attributes".clone(), "true".clone())])
+    let reply = try { api_call(t, "GET", path, Body.None, [])? } catch { NetErr { .. } => return "main" }
+    if !status_ok(reply) { return "main" }
+    let .Some(j) = reply_json(reply) else { return "main" }
+    let b = j_str(j, "default_branch")
+    if b == "" { "main" } else { b }
+}
+
+fn ci_branch_value(t: Target, proj: str, branch_flag: str) -> str needs { http.Client, std.sys.Env, std.sys.Fs } {
+    if branch_flag != "" { return branch_flag.clone() }
+    let cur = current_branch()
+    if cur != "" { return cur }
+    ci_default_branch(t, proj)
+}
+
+fn ci_parse_url_parts(s: str, kind: str) -> Option<(str, str, str)> {
+    let t = s.trim().clone()
+    let scheme_at = t.find("://") ?? return .None
+    let rest = t[scheme_at + 3..t.len()].clone()
+    let slash = rest.find("/") ?? return .None
+    let host = rest[0..slash].clone()
+    let path = "/${rest[slash + 1..rest.len()].clone()}"
+    let marker = "/-/${kind}/"
+    let at = path.find(marker) ?? return .None
+    let raw_full = path[0..at].clone()
+    let full = raw_full.clone()
+    while full.starts_with("/") { full = full[1..full.len()].clone() }
+    if full == "" || host == "" { return .None }
+    let after = path[at + marker.len()..path.len()].clone()
+    let digits: u64 = 0
+    let d: [u8] = after
+    while digits < d.len() && d[digits] >= '0' && d[digits] <= '9' { digits += 1 }
+    if digits == 0 { return .None }
+    .Some((host, full, after[0..digits].clone()))
+}
+
+fn ci_url_target(cfg: Config, host: str, full: str) -> (Target, str, str) needs { std.sys.Env, std.sys.Fs } {
+    let t = target_for(cfg, "$host/$full", host)
+    (t, "projects/${ci_pct_encode(full.clone())}", full.clone())
+}
+
+fn ci_url_host(s: str) -> str {
+    let t = s.trim().clone()
+    let at = t.find("://") ?? return ""
+    let rest = t[at + 3..t.len()].clone()
+    let slash = rest.find("/") ?? rest.len()
+    rest[0..slash].clone()
+}
+
+/// Get latest pipeline for a branch, with glab's MR head pipeline fallback.
+fn ci_pipeline_for_branch(t: Target, proj: str, branch: str, mut r: CmdResult) -> Option<J> needs { http.Client } {
+    let latest_path = ci_with_query("$proj/pipelines/latest", [("ref".clone(), branch.clone())])
+    let latest = try { api_call(t, "GET", latest_path, Body.None, [])? } catch {
+        NetErr { message } => {
+            r.fail(message)
+            return .None
+        },
+    }
+    let have = false
+    let pipeline_j: J = .Null
+    if status_ok(latest) {
+        match reply_json(latest) {
+            .Some(j) => {
+                have = true
+                pipeline_j = j
+            },
+            .None => (),
+        }
+    }
+    if have {
+        let lid = j_u64(pipeline_j, "id")
+        let jobs_reply = try { api_call(t, "GET", ci_with_query("$proj/pipelines/$lid/jobs", [("per_page".clone(), "1".clone())]), Body.None, [])? } catch {
+            NetErr { .. } => return .Some(pipeline_j)
+        }
+        if status_ok(jobs_reply) {
+            match reply_json(jobs_reply) {
+                .Some(.Arr(xs)) => {
+                    if xs.len() > 0 { return .Some(pipeline_j) }
+                },
+                _ => (),
+            }
+        }
+    }
+    // Fallback: the open merge request's head pipeline.
+    let mr_path = ci_with_query("$proj/merge_requests", [("source_branch".clone(), branch.clone())])
+    let mrs_reply = try { api_call(t, "GET", mr_path, Body.None, [])? } catch {
+        NetErr { .. } => {
+            if have { return .Some(pipeline_j) }
+            r.fail("no pipeline found for branch $branch")
+            return .None
+        },
+    }
+    if !status_ok(mrs_reply) {
+        if have { return .Some(pipeline_j) }
+        r.fail("no pipeline found for branch $branch and failed to find associated merge request: ${reply_error(mrs_reply)}")
+        return .None
+    }
+    let .Some(mrs_j) = reply_json(mrs_reply) else {
+        if have { return .Some(pipeline_j) }
+        r.fail("no pipeline found for branch $branch")
+        return .None
+    }
+    let mrs: Vec<J> = match mrs_j {
+        .Arr(xs) => xs.clone(),
+        _ => [],
+    }
+    if mrs.len() == 0 {
+        if have { return .Some(pipeline_j) }
+        r.fail("no pipeline found for branch $branch and failed to find associated merge request: no merge request available for \"$branch\"")
+        return .None
+    }
+    if mrs.len() > 1 {
+        if have { return .Some(pipeline_j) }
+        let matches = ""
+        for m in mrs {
+            let iid = ci_j_num_text(m, "iid")
+            let author = ci_j_text(j_get(m, "author"), "username")
+            matches = "${matches}!${iid} (${branch}) by @${author}\n"
+        }
+        r.fail("no pipeline found for branch $branch and failed to find associated merge request: merge request ID number required. Possible matches:\n\n$matches")
+        return .None
+    }
+    let mr_iid = j_u64(mrs[0], "iid")
+    let mr_reply = try { api_call(t, "GET", "$proj/merge_requests/$mr_iid", Body.None, [])? } catch {
+        NetErr { .. } => {
+            if have { return .Some(pipeline_j) }
+            r.fail("failed to get merge request details")
+            return .None
+        },
+    }
+    if !status_ok(mr_reply) {
+        if have { return .Some(pipeline_j) }
+        r.fail("failed to get merge request !$mr_iid: ${reply_error(mr_reply)}")
+        return .None
+    }
+    let .Some(mr_j) = reply_json(mr_reply) else {
+        if have { return .Some(pipeline_j) }
+        r.fail("failed to get merge request !$mr_iid")
+        return .None
+    }
+    let head = j_get(mr_j, "head_pipeline")
+    let head_id = j_u64(head, "id")
+    if head_id == 0 || j_get(mr_j, "head_pipeline") is .Null {
+        if have { return .Some(pipeline_j) }
+        r.fail("no pipeline found. It might not exist yet. Check your pipeline configuration")
+        return .None
+    }
+    let p_reply = try { api_call(t, "GET", "$proj/pipelines/$head_id", Body.None, [])? } catch {
+        NetErr { .. } => {
+            if have { return .Some(pipeline_j) }
+            r.fail("failed to get pipeline $head_id for merge request !$mr_iid")
+            return .None
+        },
+    }
+    if status_ok(p_reply) {
+        match reply_json(p_reply) {
+            .Some(pj) => return .Some(pj),
+            .None => (),
+        }
+    }
+    if have { return .Some(pipeline_j) }
+    r.fail("failed to get pipeline $head_id for merge request !$mr_iid: ${reply_error(p_reply)}")
+    .None
+}
+
+fn ci_fetch_pipeline_id(t: Target, proj: str, pid: u64, not_found_msg: str, with_error: bool, mut r: CmdResult) -> Option<J> needs { http.Client } {
+    let reply = try { api_call(t, "GET", "$proj/pipelines/$pid", Body.None, [])? } catch {
+        NetErr { message } => {
+            r.fail(message)
+            return .None
+        },
+    }
+    if !status_ok(reply) {
+        if not_found_msg != "" {
+            if with_error {
+                r.fail("$not_found_msg: ${reply_error(reply)}")
+            } else {
+                r.fail(not_found_msg)
+            }
+        } else {
+            r.fail(reply_error(reply))
+        }
+        return .None
+    }
+    let .Some(j) = reply_json(reply) else {
+        r.fail("invalid JSON response")
+        return .None
+    }
+    .Some(j)
+}
+
+// ---------- ci list ----------
+
+const CI_LIST_HELP: str = "USAGE\n  glab ci list [flags]\n\nFLAGS\n  -h --help             Show help for this command.\n  --jq                  Filter JSON output with a jq expression.\n  -n --name             Return only pipelines with the given name.\n  -o --order            Order pipelines by this field. Options: id, status, ref, updated_at, user_id. (id)\n  -F --output           Format output. Options: text, json. (text)\n  -p --page             Page number. (1)\n  -P --per-page         Number of items to list per page.\n  -r --ref              Return only pipelines for the given ref.\n  -R --repo             Select another repository.\n  --scope               Return only pipelines with the given scope.\n  --sha                 Return only pipelines with the given SHA.\n  --sort                Sort direction for '--order': asc or desc. (desc)\n  --source              Return only pipelines triggered by the given source.\n  -s --status           Filter pipelines by status.\n  -a --updated-after    Return only pipelines updated after the specified date.\n  -b --updated-before   Return only pipelines updated before the specified date.\n  -u --username         Return only pipelines triggered by the given username.\n  -y --yaml-errors      Return only pipelines with invalid configurations.\n"
+
+fn ci_cmd_list(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(val("repo", 'R'))
+    specs.push(val("status", 's'))
+    specs.push(val("order", 'o'))
+    specs.push(val("orderBy", 0))
+    specs.push(val("sort", 0))
+    specs.push(val("page", 'p'))
+    specs.push(val("per-page", 'P'))
+    specs.push(val("ref", 'r'))
+    specs.push(val("scope", 0))
+    specs.push(val("source", 0))
+    specs.push(val("sha", 0))
+    specs.push(sw("yaml-errors", 'y'))
+    specs.push(val("name", 'n'))
+    specs.push(val("username", 'u'))
+    specs.push(val("updated-before", 'b'))
+    specs.push(val("updated-after", 'a'))
+    let p = match ci_parse(words, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(CI_LIST_HELP)
+        return
+    }
+    let .Some((out, jq)) = ci_out_check(p, mut r) else { return }
+    if p.rest.len() != 0 {
+        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let repo_flag = p.value("repo", "")
+    let .Some((t, proj, full)) = ci_proj(cfg, repo_flag, mut r) else { return }
+    let q: Vec<(str, str)> = []
+    let order_by = if p.has("orderBy") { p.value("orderBy", "") } else { p.value("order", "id") }
+    if order_by != "" { q.push(("order_by".clone(), order_by)) }
+    let sort = p.value("sort", "desc")
+    if sort != "" { q.push(("sort".clone(), sort)) }
+    let page_num = p.u64_of("page", 1)
+    let page_sent = if page_num == 0 { 1 } else { page_num }
+    q.push(("page".clone(), "$page_sent"))
+    if p.has("per-page") {
+        let per = p.u64_of("per-page", 0)
+        if per > 0 { q.push(("per_page".clone(), "$per")) }
+    }
+    let status = p.value("status", "")
+    if status != "" { q.push(("status".clone(), status.clone())) }
+    let ref = p.value("ref", "")
+    if ref != "" { q.push(("ref".clone(), ref)) }
+    let scope = p.value("scope", "")
+    if scope != "" { q.push(("scope".clone(), scope)) }
+    let source = p.value("source", "")
+    if source != "" { q.push(("source".clone(), source)) }
+    let sha = p.value("sha", "")
+    if sha != "" { q.push(("sha".clone(), sha)) }
+    let name_q = p.value("name", "")
+    if name_q != "" { q.push(("name".clone(), name_q)) }
+    let username = p.value("username", "")
+    if username != "" { q.push(("username".clone(), username)) }
+    if p.bool_of("yaml-errors") { q.push(("yaml_errors".clone(), "true".clone())) }
+    let ua = p.value("updated-after", "")
+    if ua != "" { q.push(("updated_after".clone(), ci_date_flag_value(ua))) }
+    let ub = p.value("updated-before", "")
+    if ub != "" { q.push(("updated_before".clone(), ci_date_flag_value(ub))) }
+    let path = ci_with_query("$proj/pipelines", q)
+    let .Some(reply) = ci_get(t, path, mut r) else { return }
+    if out == "json" {
+        ci_emit_reply(reply, jq, mut r)
+        return
+    }
+    let now = ci_now_for_reply(reply)
+    let .Some(j) = reply_json(reply) else {
+        r.fail("invalid JSON response")
+        return
+    }
+    let items: Vec<J> = match j {
+        .Arr(xs) => xs.clone(),
+        _ => [],
+    }
+    let count = items.len()
+    let total = ci_header_u64(reply, "X-Total")
+    let name = if status != "" { "${status} pipeline" } else { "pipeline".clone() }
+    let desc = ci_list_title(name, full.clone(), page_sent, count, total)
+    r.write(desc)
+    if count > 0 {
+        r.writeln("")
+        r.writeln("State\tIID\tRef\tCreated")
+        for item in items {
+            let st = ci_j_text(item, "status")
+            let id = ci_j_num_text(item, "id")
+            let iid = ci_j_num_text(item, "iid")
+            let rf = ci_j_text(item, "ref")
+            let created_raw = ci_j_text(item, "created_at")
+            let created = if created_raw != "" {
+                let ago = ci_pretty_ago(created_raw.clone(), now)
+                if ago != "" { "($ago)" } else { "".clone() }
+            } else {
+                "".clone()
+            }
+            r.writeln("($st) • #$id\t(#$iid)\t$rf\t$created")
+        }
+        r.writeln("")
+    } else {
+        r.writeln(desc)
+        r.writeln("No Pipelines available on $full")
+    }
+}
+
+// ---------- ci get ----------
+
+const CI_GET_HELP: str = "USAGE\n  glab ci get [flags]\n\nFLAGS\n  -b --branch            Get the pipeline for a branch. Defaults to the current branch.\n  -h --help              Show help for this command.\n  --jq                   Filter JSON output with a jq expression.\n  --merge-request        Show the pipeline for the given merge request <iid>.\n  -F --output            Format output. Options: text, json. (text)\n  -p --pipeline-id       Get the pipeline with the given <id>.\n  -R --repo              Select another repository.\n  -s --status            Show only jobs in the given state.\n  -d --with-job-details  Show extended job information.\n  --with-variables       Show variables in pipeline.\n"
+
+fn ci_pipeline_header_text(pipeline_j: J, mut r: CmdResult) {
+    r.writeln("# Pipeline:")
+    r.writeln("id:\t${ci_j_num_text(pipeline_j, "id")}")
+    r.writeln("status:\t${ci_j_text(pipeline_j, "status")}")
+    r.writeln("source:\t${ci_j_text(pipeline_j, "source")}")
+    r.writeln("ref:\t${ci_j_text(pipeline_j, "ref")}")
+    r.writeln("sha:\t${ci_j_text(pipeline_j, "sha")}")
+    r.writeln("tag:\t${ci_bool_text(j_bool(pipeline_j, "tag"))}")
+    r.writeln("yaml Errors:\t${ci_j_text(pipeline_j, "yaml_errors")}")
+    let user_j = j_get(pipeline_j, "user")
+    let user = if j_get(pipeline_j, "user") is .Null { "" } else { ci_j_text(user_j, "username") }
+    r.writeln("user:\t$user")
+    let created_raw = ci_j_text(pipeline_j, "created_at")
+    let created = if created_raw == "" || j_get(pipeline_j, "created_at") is .Null { "<nil>" } else { ci_fmt_time_glab(created_raw) }
+    r.writeln("created:\t$created")
+    let started_raw = ci_j_text(pipeline_j, "started_at")
+    let started = if started_raw == "" || j_get(pipeline_j, "started_at") is .Null { "<nil>" } else { ci_fmt_time_glab(started_raw) }
+    r.writeln("started:\t$started")
+    let updated_raw = ci_j_text(pipeline_j, "updated_at")
+    let updated = if updated_raw == "" || j_get(pipeline_j, "updated_at") is .Null { "<nil>" } else { ci_fmt_time_glab(updated_raw) }
+    r.writeln("updated:\t$updated")
+    r.writeln("")
+}
+
+fn ci_merge_pipeline_json(pipeline_j: J, jobs_j: J, vars_j: J, include_vars: bool) -> J {
+    let out: Vec<Pair> = []
+    match pipeline_j {
+        .Obj(ps) => {
+            for p in ps {
+                if p.key == "jobs" || p.key == "variables" { continue }
+                out.push(Pair { key: p.key.clone(), val: p.val.clone() })
+            }
+        },
+        _ => (),
+    }
+    out.push(Pair { key: "jobs".clone(), val: jobs_j.clone() })
+    if include_vars {
+        out.push(Pair { key: "variables".clone(), val: vars_j.clone() })
+    } else {
+        out.push(Pair { key: "variables".clone(), val: .Null })
+    }
+    .Obj(out)
+}
+
+fn ci_cmd_get(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("branch", 'b'))
+    specs.push(val("pipeline-id", 'p'))
+    specs.push(val("merge-request", 0))
+    specs.push(val("output", 'F'))
+    specs.push(val("output-format", 'o'))
+    specs.push(val("jq", 0))
+    specs.push(sw("with-job-details", 'd'))
+    specs.push(sw("with-variables", 0))
+    specs.push(val("status", 's'))
+    specs.push(val("repo", 'R'))
+    let p = match ci_parse(words, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(CI_GET_HELP)
+        return
+    }
+    if p.rest.len() != 0 {
+        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let out_raw = p.value("output", "text")
+    let out_fmt = p.value("output-format", "text")
+    let out = if out_raw == "json" || out_fmt == "json" { "json".clone() } else { "text".clone() }
+    let jq = p.value("jq", "")
+    if p.has("jq") && out != "json" {
+        r.fail("using --jq requires --output=json (got \"$out_raw\")")
+        return
+    }
+    if p.has("merge-request") && p.has("pipeline-id") {
+        r.fail("if any flags in the group [merge-request pipeline-id] are set none of the others can be; [merge-request pipeline-id] were all set")
+        return
+    }
+    if p.has("merge-request") && p.has("branch") {
+        r.fail("if any flags in the group [merge-request branch] are set none of the others can be; [merge-request branch] were all set")
+        return
+    }
+    let repo_flag = p.value("repo", "")
+    let .Some((t, proj, full)) = ci_proj(cfg, repo_flag, mut r) else { return }
+    let pid: u64 = 0
+    let msg_not_found = ""
+    if p.has("pipeline-id") {
+        let pv = try { std.num.parse_i64(p.value("pipeline-id", "0"))? } catch { _ => { r.fail("invalid value for --pipeline-id"); return } }
+        if pv < 0 { r.fail("invalid value for --pipeline-id"); return }
+        pid = pv.to_u64()
+        if pid != 0 { msg_not_found = "No pipeline with the given ID: $pid" }
+    }
+    if pid == 0 && p.has("merge-request") && p.value("merge-request", "0") != "" {
+        let mr_val = p.value("merge-request", "0")
+        let mr_parsed = try { std.num.parse_i64(mr_val)? } catch { _ => { r.fail("invalid value for --merge-request"); return } }
+        let mr_iid = mr_parsed
+        if mr_iid != 0 {
+            let mr_reply = try { api_call(t, "GET", "$proj/merge_requests/$mr_iid", Body.None, [])? } catch {
+                NetErr { message } => { r.fail(message); return }
+            }
+            if !status_ok(mr_reply) {
+                r.fail("failed to get merge request !$mr_iid: ${reply_error(mr_reply)}")
+                return
+            }
+            let .Some(mr_j) = reply_json(mr_reply) else { r.fail("invalid JSON response"); return }
+            let head = j_get(mr_j, "head_pipeline")
+            let hid = j_u64(head, "id")
+            if hid == 0 || j_get(mr_j, "head_pipeline") is .Null {
+                r.fail("no pipeline found for merge request !$mr_iid")
+                return
+            }
+            pid = hid
+            msg_not_found = "No pipeline found for merge request !$mr_iid"
+        }
+    }
+    let from_branch = false
+    if pid == 0 {
+        let branch = ci_branch_value(t, proj, p.value("branch", ""))
+        let .Some(pj) = ci_pipeline_for_branch(t, proj, branch, mut r) else { return }
+        pid = j_u64(pj, "id")
+        msg_not_found = "No pipelines running or available on branch: $branch"
+        from_branch = true
+    }
+    let .Some(pipeline_j) = ci_fetch_pipeline_id(t, proj, pid, msg_not_found, true, mut r) else { return }
+    let jq_pairs: Vec<(str, str)> = []
+    jq_pairs.push(("per_page".clone(), "100".clone()))
+    let status_filter = p.value("status", "")
+    if status_filter != "" { jq_pairs.push(("scope[]".clone(), status_filter)) }
+    let jobs_path = ci_with_query("$proj/pipelines/$pid/jobs", jq_pairs)
+    let .Some(jobs_reply) = ci_get(t, jobs_path, mut r) else { return }
+    let jobs_j: J = match reply_json(jobs_reply) {
+        .Some(v) => v,
+        .None => .Arr([]),
+    }
+    let jobs_arr: Vec<J> = match jobs_j {
+        .Arr(xs) => xs.clone(),
+        _ => [],
+    }
+    let with_vars = p.bool_of("with-variables")
+    let vars_j: J = .Null
+    if with_vars {
+        let project_id = j_u64(pipeline_j, "project_id")
+        let vars_reply = try { api_call(t, "GET", "/projects/$project_id/pipelines/$pid/variables", Body.None, [])? } catch {
+            NetErr { message } => { r.fail(message); return }
+        }
+        if !status_ok(vars_reply) {
+            r.fail(reply_error(vars_reply))
+            return
+        }
+        vars_j = match reply_json(vars_reply) {
+            .Some(v) => v,
+            .None => .Arr([]),
+        }
+    }
+    if out == "json" {
+        let merged = ci_merge_pipeline_json(pipeline_j, jobs_j, vars_j, with_vars)
+        ci_emit_j(merged, jq, mut r)
+        return
+    }
+    ci_pipeline_header_text(pipeline_j, mut r)
+    r.writeln("# Jobs:")
+    if p.bool_of("with-job-details") {
+        r.writeln("ID\tName\tStage\tStatus\tDuration\tFailure reason\tURL")
+        for job in jobs_arr {
+            let id = ci_j_num_text(job, "id")
+            let name = ci_j_text(job, "name")
+            let stage = ci_j_text(job, "stage")
+            let st = ci_j_text(job, "status")
+            let dur = ci_j_duration(job, "duration")
+            let reason = ci_j_text(job, "failure_reason")
+            let url = ci_j_text(job, "web_url")
+            r.writeln("$id\t$name\t$stage\t$st\t$dur\t$reason\t$url")
+        }
+    } else {
+        for job in jobs_arr {
+            r.writeln("${ci_j_text(job, "name")}:\t${ci_j_text(job, "status")}")
+        }
+    }
+    r.writeln("")
+    if with_vars {
+        r.writeln("# Variables:")
+        let vars: Vec<J> = match vars_j {
+            .Arr(xs) => xs.clone(),
+            _ => [],
+        }
+        if vars.len() == 0 {
+            r.writeln("No variables found in pipeline.")
+        } else {
+            for v in vars {
+                r.writeln("${ci_j_text(v, "key")}:\t${ci_j_text(v, "value")}")
+            }
+            r.writeln("")
+        }
+    }
+}
+
+// ---------- ci status ----------
+
+const CI_STATUS_HELP: str = "USAGE\n  glab ci status [<pipeline-url>] [flags]\n\nFLAGS\n  -b --branch            Check pipeline status for a branch. Defaults to the current branch.\n  -c --compact           Show status in compact format.\n  --fail-on-manual       Exit 1 when the pipeline stops with manual jobs that did not run: blocking or all.\n  -h --help              Show help for this command.\n  --jq                   Filter JSON output with a jq expression.\n  -l --live              Show status in real time until the pipeline ends.\n  -F --output            Format output as: text, json. (text)\n  -p --pipeline-id       Check status for a specific pipeline <id>.\n  -R --repo              Select another repository.\n  -w --wait              Wait to return until the pipeline is finished.\n"
+
+fn ci_duration_between(start_raw: str, end_raw: str, now_ns: i64) -> str {
+    let sns = ci_parse_ts_ns(start_raw)
+    if sns == 0 { return "not started" }
+    let ens = if end_raw != "" { ci_parse_ts_ns(end_raw) } else { 0 }
+    if ens == 0 { ens = now_ns }
+    let diff = ens - sns
+    if diff < 0 { diff = 0 }
+    let rounded = (diff + 500_000_000) / 1_000_000_000
+    let m = rounded / 60
+    let s = rounded - m * 60
+    "${ci_pad2(m)}m ${ci_pad2(s)}s"
+}
+
+fn ci_cmd_status(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(val("repo", 'R'))
+    specs.push(val("branch", 'b'))
+    specs.push(val("pipeline-id", 'p'))
+    specs.push(sw("live", 'l'))
+    specs.push(sw("compact", 'c'))
+    specs.push(sw("wait", 'w'))
+    specs.push(val("fail-on-manual", 0))
+    let p = match ci_parse(words, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(CI_STATUS_HELP)
+        return
+    }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let out = p.value("output", "text")
+    let jq = p.value("jq", "")
+    if p.has("jq") && out != "json" {
+        r.fail("using --jq requires --output=json (got \"$out\")")
+        return
+    }
+    let policy = p.value("fail-on-manual", "")
+    if policy != "" && policy != "blocking" && policy != "all" {
+        r.fail("invalid argument \"$policy\" for \"--fail-on-manual\" flag: must be one of [blocking all]")
+        return
+    }
+    if out == "json" && (p.bool_of("live") || p.bool_of("compact") || p.bool_of("wait")) {
+        r.fail("--output json cannot be used with --live, --wait, or --compact flags")
+        return
+    }
+    if out == "json" && p.has("fail-on-manual") {
+        r.fail("--output json cannot be used with --fail-on-manual")
+        return
+    }
+    if p.has("branch") && p.has("pipeline-id") {
+        r.fail("if any flags in the group [branch pipeline-id] are set none of the others can be; [branch pipeline-id] were all set")
+        return
+    }
+    let compact = p.bool_of("compact")
+    let pid: u64 = 0
+    let t: Target = target_for(cfg, p.value("repo", ""), "")
+    let proj = ""
+    let full = ""
+    let explicit = false
+    if p.rest.len() == 1 {
+        if p.has("branch") || p.has("pipeline-id") {
+            r.fail("a pipeline URL cannot be used with --branch or --pipeline-id")
+            return
+        }
+        let raw = p.rest[0].clone()
+        let parsed_url = ci_parse_url_parts(raw.clone(), "pipelines")
+        let .Some((host, rfull, idtxt)) = parsed_url else {
+            r.fail("invalid pipeline URL: $raw")
+            return
+        }
+        let pair = ci_url_target(cfg, host, rfull)
+        t = pair.0
+        proj = pair.1
+        full = pair.2
+        pid = parse_u64(idtxt) ?? 0
+        explicit = true
+    } else {
+        let .Some((tt, pp, ff)) = ci_proj(cfg, p.value("repo", ""), mut r) else { return }
+        t = tt
+        proj = pp
+        full = ff
+    }
+    if !explicit && p.has("pipeline-id") {
+        let pv = try { std.num.parse_i64(p.value("pipeline-id", "0"))? } catch { _ => { r.fail("invalid argument for --pipeline-id"); return } }
+        if pv <= 0 {
+            r.fail("--pipeline-id must be a positive integer")
+            return
+        }
+        pid = pv.to_u64()
+        explicit = true
+    }
+    let pipeline_j: J = .Null
+    let pipeline_reply_opt: Option<Reply> = .None
+    if explicit {
+        let .Some(pj) = ci_fetch_pipeline_id(t, proj, pid, "pipeline $pid not found in $full", false, mut r) else { return }
+        pipeline_j = pj
+    } else {
+        let branch = ci_branch_value(t, proj, p.value("branch", ""))
+        let .Some(pj) = ci_pipeline_for_branch(t, proj, branch, mut r) else { return }
+        pipeline_j = pj
+        pid = j_u64(pipeline_j, "id")
+    }
+    let jobs_reply = ci_get(t, ci_with_query("$proj/pipelines/$pid/jobs", [("per_page".clone(), "100".clone())]), mut r)
+    let .Some(jr) = jobs_reply else { return }
+    let jobs_j: J = match reply_json(jr) {
+        .Some(v) => v,
+        .None => .Arr([]),
+    }
+    if out == "json" {
+        let out_pairs: Vec<Pair> = []
+        out_pairs.push(Pair { key: "jobs".clone(), val: jobs_j })
+        out_pairs.push(Pair { key: "pipeline".clone(), val: pipeline_j })
+        ci_emit_j(.Obj(out_pairs), jq, mut r)
+        return
+    }
+    let jobs: Vec<J> = match jobs_j {
+        .Arr(xs) => xs.clone(),
+        _ => [],
+    }
+    let now_ns = ci_now_ns_for_reply(jr)
+    for job in jobs {
+        let st = ci_j_text(job, "status")
+        let name = ci_j_text(job, "name")
+        let stage = ci_j_text(job, "stage")
+        if compact {
+            r.writeln("($st) • $name [$stage]")
+        } else {
+            let started = ci_j_text(job, "started_at")
+            let finished = ci_j_text(job, "finished_at")
+            let dur = if started == "" || j_get(job, "started_at") is .Null {
+                "not started".clone()
+            } else {
+                let end_raw = if finished == "" || j_get(job, "finished_at") is .Null { "".clone() } else { finished }
+                ci_duration_between(started, end_raw, now_ns)
+            }
+            r.writeln("($st) • $dur\t$stage\t\t$name")
+        }
+    }
+    let weburl = ci_j_text(pipeline_j, "web_url")
+    let sha = ci_j_text(pipeline_j, "sha")
+    let pstate = ci_j_text(pipeline_j, "status")
+    if !compact {
+        r.writeln("")
+        r.writeln(weburl)
+        r.writeln("SHA: $sha")
+    }
+    r.writeln("Pipeline state: $pstate")
+    r.writeln("")
+    if policy != "" {
+        let blocking: Vec<J> = []
+        let optional: Vec<J> = []
+        for job in jobs {
+            if ci_j_text(job, "status") == "manual" {
+                if j_bool(job, "allow_failure") {
+                    optional.push(job.clone())
+                } else {
+                    blocking.push(job.clone())
+                }
+            }
+        }
+        if blocking.len() > 0 || optional.len() > 0 {
+            r.errln("Manual jobs that did not run:")
+            for job in blocking {
+                r.errln("• ${ci_j_text(job, "name")} [${ci_j_text(job, "stage")}] (blocking)")
+            }
+            for job in optional {
+                r.errln("• ${ci_j_text(job, "name")} [${ci_j_text(job, "stage")}] (optional)")
+            }
+        }
+        if pstate == "manual" && blocking.len() == 0 && (policy == "blocking" || optional.len() == 0) {
+            r.errln("Pipeline is blocked by an unlisted manual action.")
+            r.code = 1
+            return
+        }
+        if (policy == "blocking" && blocking.len() > 0) || (policy == "all" && blocking.len() + optional.len() > 0) {
+            r.code = 1
+            return
+        }
+    }
+    if pstate == "failed" {
+        r.code = 1
+    }
+}
+
+// ---------- job selection / trace ----------
+
+fn ci_parse_ids(args: [str], what: str, mut r: CmdResult) -> Option<Vec<u64>> {
+    let a: Vec<str> = []
+    for i in 0..args.len() { a.push(args[i].clone()) }
+    let joined = std.text.join(a, " ")
+    let out: Vec<u64> = []
+    for part in joined.split(",") {
+        for piece in part.split(" ") {
+            let t = piece.trim().clone()
+            if t == "" { continue }
+            match parse_u64(t.clone()) {
+                .Some(v) => out.push(v),
+                .None => {
+                    r.fail("invalid $what ID: $t")
+                    return .None
+                },
+            }
+        }
+    }
+    .Some(out)
+}
+
+fn ci_job_id_for_name(t: Target, proj: str, job_name: str, branch_flag: str, pipeline_id: u64, mut r: CmdResult) -> Option<u64> needs { http.Client, std.sys.Env, std.sys.Fs } {
+    if is_digits(job_name.clone()) {
+        match parse_u64(job_name.clone()) {
+            .Some(id) => return .Some(id),
+            .None => (),
+        }
+    }
+    let pid = pipeline_id
+    if pid == 0 {
+        let branch = ci_branch_value(t, proj, branch_flag.clone())
+        let .Some(pj) = ci_pipeline_for_branch(t, proj, branch, mut r) else { return .None }
+        pid = j_u64(pj, "id")
+    }
+    let jobs_path = ci_with_query("$proj/pipelines/$pid/jobs", [("page".clone(), "1".clone()), ("per_page".clone(), "20".clone())])
+    let reply = ci_get(t, jobs_path, mut r)?
+    let .Some(j) = reply_json(reply) else {
+        r.fail("invalid JSON response")
+        return .None
+    }
+    let jobs: Vec<J> = match j {
+        .Arr(xs) => xs.clone(),
+        _ => [],
+    }
+    if jobs.len() == 0 {
+        r.fail("pipeline $pid contains no jobs at all")
+        return .None
+    }
+    for job in jobs {
+        if ci_j_text(job, "name") == job_name {
+            return .Some(j_u64(job, "id"))
+        }
+    }
+    r.fail("pipeline $pid contains no jobs with the name $job_name")
+    .None
+}
+
+fn ci_trace_job_by_id(t: Target, proj: str, job_id: u64, mut r: CmdResult) needs { http.Client } {
+    r.writeln("")
+    r.writeln("Getting job trace...")
+    let job_reply = try {
+        api_call(t, "GET", "$proj/jobs/$job_id", Body.None, [])?
+    } catch {
+        NetErr { message } => {
+            r.fail("failed to find job: $message")
+            return
+        },
+    }
+    if !status_ok(job_reply) {
+        r.fail("failed to find job: ${reply_error(job_reply)}")
+        return
+    }
+    let .Some(jj) = reply_json(job_reply) else {
+        r.fail("failed to find job: invalid JSON response")
+        return
+    }
+    let status = ci_j_text(jj, "status")
+    let name = ci_j_text(jj, "name")
+    if status == "pending" {
+        r.writeln("$name is pending... waiting for job to start.")
+        return
+    }
+    if status == "manual" {
+        r.writeln("Manual job $name not started, waiting for job to start.")
+        return
+    }
+    if status == "skipped" {
+        r.writeln("$name has been skipped.")
+        return
+    }
+    r.writeln("Showing logs for $name job #$job_id.")
+    let trace_reply = try {
+        api_call(t, "GET", "$proj/jobs/$job_id/trace", Body.None, [])?
+    } catch {
+        NetErr { message } => {
+            r.fail("failed to find job: $message")
+            return
+        },
+    }
+    if !status_ok(trace_reply) {
+        r.fail("failed to find job: ${reply_error(trace_reply)}")
+        return
+    }
+    r.write_bytes(trace_reply.body.view_of())
+}
+
+const CI_TRACE_HELP: str = "USAGE\n  glab ci trace [<job-id>|<job-name>|<job-url>] [flags]\n\nFLAGS\n  -b --branch       The branch to search for the job. Defaults to the current branch.\n  -h --help         Show help for this command.\n  -p --pipeline-id  The pipeline ID to search for the job.\n  -R --repo         Select another repository.\n"
+
+fn ci_cmd_trace(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("branch", 'b'))
+    specs.push(val("pipeline-id", 'p'))
+    specs.push(val("repo", 'R'))
+    let p = match ci_parse(words, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(CI_TRACE_HELP)
+        return
+    }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let job_name = if p.rest.len() == 1 { p.rest[0].clone() } else { "".clone() }
+    let pipeline_id: u64 = 0
+    if p.has("pipeline-id") {
+        let pv = try { std.num.parse_i64(p.value("pipeline-id", "0"))? } catch {
+            _ => {
+                r.fail("invalid argument for --pipeline-id")
+                return
+            },
+        }
+        if pv > 0 { pipeline_id = pv.to_u64() }
+    }
+    let t: Target = target_for(cfg, p.value("repo", ""), "")
+    let proj = ""
+    let name_for_lookup = job_name.clone()
+    if job_name.contains("://") || job_name.starts_with("//") {
+        if p.has("branch") || p.has("pipeline-id") {
+            r.fail("a job URL cannot be used with --branch or --pipeline-id")
+            return
+        }
+        let parsed = ci_parse_url_parts(job_name.clone(), "jobs")
+        let .Some((host, full, idtxt)) = parsed else {
+            r.fail("invalid job URL: $job_name")
+            return
+        }
+        let pair = ci_url_target(cfg, host, full)
+        t = pair.0
+        proj = pair.1
+        name_for_lookup = idtxt
+    } else {
+        let .Some((tt, pp, _ff)) = ci_proj(cfg, p.value("repo", ""), mut r) else { return }
+        t = tt
+        proj = pp
+    }
+    if name_for_lookup == "" {
+        r.fail("a job ID or name is required")
+        return
+    }
+    let .Some(job_id) = ci_job_id_for_name(t, proj, name_for_lookup, p.value("branch", ""), pipeline_id, mut r) else { return }
+    ci_trace_job_by_id(t, proj, job_id, mut r)
+}
+
+// ---------- retry / trigger ----------
+
+const CI_RETRY_HELP: str = "USAGE\n  glab ci retry [<job-id>|<job-name>] [flags]\n\nFLAGS\n  -b --branch       The branch to search for the job. Defaults to the current branch.\n  -h --help         Show help for this command.\n  -p --pipeline-id  The pipeline ID to search for the job.\n  -R --repo         Select another repository.\n"
+
+const CI_TRIGGER_HELP: str = "USAGE\n  glab ci trigger [<job-id>|<job-name>] [flags]\n\nFLAGS\n  -b --branch       The branch to search for the job. Defaults to the current branch.\n  -h --help         Show help for this command.\n  -p --pipeline-id  The pipeline ID to search for the job.\n  -R --repo         Select another repository.\n"
+
+fn ci_cmd_retry(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("branch", 'b'))
+    specs.push(val("pipeline-id", 'p'))
+    specs.push(val("repo", 'R'))
+    let p = match ci_parse(words, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(CI_RETRY_HELP)
+        return
+    }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let .Some((t, proj, _full)) = ci_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let pipeline_id: u64 = 0
+    if p.has("pipeline-id") {
+        let pv = try { std.num.parse_i64(p.value("pipeline-id", "0"))? } catch {
+            _ => {
+                r.fail("invalid argument for --pipeline-id")
+                return
+            },
+        }
+        if pv > 0 { pipeline_id = pv.to_u64() }
+    }
+    let job_name = if p.rest.len() == 1 { p.rest[0].clone() } else { "".clone() }
+    if job_name == "" {
+        r.fail("a job ID or name is required")
+        return
+    }
+    let .Some(job_id) = ci_job_id_for_name(t, proj, job_name, p.value("branch", ""), pipeline_id, mut r) else { return }
+    if job_id == 0 { return }
+    let reply = try {
+        api_call(t, "POST", "$proj/jobs/$job_id/retry", Body.None, [])?
+    } catch {
+        NetErr { message } => {
+            r.fail("Could not retry job with ID: $job_id: $message")
+            return
+        },
+    }
+    if !status_ok(reply) {
+        r.fail("Could not retry job with ID: $job_id: ${reply_error(reply)}")
+        return
+    }
+    let .Some(j) = reply_json(reply) else {
+        r.fail("invalid JSON response")
+        return
+    }
+    r.writeln("Retried job (ID: ${ci_j_num_text(j, "id")}), status: ${ci_j_text(j, "status")}, ref: ${ci_j_text(j, "ref")}, weburl: ${ci_j_text(j, "web_url")}")
+}
+
+fn ci_cmd_trigger(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("branch", 'b'))
+    specs.push(val("pipeline-id", 'p'))
+    specs.push(val("repo", 'R'))
+    let p = match ci_parse(words, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(CI_TRIGGER_HELP)
+        return
+    }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let .Some((t, proj, _full)) = ci_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let pipeline_id: u64 = 0
+    if p.has("pipeline-id") {
+        let pv = try { std.num.parse_i64(p.value("pipeline-id", "0"))? } catch {
+            _ => {
+                r.fail("invalid argument for --pipeline-id")
+                return
+            },
+        }
+        if pv > 0 { pipeline_id = pv.to_u64() }
+    }
+    let job_name = if p.rest.len() == 1 { p.rest[0].clone() } else { "".clone() }
+    if job_name == "" {
+        r.fail("a job ID or name is required")
+        return
+    }
+    let .Some(job_id) = ci_job_id_for_name(t, proj, job_name, p.value("branch", ""), pipeline_id, mut r) else { return }
+    if job_id == 0 { return }
+    let reply = try {
+        api_call(t, "POST", "$proj/jobs/$job_id/play", Body.Json { data: "{}".clone() }, [])?
+    } catch {
+        NetErr { message } => {
+            r.fail("Could not trigger job with ID: $job_id: $message")
+            return
+        },
+    }
+    if !status_ok(reply) {
+        r.fail("Could not trigger job with ID: $job_id: ${reply_error(reply)}")
+        return
+    }
+    let .Some(j) = reply_json(reply) else {
+        r.fail("invalid JSON response")
+        return
+    }
+    r.writeln("Triggered job (ID: ${ci_j_num_text(j, "id")}), status: ${ci_j_text(j, "status")}, ref: ${ci_j_text(j, "ref")}, weburl: ${ci_j_text(j, "web_url")}")
+}
+
+// ---------- cancel ----------
+
+const CI_CANCEL_HELP: str = "USAGE\n  glab ci cancel <command> [command] [--flags]\n\nCOMMANDS\n  job <id> [<id>...] [--flags]       Cancel CI/CD jobs.\n  pipeline <id> [<id>...] [--flags]  Cancel CI/CD pipelines.\n\nFLAGS\n  -h --help  Show help for this command.\n  -R --repo  Select another repository.\n"
+
+const CI_CANCEL_PIPELINE_HELP: str = "USAGE\n  glab ci cancel pipeline <id> [<id>...] [--flags]\n\nFLAGS\n  --dry-run  Show which pipelines would be canceled, without canceling them.\n  -h --help  Show help for this command.\n  -R --repo  Select another repository.\n"
+
+const CI_CANCEL_JOB_HELP: str = "USAGE\n  glab ci cancel job <id> [<id>...] [--flags]\n\nFLAGS\n  --dry-run   Show which jobs would be canceled, without canceling them.\n  -f --force  Force-cancel the job, even if it runs in a protected environment.\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+fn ci_cmd_cancel_pipeline(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(sw("dry-run", 0))
+    specs.push(val("repo", 'R'))
+    let p = match ci_parse(words, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(CI_CANCEL_PIPELINE_HELP)
+        return
+    }
+    if p.rest.len() == 0 {
+        r.fail("you must pass a pipeline ID")
+        return
+    }
+    let .Some(ids) = ci_parse_ids(p.rest.clone(), "pipeline", mut r) else { return }
+    let dry = p.bool_of("dry-run")
+    if dry {
+        for id in ids {
+            r.writeln("• Pipeline #$id will be canceled.")
+        }
+        r.writeln("")
+        return
+    }
+    let .Some((t, proj, _full)) = ci_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let .Some(pid) = ci_project_id(t, proj, mut r) else { return }
+    for id in ids {
+        let reply = try {
+            api_call(t, "POST", "/projects/$pid/pipelines/$id/cancel", Body.None, [])?
+        } catch {
+            NetErr { message } => {
+                r.fail(message)
+                return
+            },
+        }
+        if !status_ok(reply) {
+            r.fail(reply_error(reply))
+            return
+        }
+        r.writeln("✓ Pipeline #$id is canceled successfully.")
+    }
+    r.writeln("")
+}
+
+fn ci_cmd_cancel_job(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(sw("dry-run", 0))
+    specs.push(sw("force", 'f'))
+    specs.push(val("repo", 'R'))
+    let p = match ci_parse(words, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(CI_CANCEL_JOB_HELP)
+        return
+    }
+    if p.has("dry-run") && p.has("force") {
+        r.fail("if any flags in the group [dry-run force] are set none of the others can be; [dry-run force] were all set")
+        return
+    }
+    if p.rest.len() == 0 {
+        r.fail("you must pass a job ID")
+        return
+    }
+    let .Some(ids) = ci_parse_ids(p.rest.clone(), "job", mut r) else { return }
+    let dry = p.bool_of("dry-run")
+    if dry {
+        for id in ids {
+            r.writeln("• Job #$id will be canceled.")
+        }
+        r.writeln("")
+        return
+    }
+    let .Some((t, proj, _full)) = ci_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let .Some(pid) = ci_project_id(t, proj, mut r) else { return }
+    let force = p.bool_of("force")
+    for id in ids {
+        let body = if force {
+            Body.Json { data: "{\"force\":true}".clone() }
+        } else {
+            Body.Json { data: "null".clone() }
+        }
+        let reply = try {
+            api_call(t, "POST", "/projects/$pid/jobs/$id/cancel", body, [])?
+        } catch {
+            NetErr { message } => {
+                r.fail(message)
+                return
+            },
+        }
+        if !status_ok(reply) {
+            r.fail(reply_error(reply))
+            return
+        }
+        r.writeln("✓ Job #$id is canceled successfully.")
+    }
+    r.writeln("")
+}
+
+fn ci_cmd_cancel(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    if words.len() == 0 {
+        r.write(CI_CANCEL_HELP)
+        return
+    }
+    let sub = words[0].clone()
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        r.write(CI_CANCEL_HELP)
+        return
+    }
+    let rest: Vec<str> = []
+    for i in 1..words.len() { rest.push(words[i].clone()) }
+    if sub == "pipeline" {
+        ci_cmd_cancel_pipeline(rest, cfg, mut r)
+        return
+    }
+    if sub == "job" {
+        ci_cmd_cancel_job(rest, cfg, mut r)
+        return
+    }
+    // Shorthand: `glab ci cancel <id>...` cancels pipelines.
+    ci_cmd_cancel_pipeline(words, cfg, mut r)
+}
+
+// ---------- delete ----------
+
+const CI_DELETE_HELP: str = "USAGE\n  glab ci delete <id> [flags]\n\nFLAGS\n  --dry-run     Simulate process, but do not delete anything.\n  -h --help     Show help for this command.\n  --older-than  Filter pipelines older than the given duration. (0s)\n  --page        Page number.\n  --paginate    Make additional HTTP requests to fetch all pages of pipelines.\n  --per-page    Number of items to list per page.\n  -R --repo     Select another repository.\n  --source      Filter pipelines by source.\n  -s --status   Delete pipelines by status.\n"
+
+struct ci_DeleteList {
+    ids: Vec<u64> = []
+    total: u64 = 0
+    truncated: bool = false
+}
+
+fn ci_delete_list(t: Target, proj: str, p: Parsed, secs: i64, mut r: CmdResult) -> Option<ci_DeleteList> needs { http.Client, std.sys.Fs } {
+    let base: Vec<(str, str)> = []
+    let status = p.value("status", "")
+    if status != "" { base.push(("status".clone(), status)) }
+    let source = p.value("source", "")
+    if source != "" { base.push(("source".clone(), source)) }
+    if secs != 0 {
+        let now = ci_now_epoch()
+        base.push(("updated_before".clone(), ci_format_epoch_iso(now - secs)))
+    }
+    let per = p.u64_of("per-page", 0)
+    if per > 0 { base.push(("per_page".clone(), "$per")) }
+    let page0 = p.u64_of("page", 0)
+    let cur_page = page0
+    let include_page = page0 > 0
+    let paginate = p.bool_of("paginate")
+    let out = ci_DeleteList {}
+    let first = true
+    let done = false
+    while !done {
+        let q = base.clone()
+        if include_page || cur_page > 0 { q.push(("page".clone(), "$cur_page")) }
+        let path = ci_with_query("$proj/pipelines", q)
+        let reply = try {
+            api_call(t, "GET", path, Body.None, [])?
+        } catch {
+            NetErr { message } => {
+                r.fail(message)
+                return .None
+            },
+        }
+        if !status_ok(reply) {
+            r.fail(reply_error(reply))
+            return .None
+        }
+        if first {
+            out.total = ci_header_u64(reply, "X-Total")
+            first = false
+        }
+        let .Some(j) = reply_json(reply) else {
+            r.fail("invalid JSON response")
+            return .None
+        }
+        let items: Vec<J> = match j {
+            .Arr(xs) => xs.clone(),
+            _ => [],
+        }
+        for item in items {
+            out.ids.push(j_u64(item, "id"))
+        }
+        let next = ci_header_u64(reply, "X-Next-Page")
+        if next > 0 {
+            if paginate {
+                cur_page = next
+                include_page = true
+            } else {
+                out.truncated = true
+                done = true
+            }
+        } else {
+            done = true
+        }
+    }
+    .Some(out)
+}
+
+fn ci_cmd_delete(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(sw("dry-run", 0))
+    specs.push(val("status", 's'))
+    specs.push(val("source", 0))
+    specs.push(val("older-than", 0))
+    specs.push(sw("paginate", 0))
+    specs.push(val("page", 0))
+    specs.push(val("per-page", 0))
+    specs.push(val("repo", 'R'))
+    let p = match ci_parse(words, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(CI_DELETE_HELP)
+        return
+    }
+    let secs: i64 = 0
+    if p.has("older-than") && p.value("older-than", "") != "" {
+        let raw = p.value("older-than", "")
+        match ci_parse_duration_seconds(raw.clone()) {
+            .Some(v) => secs = v,
+            .None => {
+                r.fail("invalid argument \"$raw\" for \"--older-than\" flag: time: invalid duration \"$raw\"")
+                return
+            },
+        }
+    }
+    let status = p.value("status", "")
+    let source = p.value("source", "")
+    let filter_mode = secs != 0 || status != "" || source != ""
+    if filter_mode {
+        if p.rest.len() > 0 {
+            r.fail("either a status filter or a pipeline ID must be passed, but not both")
+            return
+        }
+    } else if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let dry = p.bool_of("dry-run")
+    let ids: Vec<u64> = []
+    let total: u64 = 0
+    let truncated = false
+    if filter_mode {
+        let .Some((t, proj, _full)) = ci_proj(cfg, p.value("repo", ""), mut r) else { return }
+        let .Some(dl) = ci_delete_list(t, proj.clone(), p, secs, mut r) else { return }
+        ids = dl.ids.clone()
+        total = dl.total
+        truncated = dl.truncated
+        for id in ids.clone() {
+            if dry {
+                r.writeln("• Pipeline #$id will be deleted.")
+            } else {
+                let reply = try {
+                    api_call(t, "DELETE", "$proj/pipelines/$id", Body.None, [])?
+                } catch {
+                    NetErr { message } => {
+                        r.fail(message)
+                        return
+                    },
+                }
+                if !status_ok(reply) && reply.status != 204 {
+                    r.fail(reply_error(reply))
+                    return
+                }
+                r.writeln("✓ Pipeline #$id deleted successfully.")
+            }
+        }
+    } else {
+        let raw = p.rest[0].clone()
+        for part in raw.split(",") {
+            let s = part.trim().clone()
+            match parse_u64(s.clone()) {
+                .Some(v) => ids.push(v),
+                .None => {
+                    r.fail("invalid pipeline ID: $s")
+                    return
+                },
+            }
+        }
+        if !dry {
+            let .Some((t, proj, _full)) = ci_proj(cfg, p.value("repo", ""), mut r) else { return }
+            for id in ids.clone() {
+                let reply = try {
+                    api_call(t, "DELETE", "$proj/pipelines/$id", Body.None, [])?
+                } catch {
+                    NetErr { message } => {
+                        r.fail(message)
+                        return
+                    },
+                }
+                if !status_ok(reply) && reply.status != 204 {
+                    r.fail(reply_error(reply))
+                    return
+                }
+                r.writeln("✓ Pipeline #$id deleted successfully.")
+            }
+        } else {
+            for id in ids.clone() {
+                r.writeln("• Pipeline #$id will be deleted.")
+            }
+        }
+    }
+    r.writeln("")
+    if filter_mode && truncated {
+        let verb = if dry { "Matched" } else { "Deleted" }
+        if total > ids.len() {
+            r.errln("$verb ${ids.len()} of $total matching pipelines. Pass --paginate to act on all matches, or --per-page to fetch more per request.")
+        } else {
+            r.errln("$verb ${ids.len()} matching pipelines; more matches exist. Pass --paginate to act on all matches, or --per-page to fetch more per request.")
+        }
+    }
+}
+
+// ---------- run / run-trig ----------
+
+fn ci_read_file_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read(path)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+fn ci_str_gt(a: str, b: str) -> bool {
+    std.bytes.cmp(a, b) is .Greater
+}
+
+fn ci_parse_input_value(v: str, mut r: CmdResult) -> Option<J> {
+    let plain = true
+    let typ = ""
+    let inner = ""
+    for nm in ["string", "array", "bool", "int", "float"] {
+        let pfx = "${nm}("
+        if v.starts_with(pfx.clone()) && v.ends_with(")") {
+            typ = nm.clone()
+            inner = v[pfx.len()..v.len() - 1].clone()
+            plain = false
+            break
+        }
+    }
+    if plain { return .Some(.Str(v.clone())) }
+    if typ == "string" { return .Some(.Str(inner.clone())) }
+    if typ == "array" {
+        if inner == "" { return .Some(.Arr([])) }
+        let body = inner.clone()
+        if body.ends_with(",") { body = body[0..body.len() - 1].clone() }
+        let vals: Vec<J> = []
+        if body == "" {
+            vals.push(.Str("".clone()))
+        } else {
+            for part in body.split(",") { vals.push(.Str(part.clone())) }
+        }
+        return .Some(.Arr(vals))
+    }
+    if typ == "bool" {
+        let low = ascii_lower(inner.clone())
+        if low == "true" || low == "1" || low == "t" { return .Some(.Bool(true)) }
+        if low == "false" || low == "0" || low == "f" { return .Some(.Bool(false)) }
+        r.fail("invalid bool pipeline input: \"$inner\"")
+        return .None
+    }
+    if typ == "int" {
+        match parse_i64(inner.clone()) {
+            .Some(n) => return .Some(.Int(n)),
+            .None => {
+                r.fail("invalid int pipeline input: \"$inner\"")
+                return .None
+            },
+        }
+    }
+    let f = try { std.num.parse_f64(inner.clone())? } catch {
+        std.Malformed { .. } => {
+            r.fail("invalid float pipeline input: \"$inner\"")
+            return .None
+        },
+    }
+    .Some(.Num(f))
+}
+
+fn ci_inputs_from_flags(p: Parsed, mut r: CmdResult) -> Option<(bool, J)> {
+    let raws = p.all("input")
+    if raws.len() == 0 { return .Some((false, .Null)) }
+    let keys: Vec<str> = []
+    let vals: Vec<J> = []
+    for raw in raws {
+        let s = raw.clone()
+        let colon = s.find(":") ?? s.len()
+        if colon >= s.len() {
+            r.fail("invalid input \"$s\": want \"key:value\"")
+            return .None
+        }
+        let key = s[0..colon].clone()
+        let vtext = s[colon + 1..s.len()].clone()
+        if key == "" {
+            r.fail("key cannot be empty for input \"$s\"")
+            return .None
+        }
+        let .Some(val) = ci_parse_input_value(vtext, mut r) else { return .None }
+        let found = false
+        for i in 0..keys.len() {
+            if keys[i] == key {
+                vals[i] = val.clone()
+                found = true
+                break
+            }
+        }
+        if !found {
+            keys.push(key)
+            vals.push(val)
+        }
+    }
+    // encoding/json sorts map keys.
+    if keys.len() > 1 {
+        for i in 1..keys.len() {
+            let k = keys[i].clone()
+            let v = vals[i].clone()
+            let j = i
+            while j > 0 && ci_str_gt(keys[j - 1].clone(), k.clone()) {
+                keys[j] = keys[j - 1].clone()
+                vals[j] = vals[j - 1].clone()
+                j -= 1
+            }
+            keys[j] = k
+            vals[j] = v
+        }
+    }
+    let ps: Vec<Pair> = []
+    for i in 0..keys.len() {
+        ps.push(Pair { key: keys[i].clone(), val: vals[i].clone() })
+    }
+    .Some((true, .Obj(ps)))
+}
+
+fn ci_var_split(spec: str, mut r: CmdResult) -> Option<(str, str)> {
+    let colon = spec.find(":") ?? spec.len()
+    if colon >= spec.len() {
+        r.fail("parsing pipeline variable. Expected format KEY:VALUE: invalid argument structure")
+        return .None
+    }
+    let key = spec[0..colon].trim().clone()
+    if key == "" {
+        r.fail("parsing pipeline variable. Expected format KEY:VALUE: variable key cannot be empty")
+        return .None
+    }
+    let val = spec[colon + 1..spec.len()].clone()
+    .Some((key, val))
+}
+
+fn ci_var_json(key: str, value: str, vtype: str) -> J {
+    let ps: Vec<Pair> = []
+    ps.push(Pair { key: "key".clone(), val: .Str(key.clone()) })
+    ps.push(Pair { key: "value".clone(), val: .Str(value.clone()) })
+    ps.push(Pair { key: "variable_type".clone(), val: .Str(vtype.clone()) })
+    .Obj(ps)
+}
+
+fn ci_vars_from_flags(p: Parsed, mut r: CmdResult) -> Option<Vec<J>> needs { std.sys.Fs } {
+    let out: Vec<J> = []
+    for raw in p.all("variables-env") {
+        for piece in raw.split(",") {
+            let s = piece.clone()
+            if s == "" { continue }
+            let .Some((k, v)) = ci_var_split(s, mut r) else { return .None }
+            out.push(ci_var_json(k, v, "env_var"))
+        }
+    }
+    for raw in p.all("variables") {
+        for piece in raw.split(",") {
+            let s = piece.clone()
+            if s == "" { continue }
+            let .Some((k, v)) = ci_var_split(s, mut r) else { return .None }
+            out.push(ci_var_json(k, v, "env_var"))
+        }
+    }
+    for raw in p.all("variables-file") {
+        for piece in raw.split(",") {
+            let s = piece.clone()
+            if s == "" { continue }
+            let .Some((k, path)) = ci_var_split(s, mut r) else { return .None }
+            let .Some(bytes) = ci_read_file_bytes(path.clone()) else {
+                r.fail("parsing pipeline variable. Expected format KEY:FILENAME: opening variable file: $path")
+                return .None
+            }
+            let content = std.text.from_utf8_lossy(bytes.view_of())
+            out.push(ci_var_json(k, content, "file"))
+        }
+    }
+    let vf = p.value("variables-from", "")
+    if vf != "" {
+        let .Some(bytes) = ci_read_file_bytes(vf.clone()) else {
+            r.fail("opening variable file: $vf")
+            return .None
+        }
+        let j = try { parse_json(bytes.view_of(), false)? } catch {
+            BadJson { .. } => {
+                r.fail("loading pipeline values: invalid JSON")
+                return .None
+            },
+        }
+        let xs: Vec<J> = match j {
+            .Arr(items) => items.clone(),
+            _ => {
+                r.fail("loading pipeline values: expected JSON array format: [{\"key\": \"VAR_NAME\", \"value\": \"VAR_VALUE\", \"variable_type\": \"env_var\"}]")
+                return .None
+            },
+        }
+        for x in xs { out.push(x.clone()) }
+    }
+    .Some(out)
+}
+
+const CI_RUN_HELP: str = "USAGE\n  glab ci run [flags]\n\nFLAGS\n  -b --branch          Create pipeline on branch or reference <string>.\n  -h --help            Show help for this command.\n  -i --input           Pass inputs to pipeline in format '<key>:<value>'.\n  --mr                 Run merge request pipeline instead of branch pipeline.\n  -R --repo            Select another repository.\n  --variables          Pass variables to the pipeline in the format <key>:<value>.\n  --variables-env      Pass variables to the pipeline in the format <key>:<value>.\n  --variables-file     Pass file contents as a file variable in the format <key>:<filename>.\n  -f --variables-from  JSON file with variables for pipeline execution.\n  -w --web             Open pipeline in a browser.\n"
+
+const CI_RUN_TRIG_HELP: str = "USAGE\n  glab ci run-trig [flags]\n\nFLAGS\n  -b --branch     Create pipeline on branch or reference <string>.\n  -h --help       Show help for this command.\n  -i --input      Pass inputs to pipeline in format '<key>:<value>'.\n  -R --repo       Select another repository.\n  -t --token      Pipeline trigger token.\n  --variables     Pass variables to pipeline in the format <key>:<value>.\n"
+
+fn ci_cmd_run(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("branch", 'b'))
+    specs.push(val("variables", 0))
+    specs.push(val("variables-env", 0))
+    specs.push(val("variables-file", 0))
+    specs.push(val("variables-from", 'f'))
+    specs.push(val("input", 'i'))
+    specs.push(sw("web", 'w'))
+    specs.push(sw("mr", 0))
+    specs.push(val("repo", 'R'))
+    let p = match ci_parse(words, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(CI_RUN_HELP)
+        return
+    }
+    if p.rest.len() != 0 {
+        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let mr = p.bool_of("mr")
+    if mr && (p.has("variables") || p.has("variables-env") || p.has("variables-file") || p.has("variables-from") || p.has("input")) {
+        r.fail("the --mr flag cannot be used with variable or input flags")
+        return
+    }
+    let .Some(vars) = ci_vars_from_flags(p, mut r) else { return }
+    let .Some((has_inputs, inputs_j)) = ci_inputs_from_flags(p, mut r) else { return }
+    let .Some((t, proj, _full)) = ci_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let branch = p.value("branch", "")
+    if branch == "" {
+        let cur = current_branch()
+        if cur != "" {
+            branch = cur
+        } else {
+            r.writeln("not in a Git repository. Using repository argument.")
+            branch = ci_default_branch(t, proj.clone())
+        }
+    }
+    if mr {
+        let mrs_path = ci_with_query("$proj/merge_requests", [("per_page".clone(), "30".clone()), ("source_branch".clone(), branch.clone()), ("state".clone(), "opened".clone())])
+        let mrs_reply = try { api_call(t, "GET", mrs_path, Body.None, [])? } catch {
+            NetErr { message } => {
+                r.fail("could not create mr pipeline for branch $branch: $message")
+                return
+            },
+        }
+        if !status_ok(mrs_reply) {
+            r.fail("could not create mr pipeline for branch $branch: ${reply_error(mrs_reply)}")
+            return
+        }
+        let .Some(mj) = reply_json(mrs_reply) else {
+            r.fail("could not create mr pipeline for branch $branch: invalid JSON response")
+            return
+        }
+        let mrs: Vec<J> = match mj {
+            .Arr(xs) => xs.clone(),
+            _ => [],
+        }
+        if mrs.len() == 0 {
+            r.fail("could not create mr pipeline for branch $branch: no open merge request available for \"$branch\"")
+            return
+        }
+        if mrs.len() > 1 {
+            let matches = ""
+            for m in mrs {
+                let iid = ci_j_num_text(m, "iid")
+                let author = ci_j_text(j_get(m, "author"), "username")
+                matches = "${matches}!${iid} (${branch}) by @${author}\n"
+            }
+            r.fail("could not create mr pipeline for branch $branch: merge request ID number required. Possible matches:\n\n$matches")
+            return
+        }
+        let iid = j_u64(mrs[0], "iid")
+        let reply = try { api_call(t, "POST", "$proj/merge_requests/$iid/pipelines", Body.Json { data: "{}".clone() }, [])? } catch {
+            NetErr { message } => {
+                r.fail("could not create mr pipeline for branch $branch: $message")
+                return
+            },
+        }
+        if !status_ok(reply) {
+            r.fail("could not create mr pipeline for branch $branch: ${reply_error(reply)}")
+            return
+        }
+        let .Some(pipe) = reply_json(reply) else {
+            r.fail("could not create mr pipeline for branch $branch: invalid JSON response")
+            return
+        }
+        if p.bool_of("web") {
+            r.writeln(ci_j_text(pipe, "web_url"))
+            return
+        }
+        r.writeln("Created pipeline (id: ${ci_j_num_text(pipe, "id")}), status: ${ci_j_text(pipe, "status")}, ref: ${ci_j_text(pipe, "ref")}, weburl: ${ci_j_text(pipe, "web_url")}")
+        return
+    }
+    let body_pairs: Vec<(str, J)> = []
+    body_pairs.push(("ref".clone(), .Str(branch.clone())))
+    if vars.len() > 0 { body_pairs.push(("variables".clone(), .Arr(vars.clone()))) }
+    if has_inputs { body_pairs.push(("inputs".clone(), inputs_j.clone())) }
+    let body = pairs_json(body_pairs)
+    let reply = try { api_call(t, "POST", "$proj/pipeline", Body.Json { data: body }, [])? } catch {
+        NetErr { message } => {
+            r.fail("could not create branch pipeline for branch $branch: $message")
+            return
+        },
+    }
+    if !status_ok(reply) {
+        r.fail("could not create branch pipeline for branch $branch: ${reply_error(reply)}")
+        return
+    }
+    let .Some(pipe) = reply_json(reply) else {
+        r.fail("could not create branch pipeline for branch $branch: invalid JSON response")
+        return
+    }
+    if p.bool_of("web") {
+        r.writeln(ci_j_text(pipe, "web_url"))
+        return
+    }
+    r.writeln("Created pipeline (id: ${ci_j_num_text(pipe, "id")}), status: ${ci_j_text(pipe, "status")}, ref: ${ci_j_text(pipe, "ref")}, weburl: ${ci_j_text(pipe, "web_url")}")
+}
+
+fn ci_cmd_run_trig(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("token", 't'))
+    specs.push(val("branch", 'b'))
+    specs.push(val("variables", 0))
+    specs.push(val("input", 'i'))
+    specs.push(val("repo", 'R'))
+    let p = match ci_parse(words, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(CI_RUN_TRIG_HELP)
+        return
+    }
+    if p.rest.len() != 0 {
+        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let token = p.value("token", "")
+    if token == "" { token = env_text("CI_JOB_TOKEN") }
+    if token == "" {
+        r.fail("`--token` parameter can be omitted only if `CI_JOB_TOKEN` environment variable is set")
+        return
+    }
+    let .Some((has_inputs, inputs_j)) = ci_inputs_from_flags(p, mut r) else { return }
+    let vkeys: Vec<str> = []
+    let vvals: Vec<str> = []
+    for raw in p.all("variables") {
+        for piece in raw.split(",") {
+            let s = piece.clone()
+            if s == "" { continue }
+            let .Some((k, v)) = ci_var_split(s, mut r) else { return }
+            let found = false
+            for i in 0..vkeys.len() {
+                if vkeys[i] == k {
+                    vvals[i] = v.clone()
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                vkeys.push(k)
+                vvals.push(v)
+            }
+        }
+    }
+    if vkeys.len() > 1 {
+        for i in 1..vkeys.len() {
+            let k = vkeys[i].clone()
+            let v = vvals[i].clone()
+            let j = i
+            while j > 0 && ci_str_gt(vkeys[j - 1].clone(), k.clone()) {
+                vkeys[j] = vkeys[j - 1].clone()
+                vvals[j] = vvals[j - 1].clone()
+                j -= 1
+            }
+            vkeys[j] = k
+            vvals[j] = v
+        }
+    }
+    let .Some((t, proj, _full)) = ci_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let branch = p.value("branch", "")
+    if branch == "" {
+        let cur = current_branch()
+        if cur != "" {
+            branch = cur
+        } else {
+            r.writeln("not in a Git repository. Using repository argument.")
+            branch = ci_default_branch(t, proj.clone())
+        }
+    }
+    let bp: Vec<(str, J)> = []
+    bp.push(("ref".clone(), .Str(branch.clone())))
+    bp.push(("token".clone(), .Str(token.clone())))
+    if vkeys.len() > 0 {
+        let vp: Vec<Pair> = []
+        for i in 0..vkeys.len() {
+            vp.push(Pair { key: vkeys[i].clone(), val: .Str(vvals[i].clone()) })
+        }
+        bp.push(("variables".clone(), .Obj(vp)))
+    }
+    if has_inputs { bp.push(("inputs".clone(), inputs_j.clone())) }
+    let body = pairs_json(bp)
+    let reply = try { api_call(t, "POST", "$proj/trigger/pipeline", Body.Json { data: body }, [])? } catch {
+        NetErr { message } => {
+            r.fail(message)
+            return
+        },
+    }
+    if !status_ok(reply) {
+        r.fail(reply_error(reply))
+        return
+    }
+    let .Some(pipe) = reply_json(reply) else {
+        r.fail("invalid JSON response")
+        return
+    }
+    r.writeln("Created pipeline (ID: ${ci_j_num_text(pipe, "id")}), status: ${ci_j_text(pipe, "status")}, ref: ${ci_j_text(pipe, "ref")}, weburl: ${ci_j_text(pipe, "web_url")}")
+}
+
+// ---------- lint / config compile ----------
+
+const CI_LINT_HELP: str = "USAGE\n  glab ci lint [flags]\n\nFLAGS\n  --dry-run       Run pipeline creation simulation.\n  -h --help       Show help for this command.\n  --include-jobs  Include the list of jobs that would exist in a static check or pipeline simulation.\n  --ref           Sets the branch or tag context for validating the CI/CD YAML configuration.\n  -R --repo       Select another repository.\n"
+
+fn ci_cmd_lint(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(sw("dry-run", 0))
+    specs.push(sw("include-jobs", 0))
+    specs.push(val("ref", 0))
+    specs.push(val("repo", 'R'))
+    let p = match ci_parse(words, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(CI_LINT_HELP)
+        return
+    }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let path = if p.rest.len() == 1 { p.rest[0].clone() } else { ".gitlab-ci.yml".clone() }
+    let content = ""
+    if path.contains("://") {
+        let host = ci_url_host(path.clone())
+        if host == "" {
+            r.fail("fetching $path: invalid URL")
+            return
+        }
+        let tu = target_for(cfg, "", host)
+        let reply = try { api_call(tu, "GET", path.clone(), Body.None, [])? } catch {
+            NetErr { message } => {
+                r.fail("fetching $path: $message")
+                return
+            },
+        }
+        if !status_ok(reply) {
+            r.fail("fetching $path: HTTP ${reply.status}")
+            return
+        }
+        content = std.text.from_utf8_lossy(reply.body.view_of())
+    } else {
+        content = try { std.sys.Fs.read_text(path.clone())? } catch {
+            std.sys.IoError { .. } => {
+                r.fail("$path: no such file or directory")
+                return
+            },
+            std.Malformed { .. } => {
+                r.fail("reading $path: invalid UTF-8")
+                return
+            },
+        }
+    }
+    let .Some((t, proj, _full)) = ci_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let .Some(pid) = ci_project_id(t, proj, mut r) else { return }
+    r.writeln("Validating...")
+    let bp: Vec<(str, J)> = []
+    bp.push(("content".clone(), .Str(content.clone())))
+    bp.push(("dry_run".clone(), .Bool(p.bool_of("dry-run"))))
+    bp.push(("include_jobs".clone(), .Bool(p.bool_of("include-jobs"))))
+    let ref = p.value("ref", "")
+    if ref != "" { bp.push(("ref".clone(), .Str(ref))) }
+    let body = pairs_json(bp)
+    let reply = try { api_call(t, "POST", "/projects/$pid/ci/lint", Body.Json { data: body }, [])? } catch {
+        NetErr { message } => {
+            r.fail(message)
+            return
+        },
+    }
+    if !status_ok(reply) {
+        r.fail(reply_error(reply))
+        return
+    }
+    let .Some(j) = reply_json(reply) else {
+        r.fail("invalid JSON response")
+        return
+    }
+    if j_bool(j, "valid") {
+        r.writeln("✓ CI/CD YAML is valid!")
+        return
+    }
+    r.writeln("$path is invalid.")
+    let idx: u64 = 1
+    for e in j_arr(j, "errors") {
+        let msg = match e {
+            .Str(s) => s,
+            _ => "".clone(),
+        }
+        r.writeln("$idx $msg")
+        idx += 1
+    }
+    r.code = 1
+}
+
+const CI_CONFIG_HELP: str = "USAGE\n  glab ci config <command> [command] [--flags]\n\nCOMMANDS\n  compile [<path>] [--flags]  View the merged CI/CD configuration.\n\nFLAGS\n  -h --help  Show help for this command.\n  -R --repo  Select another repository.\n"
+
+const CI_CONFIG_COMPILE_HELP: str = "USAGE\n  glab ci config compile [<path>] [--flags]\n\nFLAGS\n  -h --help  Show help for this command.\n  --job      Job name to extract script for.\n"
+
+fn ci_cmd_config_compile(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("job", 0))
+    specs.push(val("repo", 'R'))
+    let p = match ci_parse(words, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(CI_CONFIG_COMPILE_HELP)
+        return
+    }
+    let job_name = p.value("job", "")
+    if p.has("job") && job_name == "" {
+        r.fail("--job cannot be empty")
+        return
+    }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let path = if p.rest.len() == 1 { p.rest[0].clone() } else { ".gitlab-ci.yml".clone() }
+    let content = try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => {
+            r.fail("reading CI/CD configuration at $path: no such file or directory")
+            return
+        },
+        std.Malformed { .. } => {
+            r.fail("reading CI/CD configuration at $path: invalid UTF-8")
+            return
+        },
+    }
+    let .Some((t, proj, _full)) = ci_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let .Some(pid) = ci_project_id(t, proj, mut r) else { return }
+    let bp: Vec<(str, J)> = []
+    bp.push(("content".clone(), .Str(content.clone())))
+    bp.push(("include_jobs".clone(), .Bool(job_name != "")))
+    let body = pairs_json(bp)
+    let reply = try { api_call(t, "POST", "/projects/$pid/ci/lint", Body.Json { data: body }, [])? } catch {
+        NetErr { message } => {
+            r.fail(message)
+            return
+        },
+    }
+    if !status_ok(reply) {
+        r.fail(reply_error(reply))
+        return
+    }
+    let .Some(j) = reply_json(reply) else {
+        r.fail("invalid JSON response")
+        return
+    }
+    if !j_bool(j, "valid") {
+        let errs = ""
+        for e in j_arr(j, "errors") {
+            let s = match e {
+                .Str(x) => x,
+                _ => "".clone(),
+            }
+            if errs != "" { errs = "$errs, " }
+            errs = "$errs$s"
+        }
+        r.fail("could not compile $path: $errs")
+        return
+    }
+    if job_name == "" {
+        r.write(ci_j_text(j, "merged_yaml"))
+        return
+    }
+    let found = false
+    let found_j: J = .Null
+    let avail = ""
+    for jb in j_arr(j, "jobs") {
+        let nm = ci_j_text(jb, "name")
+        if nm == job_name {
+            found = true
+            found_j = jb.clone()
+        }
+        if avail != "" { avail = "$avail, " }
+        avail = "$avail$nm"
+    }
+    if !found {
+        r.fail("job \"$job_name\" not found in CI/CD configuration. Available jobs: $avail")
+        return
+    }
+    let before: Vec<J> = j_arr(found_j, "before_script")
+    let script: Vec<J> = j_arr(found_j, "script")
+    let after: Vec<J> = j_arr(found_j, "after_script")
+    let has_main = before.len() + script.len() > 0
+    let has_after = after.len() > 0
+    if !has_main && !has_after {
+        r.fail("job \"$job_name\" has no script to print (is it a trigger job?)")
+        return
+    }
+    for ln in before {
+        if ln is .Str(s) { r.writeln(s) }
+    }
+    for ln in script {
+        if ln is .Str(s) { r.writeln(s) }
+    }
+    if has_after {
+        if has_main { r.writeln("") }
+        r.writeln("# after_script")
+        for ln in after {
+            if ln is .Str(s) { r.writeln(s) }
+        }
+    }
+}
+
+fn ci_cmd_config(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    if words.len() == 0 {
+        r.write(CI_CONFIG_HELP)
+        return
+    }
+    let sub = words[0].clone()
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        r.write(CI_CONFIG_HELP)
+        return
+    }
+    if sub == "compile" {
+        let rest: Vec<str> = []
+        for i in 1..words.len() { rest.push(words[i].clone()) }
+        ci_cmd_config_compile(rest, cfg, mut r)
+        return
+    }
+    r.write(CI_CONFIG_HELP)
+}
+
+// ---------- view ----------
+
+const CI_VIEW_HELP: str = "USAGE\n  glab ci view [<branch | tag>] [flags]\n\nFLAGS\n  -b --branch       Check pipeline status for a branch or tag. Defaults to the current branch.\n  -F --output       Format output. Options: text, json. (text)\n  -h --help         Show help for this command.\n  --jq              Filter JSON output with a jq expression.\n  --mr              Check the merge request pipeline for the branch.\n  -p --pipelineid   Check pipeline status for a specific pipeline ID.\n  -R --repo         Select another repository.\n  --wait            Wait for the pipeline to finish.\n  -w --web          Open pipeline in a browser.\n"
+
+fn ci_cmd_view(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("branch", 'b'))
+    specs.push(sw("web", 'w'))
+    specs.push(val("pipelineid", 'p'))
+    specs.push(val("pipeline-id", 0))
+    specs.push(sw("mr", 0))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(sw("wait", 0))
+    specs.push(val("repo", 'R'))
+    let p = match ci_parse(words, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(CI_VIEW_HELP)
+        return
+    }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    if !std.sys.Stdio.is_tty(1) {
+        r.fail("ci view requires an interactive terminal (TTY).\nFor non-interactive use, try:\n  - 'glab ci status' to check pipeline status\n  - 'glab ci get' to view pipeline details\n  - 'glab ci trace' to view job logs.")
+        return
+    }
+    let out = p.value("output", "text")
+    let jq = p.value("jq", "")
+    if p.has("jq") && out != "json" {
+        r.fail("using --jq requires --output=json (got \"$out\")")
+        return
+    }
+    let .Some((t, proj, _full)) = ci_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let pid: u64 = 0
+    let pid_val = if p.has("pipelineid") { p.value("pipelineid", "0") } else { p.value("pipeline-id", "0") }
+    if pid_val != "" {
+        let pv = try { std.num.parse_i64(pid_val)? } catch { _ => { r.fail("invalid pipeline id"); return } }
+        if pv > 0 { pid = pv.to_u64() }
+    }
+    let pipeline_j: J = .Null
+    if pid != 0 {
+        let .Some(pj) = ci_fetch_pipeline_id(t, proj, pid, "can't get pipeline #$pid info", true, mut r) else { return }
+        pipeline_j = pj
+    } else {
+        let branch = p.value("branch", "")
+        if branch == "" && p.rest.len() == 1 { branch = p.rest[0].clone() }
+        if branch == "" { branch = ci_branch_value(t, proj, "").clone() }
+        if p.bool_of("mr") {
+            let mrs_path = ci_with_query("$proj/merge_requests", [("per_page".clone(), "30".clone()), ("source_branch".clone(), branch.clone()), ("state".clone(), "opened".clone())])
+            let .Some(mr_reply) = ci_get(t, mrs_path, mut r) else { return }
+            let .Some(mj) = reply_json(mr_reply) else {
+                r.fail("invalid JSON response")
+                return
+            }
+            let mrs: Vec<J> = match mj {
+                .Arr(xs) => xs.clone(),
+                _ => [],
+            }
+            if mrs.len() == 0 {
+                r.fail("no open merge request available for \"$branch\"")
+                return
+            }
+            if mrs.len() > 1 {
+                r.fail("merge request ID number required for branch $branch")
+                return
+            }
+            let iid = j_u64(mrs[0], "iid")
+            let .Some(full_mr) = ci_get(t, "$proj/merge_requests/$iid", mut r) else { return }
+            let .Some(mrj) = reply_json(full_mr) else {
+                r.fail("invalid JSON response")
+                return
+            }
+            let head = j_get(mrj, "head_pipeline")
+            let hid = j_u64(head, "id")
+            if hid == 0 || j_get(mrj, "head_pipeline") is .Null {
+                r.fail("no pipeline found for merge request !$iid")
+                return
+            }
+            let hp = j_u64(head, "project_id")
+            let ppath = if hp != 0 { "/projects/$hp/pipelines/$hid" } else { "$proj/pipelines/$hid" }
+            let preply = try { api_call(t, "GET", ppath, Body.None, [])? } catch {
+                NetErr { message } => {
+                    r.fail(message)
+                    return
+                },
+            }
+            if !status_ok(preply) {
+                r.fail("failed to get pipeline $hid for merge request !$iid: ${reply_error(preply)}")
+                return
+            }
+            let .Some(pj) = reply_json(preply) else {
+                r.fail("invalid JSON response")
+                return
+            }
+            pipeline_j = pj
+            pid = hid
+        } else {
+            let .Some(pj) = ci_pipeline_for_branch(t, proj, branch, mut r) else { return }
+            pipeline_j = pj
+            pid = j_u64(pipeline_j, "id")
+        }
+    }
+    let web_url = ci_j_text(pipeline_j, "web_url")
+    if p.bool_of("web") {
+        r.writeln(web_url)
+        return
+    }
+    let jobs_reply = ci_get(t, ci_with_query("$proj/pipelines/$pid/jobs", [("per_page".clone(), "100".clone())]), mut r)
+    let .Some(jr) = jobs_reply else { return }
+    let jobs_j: J = match reply_json(jr) {
+        .Some(v) => v,
+        .None => .Arr([]),
+    }
+    let bridges_j: J = .Arr([])
+    let bridges_opt: Option<Reply> = try {
+        .Some(api_call(t, "GET", "$proj/pipelines/$pid/bridges?per_page=100", Body.None, [])?)
+    } catch {
+        NetErr { .. } => .None,
+    }
+    if bridges_opt is .Some(brr) {
+        if status_ok(brr) {
+            match reply_json(brr) {
+                .Some(bj) => {
+                    match bj {
+                        .Arr(xs) => bridges_j = .Arr(xs.clone()),
+                        _ => (),
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    if out == "json" {
+        let op: Vec<Pair> = []
+        op.push(Pair { key: "bridges".clone(), val: bridges_j })
+        op.push(Pair { key: "jobs".clone(), val: jobs_j })
+        op.push(Pair { key: "pipeline".clone(), val: pipeline_j })
+        ci_emit_j(.Obj(op), jq, mut r)
+        return
+    }
+    r.writeln("# Pipeline:")
+    r.writeln("id:\t${ci_j_num_text(pipeline_j, "id")}")
+    r.writeln("status:\t${ci_j_text(pipeline_j, "status")}")
+    r.writeln("source:\t${ci_j_text(pipeline_j, "source")}")
+    r.writeln("ref:\t${ci_j_text(pipeline_j, "ref")}")
+    r.writeln("sha:\t${ci_j_text(pipeline_j, "sha")}")
+    r.writeln("web_url:\t$web_url")
+    r.writeln("")
+    r.writeln("# Jobs:")
+    r.writeln("ID\tName\tStage\tStatus\tDuration")
+    let jobs: Vec<J> = match jobs_j {
+        .Arr(xs) => xs.clone(),
+        _ => [],
+    }
+    for job in jobs {
+        r.writeln("${ci_j_num_text(job, "id")}\t${ci_j_text(job, "name")}\t${ci_j_text(job, "stage")}\t${ci_j_text(job, "status")}\t${ci_j_duration(job, "duration")}")
+    }
+    r.writeln("")
+    let bridges: Vec<J> = match bridges_j {
+        .Arr(xs) => xs.clone(),
+        _ => [],
+    }
+    if bridges.len() > 0 {
+        r.writeln("# Bridges:")
+        r.writeln("ID\tName\tStage\tStatus\tDownstream pipeline")
+        for br in bridges {
+            let dn = j_get(br, "downstream_pipeline")
+            let did = if j_get(br, "downstream_pipeline") is .Null { "" } else { ci_j_num_text(dn, "id") }
+            r.writeln("${ci_j_num_text(br, "id")}\t${ci_j_text(br, "name")}\t${ci_j_text(br, "stage")}\t${ci_j_text(br, "status")}\t$did")
+        }
+        r.writeln("")
+    }
+}
+
+// ---------- artifact download ----------
+
+fn ci_zip_u16(d: [u8], at: u64) -> u64 {
+    std.bytes.load_u16_le(d, at).to_u64()
+}
+
+fn ci_zip_u32(d: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(d, at).to_u64()
+}
+
+fn ci_abs_path(p: str, cwd: str) -> str {
+    let raw = if p.starts_with("/") { p.clone() } else { "$cwd/$p" }
+    let parts: Vec<str> = []
+    for seg in raw.split("/") {
+        let s = seg.clone()
+        if s == "" || s == "." { continue }
+        if s == ".." {
+            if parts.len() > 0 { let _ = parts.pop() ?? "" }
+            continue
+        }
+        parts.push(s)
+    }
+    "/${std.text.join(parts, "/")}"
+}
+
+fn ci_rel_path(dest: str, cwd: str) -> str {
+    let prefix = if cwd.ends_with("/") { cwd.clone() } else { "$cwd/" }
+    if dest.starts_with(prefix.clone()) {
+        dest[prefix.len()..dest.len()].clone()
+    } else {
+        dest.clone()
+    }
+}
+
+fn ci_zip_clean_name(name: str) -> Option<str> {
+    let n = name.clone()
+    if n.starts_with("/") || n.starts_with("\\") { return .None }
+    let parts: Vec<str> = []
+    for seg in n.split("/") {
+        let s = seg.clone()
+        if s == "" || s == "." { continue }
+        if s == ".." { return .None }
+        parts.push(s)
+    }
+    .Some(std.text.join(parts, "/"))
+}
+
+fn ci_parent_dir(path: str) -> str {
+    let slash = path.rfind("/") ?? path.len()
+    if slash >= path.len() { return "".clone() }
+    path[0..slash].clone()
+}
+
+fn ci_zip_extract(zip: [u8], base_abs: str, cwd: str, list_paths: bool, mut r: CmdResult) -> bool needs { std.sys.Fs } {
+    let d = zip
+    if d.len() < 22 {
+        r.fail("zip: not a valid zip file")
+        return false
+    }
+    let i: u64 = d.len() - 22
+    let limit: u64 = if d.len() > 65557 { d.len() - 65557 } else { 0 }
+    let eocd: u64 = 0
+    let found = false
+    let scanning = true
+    while scanning {
+        if ci_zip_u32(d, i) == 0x06054b50 {
+            eocd = i
+            found = true
+            scanning = false
+        } else if i <= limit {
+            scanning = false
+        } else {
+            i -= 1
+        }
+    }
+    if !found {
+        r.fail("zip: not a valid zip file")
+        return false
+    }
+    if eocd + 22 > d.len() {
+        r.fail("zip: not a valid zip file")
+        return false
+    }
+    let count = ci_zip_u16(d, eocd + 10)
+    let cd_off = ci_zip_u32(d, eocd + 16)
+    let pos: u64 = cd_off
+    for _ in 0..count {
+        if pos + 46 > d.len() || ci_zip_u32(d, pos) != 0x02014b50 {
+            r.fail("zip: not a valid zip file")
+            return false
+        }
+        let method = ci_zip_u16(d, pos + 10)
+        let comp = ci_zip_u32(d, pos + 20)
+        let uncomp = ci_zip_u32(d, pos + 24)
+        let nlen = ci_zip_u16(d, pos + 28)
+        let xlen = ci_zip_u16(d, pos + 30)
+        let clen = ci_zip_u16(d, pos + 32)
+        let loff = ci_zip_u32(d, pos + 42)
+        let name_start = pos + 46
+        if name_start + nlen + xlen + clen > d.len() {
+            r.fail("zip: not a valid zip file")
+            return false
+        }
+        let name = std.text.from_utf8_lossy(d[name_start..name_start + nlen])
+        let is_dir = name.ends_with("/")
+        let cleaned = match ci_zip_clean_name(name.clone()) {
+            .Some(v) => v,
+            .None => {
+                r.fail("invalid file path name")
+                return false
+            },
+        }
+        if loff + 30 > d.len() || ci_zip_u32(d, loff) != 0x04034b50 {
+            r.fail("zip: not a valid zip file")
+            return false
+        }
+        let lnlen = ci_zip_u16(d, loff + 26)
+        let lxlen = ci_zip_u16(d, loff + 28)
+        let data_start = loff + 30 + lnlen + lxlen
+        if data_start + comp > d.len() {
+            r.fail("zip: not a valid zip file")
+            return false
+        }
+        let dest_abs = if cleaned == "" { base_abs.clone() } else { "$base_abs/$cleaned" }
+        if is_dir {
+            try { std.sys.Fs.make_dir_all(dest_abs.clone())? } catch {
+                std.sys.IoError { .. } => {
+                    r.fail("could not create directory: $dest_abs")
+                    return false
+                },
+            }
+        } else {
+            let dir = ci_parent_dir(dest_abs.clone())
+            if dir != "" {
+                try { std.sys.Fs.make_dir_all(dir.clone())? } catch {
+                    std.sys.IoError { .. } => {
+                        r.fail("could not create directory: $dir")
+                        return false
+                    },
+                }
+            }
+            let data: Vec<u8> = if method == 0 {
+                let buf = std.bytes.Bytes.new()
+                buf.push_bytes(d[data_start..data_start + comp])
+                buf.into_vec()
+            } else if method == 8 {
+                let cap = if uncomp > 0 { uncomp } else { std.compress.deflate.DEFAULT_MAX_OUT }
+                try { std.compress.deflate.inflate_raw(d[data_start..data_start + comp], cap)? } catch {
+                    _ => {
+                        r.fail("zip: invalid deflate stream")
+                        return false
+                    },
+                }
+            } else {
+                r.fail("zip: unsupported compression method $method")
+                return false
+            }
+            try { std.sys.Fs.write(dest_abs.clone(), data)? } catch {
+                std.sys.IoError { .. } => {
+                    r.fail("could not write file: $dest_abs")
+                    return false
+                },
+            }
+            if list_paths {
+                r.writeln(ci_rel_path(dest_abs.clone(), cwd.clone()))
+            }
+        }
+        pos = name_start + nlen + xlen + clen
+    }
+    true
+}
+
+const CI_ARTIFACT_HELP: str = "USAGE\n  glab ci artifact <refName> <jobName> [flags]\n\nFLAGS\n  -h --help  Show help for this command.\n  -p --path  Path to download the artifact files. (./)\n  -R --repo  Select another repository.\n"
+
+const JOB_ARTIFACT_HELP: str = "USAGE\n  glab job artifact <refName> <jobName> [flags]\n\nFLAGS\n  -h --help        Show help for this command.\n  -l --list-paths  Print the paths of downloaded artifacts.\n  -p --path        Path to download the artifact files. (./)\n  -R --repo        Select another repository.\n"
+
+fn ci_download_artifacts(words: [str], cfg: Config, is_job: bool, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("path", 'p'))
+    if is_job { specs.push(sw("list-paths", 'l')) }
+    specs.push(val("repo", 'R'))
+    let p = match ci_parse(words, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        if is_job { r.write(JOB_ARTIFACT_HELP) } else { r.write(CI_ARTIFACT_HELP) }
+        return
+    }
+    if p.rest.len() != 2 {
+        r.fail("accepts 2 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let ref_name = p.rest[0].clone()
+    let job_name = p.rest[1].clone()
+    let .Some((t, proj, _full)) = ci_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let path = ci_with_query("$proj/jobs/artifacts/${ci_pct_encode(ref_name)}/download", [("job".clone(), job_name)])
+    let reply = try { api_call(t, "GET", path, Body.None, [])? } catch {
+        NetErr { message } => {
+            r.fail(message)
+            return
+        },
+    }
+    if !status_ok(reply) {
+        r.fail(reply_error(reply))
+        return
+    }
+    let cwd = env_text("PWD")
+    if cwd == "" { cwd = ".".clone() }
+    let want_path = p.value("path", "./")
+    let base_abs = ci_abs_path(want_path.clone(), cwd.clone())
+    let _ok = ci_zip_extract(reply.body.view_of(), base_abs, cwd, is_job && p.bool_of("list-paths"), mut r)
+}
+
+// ---------- job commands ----------
+
+const JOB_LIST_HELP: str = "USAGE\n  glab job list [flags]\n\nFLAGS\n  -b --branch     Filter jobs by branch.\n  -F --output     Format output. Options: text, json. (text)\n  -h --help       Show help for this command.\n  --jq            Filter JSON output with a jq expression.\n  -p --page       Page number.\n  -P --per-page   Number of items to list per page.\n  -R --repo       Select another repository.\n  -s --scope      Filter jobs by scope.\n"
+
+const JOB_VIEW_HELP: str = "USAGE\n  glab job view <id> [flags]\n\nFLAGS\n  -F --output  Format output. Options: text, json. (text)\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  -R --repo    Select another repository.\n"
+
+const JOB_ACTION_HELP: str = "USAGE\n  glab job <command> <id> [<id>...] [flags]\n\nFLAGS\n  -h --help  Show help for this command.\n  -R --repo  Select another repository.\n"
+
+fn ci_cmd_job_list(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(val("repo", 'R'))
+    specs.push(val("branch", 'b'))
+    specs.push(val("scope", 's'))
+    specs.push(val("page", 'p'))
+    specs.push(val("per-page", 'P'))
+    let p = match ci_parse(words, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(JOB_LIST_HELP)
+        return
+    }
+    let .Some((out, jq)) = ci_out_check(p, mut r) else { return }
+    if p.rest.len() != 0 {
+        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let .Some((t, proj, full)) = ci_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let q: Vec<(str, str)> = []
+    for sc in p.sliced("scope") { q.push(("scope[]".clone(), sc.clone())) }
+    if p.has("page") {
+        let pg = p.u64_of("page", 0)
+        if pg > 0 { q.push(("page".clone(), "$pg")) }
+    }
+    if p.has("per-page") {
+        let pp = p.u64_of("per-page", 0)
+        if pp > 0 { q.push(("per_page".clone(), "$pp")) }
+    }
+    let branch = p.value("branch", "")
+    let path = ""
+    if branch != "" {
+        let .Some(pj) = ci_pipeline_for_branch(t, proj.clone(), branch, mut r) else { return }
+        let pid = j_u64(pj, "id")
+        path = ci_with_query("$proj/pipelines/$pid/jobs", q)
+    } else {
+        path = ci_with_query("$proj/jobs", q)
+    }
+    let .Some(reply) = ci_get(t, path, mut r) else { return }
+    if out == "json" {
+        ci_emit_reply(reply, jq, mut r)
+        return
+    }
+    let .Some(j) = reply_json(reply) else {
+        r.fail("invalid JSON response")
+        return
+    }
+    let items: Vec<J> = match j {
+        .Arr(xs) => xs.clone(),
+        _ => [],
+    }
+    r.writeln("Showing ${items.len()} jobs on $full.")
+    r.writeln("")
+    r.writeln("ID\tName\tStage\tStatus\tRef")
+    for item in items {
+        r.writeln("${ci_j_num_text(item, "id")}\t${ci_j_text(item, "name")}\t${ci_j_text(item, "stage")}\t${ci_j_text(item, "status")}\t${ci_j_text(item, "ref")}")
+    }
+    r.writeln("")
+}
+
+fn ci_fmt_maybe_time(v: J, key: str) -> str {
+    if j_get(v, key) is .Null { return "<nil>" }
+    let raw = ci_j_text(v, key)
+    if raw == "" { return "<nil>" }
+    ci_fmt_time_glab(raw)
+}
+
+fn ci_cmd_job_view(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(val("repo", 'R'))
+    let p = match ci_parse(words, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(JOB_VIEW_HELP)
+        return
+    }
+    let .Some((out, jq)) = ci_out_check(p, mut r) else { return }
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let id_txt = p.rest[0].clone()
+    let .Some(job_id) = parse_u64(id_txt.clone()) else {
+        r.fail("invalid job ID: $id_txt")
+        return
+    }
+    let .Some((t, proj, _full)) = ci_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let .Some(reply) = ci_get(t, "$proj/jobs/$job_id", mut r) else { return }
+    if out == "json" {
+        ci_emit_reply(reply, jq, mut r)
+        return
+    }
+    let .Some(j) = reply_json(reply) else {
+        r.fail("invalid JSON response")
+        return
+    }
+    r.writeln("# Job:")
+    r.writeln("id:\t${ci_j_num_text(j, "id")}")
+    r.writeln("name:\t${ci_j_text(j, "name")}")
+    r.writeln("stage:\t${ci_j_text(j, "stage")}")
+    r.writeln("status:\t${ci_j_text(j, "status")}")
+    r.writeln("ref:\t${ci_j_text(j, "ref")}")
+    r.writeln("created:\t${ci_fmt_maybe_time(j, "created_at")}")
+    r.writeln("started:\t${ci_fmt_maybe_time(j, "started_at")}")
+    r.writeln("finished:\t${ci_fmt_maybe_time(j, "finished_at")}")
+    r.writeln("duration:\t${ci_j_duration(j, "duration")}")
+    r.writeln("web_url:\t${ci_j_text(j, "web_url")}")
+    r.writeln("")
+}
+
+fn ci_cmd_job_action(words: [str], cfg: Config, action: str, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("repo", 'R'))
+    let p = match ci_parse(words, specs, mut r) { .Some(x) => x, .None => return }
+    if p.help() {
+        r.write(JOB_ACTION_HELP)
+        return
+    }
+    if p.rest.len() == 0 {
+        r.fail("you must pass a job ID")
+        return
+    }
+    let .Some(ids) = ci_parse_ids(p.rest.clone(), "job", mut r) else { return }
+    let .Some((t, proj, _full)) = ci_proj(cfg, p.value("repo", ""), mut r) else { return }
+    for id in ids {
+        let body = if action == "play" {
+            Body.Json { data: "{}".clone() }
+        } else {
+            Body.None
+        }
+        let reply = try { api_call(t, "POST", "$proj/jobs/$id/$action", body, [])? } catch {
+            NetErr { message } => {
+                r.fail(message)
+                return
+            },
+        }
+        if !status_ok(reply) {
+            r.fail(reply_error(reply))
+            return
+        }
+        let .Some(j) = reply_json(reply) else {
+            r.fail("invalid JSON response")
+            return
+        }
+        let jid = ci_j_num_text(j, "id")
+        let st = ci_j_text(j, "status")
+        let rf = ci_j_text(j, "ref")
+        let url = ci_j_text(j, "web_url")
+        if action == "retry" {
+            r.writeln("Retried job (ID: $jid), status: $st, ref: $rf, weburl: $url")
+        } else if action == "play" {
+            r.writeln("Triggered job (ID: $jid), status: $st, ref: $rf, weburl: $url")
+        } else {
+            r.writeln("Erased job (ID: $jid), status: $st, ref: $rf, weburl: $url")
+        }
+    }
+}
+
+// ---------- temporary router ----------
+
+const CI_HELP: str = "USAGE\n  glab ci <command> [flags]\n\nCOMMANDS\n  artifact     Download all artifacts from the last pipeline.\n  cancel       Cancel a running pipeline or job.\n  config       View and inspect GitLab CI/CD configuration.\n  delete       Delete CI/CD pipelines.\n  get          Get the details of a CI/CD pipeline.\n  lint         Check if your .gitlab-ci.yml file is valid.\n  list         List CI/CD pipelines.\n  retry        Retry a CI/CD job.\n  run          Create a new CI/CD pipeline.\n  run-trig     Run a CI/CD pipeline trigger.\n  status       View CI/CD pipeline status.\n  trace        Trace a CI/CD job log in real time.\n  trigger      Trigger a manual CI/CD job.\n  view         View, run, retry, and cancel CI/CD pipeline jobs.\n\nFLAGS\n  -h --help    Show help for this command.\n  -R --repo    Select another repository.\n"
+
+const JOB_HELP: str = "USAGE\n  glab job <command> [flags]\n\nCOMMANDS\n  artifact     Download all artifacts from the most recent pipeline.\n  cancel       Cancel CI/CD jobs.\n  erase        Erase a job.\n  list         List CI/CD jobs.\n  play         Play a manual CI/CD job.\n  retry        Retry a CI/CD job.\n  trace        Trace a CI/CD job log.\n  view         View a CI/CD job.\n\nFLAGS\n  -h --help    Show help for this command.\n  -R --repo    Select another repository.\n"
+
+pub fn run_ci(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 {
+        r.write(CI_HELP)
+        return r.clone()
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    if sub == "list" || sub == "ls" {
+        ci_cmd_list(args, cfg, mut r)
+    } else if sub == "get" || sub == "stats" {
+        ci_cmd_get(args, cfg, mut r)
+    } else if sub == "status" {
+        ci_cmd_status(args, cfg, mut r)
+    } else if sub == "trace" || sub == "log" {
+        ci_cmd_trace(args, cfg, mut r)
+    } else if sub == "retry" {
+        ci_cmd_retry(args, cfg, mut r)
+    } else if sub == "trigger" {
+        ci_cmd_trigger(args, cfg, mut r)
+    } else if sub == "cancel" {
+        ci_cmd_cancel(args, cfg, mut r)
+    } else if sub == "delete" {
+        ci_cmd_delete(args, cfg, mut r)
+    } else if sub == "run" || sub == "create" {
+        ci_cmd_run(args, cfg, mut r)
+    } else if sub == "run-trig" {
+        ci_cmd_run_trig(args, cfg, mut r)
+    } else if sub == "lint" {
+        ci_cmd_lint(args, cfg, mut r)
+    } else if sub == "config" {
+        ci_cmd_config(args, cfg, mut r)
+    } else if sub == "view" {
+        ci_cmd_view(args, cfg, mut r)
+    } else if sub == "artifact" || sub == "push" {
+        r.errln("Command \"artifact\" is deprecated, use 'glab job artifact' instead.")
+        ci_download_artifacts(args, cfg, false, mut r)
+    } else {
+        r.write(CI_HELP)
+    }
+    r.clone()
+}
+
+pub fn run_job(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 {
+        r.write(JOB_HELP)
+        return r.clone()
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    if sub == "artifact" || sub == "push" {
+        ci_download_artifacts(args, cfg, true, mut r)
+    } else if sub == "list" || sub == "ls" {
+        ci_cmd_job_list(args, cfg, mut r)
+    } else if sub == "view" || sub == "get" {
+        ci_cmd_job_view(args, cfg, mut r)
+    } else if sub == "trace" || sub == "log" {
+        ci_cmd_trace(args, cfg, mut r)
+    } else if sub == "retry" {
+        ci_cmd_job_action(args, cfg, "retry", mut r)
+    } else if sub == "play" {
+        ci_cmd_job_action(args, cfg, "play", mut r)
+    } else if sub == "erase" {
+        ci_cmd_job_action(args, cfg, "erase", mut r)
+    } else if sub == "cancel" {
+        ci_cmd_cancel_job(args, cfg, mut r)
+    } else {
+        r.write(JOB_HELP)
+    }
+    r.clone()
+}

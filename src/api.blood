@@ -1,0 +1,1393 @@
+﻿/// `glab api`: raw GitLab REST and GraphQL requests.
+namespace blab
+
+struct api_Err { message: str }
+
+struct api_FParam {
+    key: str
+    val: J
+    is_list: bool = false
+    items: Vec<J> = []
+}
+
+struct api_Placeholder { name: str, value: str }
+
+struct api_JsonRead { ok: bool = false, at: u64 = 0, val: J = .Null }
+
+struct api_ParseRes { bad: bool = false, bad_msg: str = "", server: str = "" }
+
+struct api_Proc { failed: bool = false }
+
+fn api_bracket_problem() -> str {
+    "a field name containing a bracket is not supported in a JSON request body; pass the value as JSON"
+}
+
+fn api_q(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    write_text(s, .Plain, mut b)
+    b.to_str() ?? ""
+}
+
+fn api_join(xs: [str], sep: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..xs.len() {
+        if i > 0 { out.push_str(sep) }
+        out.push_str(xs[i])
+    }
+    out.to_str() ?? ""
+}
+
+fn api_hex_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+}
+
+fn api_path_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let d: [u8] = s
+    for c in d {
+        let keep = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' || c == '$' || c == '&' || c == '+' || c == ':' || c == '=' || c == '@'
+        if keep {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(api_hex_digit(c >> 4))
+            out.push_byte(api_hex_digit(c & 15))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn api_query_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let d: [u8] = s
+    for c in d {
+        let keep = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+        if keep {
+            out.push_byte(c)
+        } else if c == ' ' {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(api_hex_digit(c >> 4))
+            out.push_byte(api_hex_digit(c & 15))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn api_num_text(x: f64) -> str {
+    let b = std.bytes.Bytes.new()
+    write_float(x, mut b)
+    b.to_str() ?? ""
+}
+
+fn api_parse_json_read(d: [u8], sorted: bool) -> api_JsonRead {
+    let v = try { parse_json(d, sorted)? } catch { BadJson { at } => return api_JsonRead { ok: false, at: at, val: .Null } }
+    api_JsonRead { ok: true, at: 0, val: v }
+}
+
+fn api_read_stdin() -> Vec<u8> needs { std.sys.Stdio } fails { api_Err } {
+    let b = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch { e => fail api_Err { message: "$e" } }
+    b.into_vec()
+}
+
+fn api_read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { api_Err } {
+    try { std.sys.Fs.read_os(std.path.OsPath.from_str(path))? } catch { e => fail api_Err { message: "$e" } }
+}
+
+fn api_read_path(path: str) -> Vec<u8> needs { std.sys.Stdio, std.sys.Fs } fails { api_Err } {
+    if path == "-" { return api_read_stdin()? }
+    api_read_file(path)?
+}
+
+fn api_basename(path: str) -> str {
+    let d: [u8] = path
+    let from: u64 = 0
+    for i in 0..d.len() {
+        if d[i] == '/' || d[i] == '\\' { from = i + 1 }
+    }
+    if from >= d.len() { return path.clone() }
+    path[from..d.len()].clone()
+}
+
+fn api_escape_quotes(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let d: [u8] = s
+    for c in d {
+        if c == '\\' {
+            out.push_byte('\\')
+            out.push_byte('\\')
+        } else if c == '"' {
+            out.push_byte('\\')
+            out.push_byte('"')
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn api_json_shape(segments: [str]) -> str {
+    if segments.len() == 0 { return "\"...\"" }
+    let head = segments[0].clone()
+    let rest: Vec<str> = []
+    for i in 1..segments.len() { rest.push(segments[i].clone()) }
+    if head.len() == 0 {
+        if rest.len() == 0 { return "[...]" }
+        return "[${api_json_shape(rest)}]"
+    }
+    "{${api_q(head)}:${api_json_shape(rest)}}"
+}
+
+fn api_bracket_error(key: str) -> str {
+    let d: [u8] = key
+    let open: u64 = 0
+    while open < d.len() && d[open] != '[' && d[open] != ']' { open += 1 }
+    if open > 0 && open < d.len() && d[open] == '[' {
+        let root = key[0..open].clone()
+        let segs: Vec<str> = []
+        let at = open
+        let ok = true
+        while at < d.len() && ok {
+            if d[at] != '[' {
+                ok = false
+                break
+            }
+            let j = at + 1
+            let closed = false
+            while j < d.len() && d[j] != ']' && d[j] != '[' { j += 1 }
+            if j < d.len() && d[j] == ']' {
+                segs.push(key[at + 1..j].clone())
+                at = j + 1
+            } else {
+                ok = false
+            }
+        }
+        if ok && segs.len() > 0 && at == d.len() {
+            let shape = api_json_shape(segs)
+            return "field name ${api_q(key)}: ${api_bracket_problem()}, for example -F '${root}=${shape}', or use --input"
+        }
+    }
+    "field name ${api_q(key)}: ${api_bracket_problem()} with -F, or use --input"
+}
+
+fn api_builtin_names() -> Vec<str> {
+    let names: Vec<str> = []
+    names.push("group/:namespace/:repo".clone())
+    names.push("namespace/:repo".clone())
+    names.push("fullpath".clone())
+    names.push("id".clone())
+    names.push("user".clone())
+    names.push("username".clone())
+    names.push("group".clone())
+    names.push("namespace".clone())
+    names.push("repo".clone())
+    names.push("branch".clone())
+    names
+}
+
+fn api_placeholder_names(customs: [api_Placeholder]) -> Vec<str> {
+    let names = api_builtin_names()
+    for c in customs { names.push(c.name.clone()) }
+    // Stable insertion in descending length order (longer placeholder names first).
+    let sorted: Vec<str> = []
+    for n in names {
+        let nlen = n.len()
+        let pos = sorted.len()
+        let found = false
+        for i in 0..sorted.len() {
+            if !found && sorted[i].len() < nlen {
+                pos = i
+                found = true
+            }
+        }
+        sorted.push(n.clone())
+        let k = sorted.len() - 1
+        while k > pos {
+            sorted.swap(k - 1, k)
+            k -= 1
+        }
+    }
+    sorted
+}
+
+fn api_valid_placeholder_name(name: str) -> bool {
+    let d: [u8] = name
+    if d.len() == 0 { return false }
+    let c0 = d[0]
+    if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z')) { return false }
+    if d.len() == 1 { return true }
+    let last = d[d.len() - 1]
+    if !((last >= 'A' && last <= 'Z') || (last >= 'a' && last <= 'z') || (last >= '0' && last <= '9') || last == '_') { return false }
+    for i in 1..d.len() {
+        let c = d[i]
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+fn api_is_builtin_placeholder(name: str) -> bool {
+    for b in api_builtin_names() {
+        if b == name { return true }
+    }
+    false
+}
+
+fn api_parse_placeholders(specs: [str]) -> Vec<api_Placeholder> fails { api_Err } {
+    let out: Vec<api_Placeholder> = []
+    for spec in specs {
+        let eq = spec.find("=") ?? spec.len()
+        if eq >= spec.len() {
+            fail api_Err { message: "invalid --placeholder ${api_q(spec)}: expected <name>=<value>" }
+        }
+        let name = spec[0..eq].clone()
+        let value = spec[eq + 1..spec.len()].clone()
+        if !api_valid_placeholder_name(name) {
+            fail api_Err { message: "invalid --placeholder name ${api_q(name)}: must start with a letter, contain only letters, digits, '_', or '-', and not end with '-'" }
+        }
+        if api_is_builtin_placeholder(name) {
+            fail api_Err { message: "invalid --placeholder name ${api_q(name)}: conflicts with a built-in placeholder" }
+        }
+        for p in out {
+            if p.name == name {
+                fail api_Err { message: "invalid --placeholder name ${api_q(name)}: defined more than once" }
+            }
+        }
+        out.push(api_Placeholder { name, value })
+    }
+    out
+}
+
+fn api_word_byte(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+fn api_maybe_escape(s: str, escape_path: bool) -> str {
+    if escape_path { api_path_escape(s) } else { s.clone() }
+}
+
+fn api_build_url(t: Target, path: str, is_graphql: bool) -> str {
+    if path.contains("://") { return path.clone() }
+    if is_graphql { return t.api_base(true) }
+    let p = path.clone()
+    while p.starts_with("/") { p = p[1..p.len()].clone() }
+    "${t.api_base(false)}/$p"
+}
+
+fn api_send_simple(t: Target, method: str, url: str) -> Reply needs { http.Client } fails { api_Err } {
+    let reply = try { send(t, method.clone(), url.clone(), Body.None, [])? } catch { NetErr { message } => fail api_Err { message: message.clone() } }
+    if !status_ok(reply) {
+        fail api_Err { message: reply_error(reply) }
+    }
+    reply
+}
+
+fn api_reply_json_or_fail(reply: Reply) -> J fails { api_Err } {
+    let res = api_parse_json_read(reply.body.view_of(), false)
+    if !res.ok {
+        fail api_Err { message: "invalid JSON response at byte ${res.at}" }
+    }
+    res.val.clone()
+}
+
+fn api_require_repo(repo: Option<RepoRef>) -> RepoRef fails { api_Err } {
+    let .Some(r) = repo else {
+        fail api_Err { message: "not a git repository" }
+    }
+    r.clone()
+}
+
+fn api_placeholder_value(name: str, escape_path: bool, t: Target, repo: Option<RepoRef>, customs: [api_Placeholder]) -> str needs { http.Client, std.sys.Env, std.sys.Fs } fails { api_Err } {
+    for c in customs {
+        if c.name == name { return api_maybe_escape(c.value, escape_path) }
+    }
+    if name == "group/:namespace/:repo" || name == "fullpath" {
+        let r = api_require_repo(repo)?
+        return api_maybe_escape(r.full, escape_path)
+    }
+    if name == "namespace/:repo" {
+        let r = api_require_repo(repo)?
+        let combined = "${r.ns}/${r.name}"
+        return api_maybe_escape(combined, escape_path)
+    }
+    if name == "group" {
+        let r = api_require_repo(repo)?
+        return api_maybe_escape(r.group, escape_path)
+    }
+    if name == "namespace" {
+        let r = api_require_repo(repo)?
+        return api_maybe_escape(r.ns, escape_path)
+    }
+    if name == "repo" {
+        let r = api_require_repo(repo)?
+        return api_maybe_escape(r.name, escape_path)
+    }
+    if name == "branch" {
+        let b = current_branch()
+        return api_maybe_escape(b, escape_path)
+    }
+    if name == "id" {
+        let r = api_require_repo(repo)?
+        let path = "projects/${api_path_escape(r.full)}"
+        let url = api_build_url(t, path, false)
+        let reply = api_send_simple(t, "GET", url)?
+        let j = api_reply_json_or_fail(reply)?
+        let v = j_get(j, "id")
+        let text = match v {
+            .Int(n) => "$n",
+            .Num(x) => api_num_text(x),
+            .Str(s) => s,
+            _ => "0".clone(),
+        }
+        return api_maybe_escape(text, escape_path)
+    }
+    if name == "user" || name == "username" {
+        let url = api_build_url(t, "user", false)
+        let reply = api_send_simple(t, "GET", url)?
+        let j = api_reply_json_or_fail(reply)?
+        let v = j_get(j, "username")
+        let text = match v {
+            .Str(s) => s,
+            _ => "".clone(),
+        }
+        return api_maybe_escape(text, escape_path)
+    }
+    fail api_Err { message: "invalid placeholder: \":$name\"" }
+}
+
+fn api_fill_placeholders(s: str, escape_path: bool, t: Target, repo: Option<RepoRef>, customs: [api_Placeholder]) -> str needs { http.Client, std.sys.Env, std.sys.Fs } fails { api_Err } {
+    let names = api_placeholder_names(customs)
+    let out = std.bytes.Bytes.new()
+    let d: [u8] = s
+    let i: u64 = 0
+    while i < d.len() {
+        if d[i] == ':' {
+            let matched = false
+            for name in names {
+                let nlen = name.len()
+                let end = i + 1 + nlen
+                if end <= d.len() {
+                    let okpref = true
+                    let j: u64 = 0
+                    while j < nlen {
+                        if d[i + 1 + j] != name.byte(j) {
+                            okpref = false
+                            break
+                        }
+                        j += 1
+                    }
+                    if okpref && (end == d.len() || !api_word_byte(d[end])) {
+                        let val = api_placeholder_value(name, escape_path, t, repo, customs)?
+                        out.push_str(val)
+                        i = end
+                        matched = true
+                        break
+                    }
+                }
+            }
+            if matched { continue }
+        }
+        out.push_byte(d[i])
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+fn api_expand_json(v: J, escape: bool, t: Target, repo: Option<RepoRef>, customs: [api_Placeholder]) -> J needs { http.Client, std.sys.Env, std.sys.Fs } fails { api_Err } {
+    match v {
+        .Str(s) => .Str(api_fill_placeholders(s, escape, t, repo, customs)?),
+        .Arr(xs) => {
+            let out: Vec<J> = []
+            for x in xs { out.push(api_expand_json(x, escape, t, repo, customs)?) }
+            .Arr(out)
+        },
+        .Obj(ps) => {
+            let out: Vec<Pair> = []
+            let sources: Vec<(str, str)> = []
+            for p in ps {
+                let ek = api_fill_placeholders(p.key, false, t, repo, customs)?
+                let prior = ""
+                let found = false
+                for (ekey, skey) in sources {
+                    if ekey == ek {
+                        prior = skey.clone()
+                        found = true
+                    }
+                }
+                if found {
+                    let first = prior.clone()
+                    let second = p.key.clone()
+                    if std.bytes.cmp(first.clone(), second.clone()) is .Greater {
+                        let tmp = first.clone()
+                        first = second.clone()
+                        second = tmp
+                    }
+                    fail api_Err { message: "keys ${api_q(first)} and ${api_q(second)} both expand to ${api_q(ek)}. Rename one of them so the request body is unambiguous" }
+                }
+                sources.push((ek.clone(), p.key.clone()))
+                let ev = api_expand_json(p.val, escape, t, repo, customs)?
+                out.push(Pair { key: ek, val: ev })
+            }
+            .Obj(out)
+        },
+        _ => v.clone(),
+    }
+}
+
+fn api_magic_value(v: str, t: Target, repo: Option<RepoRef>, customs: [api_Placeholder]) -> J needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { api_Err } {
+    if v.starts_with("@") {
+        let path = v[1..v.len()].clone()
+        let data = api_read_path(path)?
+        return .Str(std.text.from_utf8_lossy(data.view_of()))
+    }
+    let num: Option<i64> = try { .Some(std.num.parse_i64(v)?) } catch { _ => .None }
+    if num is .Some(n) { return .Int(n) }
+    if v.starts_with("[") || v.starts_with("{") {
+        let d: [u8] = v
+        let res = api_parse_json_read(d, true)
+        if !res.ok {
+            fail api_Err { message: "invalid JSON at byte ${res.at}. Use proper JSON syntax (e.g. -F 'key=[\"value1\",\"value2\"]') or -f to pass a literal string." }
+        }
+        return api_expand_json(res.val, false, t, repo, customs)?
+    }
+    if v == "true" { return .Bool(true) }
+    if v == "false" { return .Bool(false) }
+    if v == "null" { return .Null }
+    .Str(api_fill_placeholders(v, false, t, repo, customs)?)
+}
+
+fn api_find_param(params: [api_FParam], key: str) -> Option<u64> {
+    for i in 0..params.len() {
+        if params[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+fn api_add_param(mut params: Vec<api_FParam>, key: str, value: J) {
+    let ix = api_find_param(params, key)
+    match ix {
+        .None => {
+            params.push(api_FParam { key: key.clone(), val: value.clone() })
+        },
+        .Some(i) => {
+            if key.ends_with("[]") {
+                if params[i].is_list {
+                    params[i].items.push(value.clone())
+                } else {
+                    let prev = params[i].val.clone()
+                    params[i].is_list = true
+                    params[i].items = [prev, value.clone()]
+                    params[i].val = .Null
+                }
+            } else {
+                params[i].val = value.clone()
+                params[i].is_list = false
+            }
+        },
+    }
+}
+
+fn api_wire_key(fp: api_FParam) -> str {
+    if !fp.is_list && !fp.key.ends_with("[]") && fp.val is .Arr(_) {
+        "${fp.key}[]"
+    } else {
+        fp.key.clone()
+    }
+}
+
+fn api_check_collisions(params: [api_FParam]) fails { api_Err } {
+    for i in 0..params.len() {
+        let wi = api_wire_key(params[i])
+        for j in i + 1..params.len() {
+            let wj = api_wire_key(params[j])
+            if wi == wj {
+                let first = params[i].key.clone()
+                let second = params[j].key.clone()
+                if std.bytes.cmp(first.clone(), second.clone()) is .Greater {
+                    let tmp = first.clone()
+                    first = second.clone()
+                    second = tmp
+                }
+                fail api_Err { message: "field names ${api_q(first)} and ${api_q(second)} both address query parameter ${api_q(wi)}; spell the array one way, or use --input" }
+            }
+        }
+    }
+}
+
+fn api_parse_fields(p: Parsed, json_body: bool, t: Target, repo: Option<RepoRef>, customs: [api_Placeholder]) -> Vec<api_FParam> needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { api_Err } {
+    let params: Vec<api_FParam> = []
+    let magic_owned: Vec<str> = []
+    for g in p.given {
+        if g.name != "field" && g.name != "raw-field" { continue }
+        let raw = g.name == "raw-field"
+        let spec = g.value.clone()
+        let eq = spec.find("=") ?? spec.len()
+        if eq >= spec.len() {
+            fail api_Err { message: "field ${api_q(spec)} requires a value separated by an '=' sign" }
+        }
+        let key = spec[0..eq].clone()
+        let str_value = spec[eq + 1..spec.len()].clone()
+        if json_body && (key.contains("[") || key.contains("]")) {
+            fail api_Err { message: api_bracket_error(key) }
+        }
+        let value: J = if raw {
+            .Str(str_value.clone())
+        } else {
+            try { api_magic_value(str_value.clone(), t, repo, customs)? } catch {
+                api_Err { message } => fail api_Err { message: "error parsing ${api_q(key)} value: $message" },
+            }
+        }
+        if raw {
+            if magic_owned.contains(key.clone()) { continue }
+        } else if !key.ends_with("[]") {
+            if !magic_owned.contains(key.clone()) { magic_owned.push(key.clone()) }
+        }
+        api_add_param(mut params, key.clone(), value)
+    }
+    if !json_body { api_check_collisions(params)? }
+    params
+}
+
+fn api_parse_headers(specs: [str]) -> Vec<(str, str)> fails { api_Err } {
+    let out: Vec<(str, str)> = []
+    for h in specs {
+        let colon = h.find(":") ?? h.len()
+        if colon >= h.len() {
+            fail api_Err { message: "header ${api_q(h)} requires a value separated by ':'" }
+        }
+        let name = h[0..colon].clone()
+        let value = h[colon + 1..h.len()].trim().clone()
+        out.push((name, value))
+    }
+    out
+}
+
+fn api_has_header(headers: [(str, str)], name: str) -> bool {
+    let want = ascii_lower(name)
+    for (k, _) in headers {
+        if ascii_lower(k) == want { return true }
+    }
+    false
+}
+
+fn api_query_literal(v: J, key: str) -> str fails { api_Err } {
+    match v {
+        .Str(s) => s.clone(),
+        .Null => "".clone(),
+        .Bool(b) => if b { "true".clone() } else { "false".clone() },
+        .Int(n) => "$n",
+        .Num(x) => api_num_text(x),
+        .Arr(_) => fail api_Err { message: "query parameter ${api_q(key)}: nested arrays and objects are not supported as query parameters; use --input or a POST, PUT, or PATCH request body" },
+        .Obj(_) => fail api_Err { message: "query parameter ${api_q(key)}: nested arrays and objects are not supported as query parameters; use --input or a POST, PUT, or PATCH request body" },
+    }
+}
+
+fn api_query_scalar(v: J, key: str) -> str fails { api_Err } {
+    match v {
+        .Str(s) => s.clone(),
+        .Bool(b) => if b { "true".clone() } else { "false".clone() },
+        .Int(n) => "$n",
+        .Num(x) => api_num_text(x),
+        .Null => fail api_Err { message: "query parameter ${api_q(key)}: null is not supported as an array element in a query parameter; omit the element or use --input with a POST, PUT, or PATCH request body" },
+        .Arr(_) => fail api_Err { message: "query parameter ${api_q(key)}: nested arrays and objects are not supported as query parameters; use --input or a POST, PUT, or PATCH request body" },
+        .Obj(_) => fail api_Err { message: "query parameter ${api_q(key)}: nested arrays and objects are not supported as query parameters; use --input or a POST, PUT, or PATCH request body" },
+    }
+}
+
+fn api_encode_query(pairs: [(str, str)]) -> str {
+    let keys: Vec<str> = []
+    for (k, _) in pairs {
+        if !keys.contains(k.clone()) { keys.push(k.clone()) }
+    }
+    keys.sort_by({ (a: str, b: str) -> std.Ordering => std.bytes.cmp(a, b) })
+    let out = std.bytes.Bytes.new()
+    for k in keys {
+        for (pk, pv) in pairs {
+            if pk == k {
+                if out.len() > 0 { out.push_byte('&') }
+                out.push_str(api_query_escape(pk.clone()))
+                out.push_byte('=')
+                out.push_str(api_query_escape(pv.clone()))
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn api_append_query(path: str, params: [api_FParam]) -> str fails { api_Err } {
+    let pairs: Vec<(str, str)> = []
+    for fp in params {
+        if fp.is_list {
+            for item in fp.items {
+                let s = api_query_literal(item.clone(), fp.key)?
+                pairs.push((fp.key.clone(), s))
+            }
+        } else {
+            let pv = fp.val.clone()
+            match pv {
+                .Arr(items) => {
+                    let array_key = if fp.key.ends_with("[]") { fp.key.clone() } else { "${fp.key}[]" }
+                    for item in items {
+                        let s = api_query_scalar(item.clone(), fp.key)?
+                        pairs.push((array_key.clone(), s))
+                    }
+                },
+                .Obj(_) => fail api_Err { message: "query parameter ${api_q(fp.key)}: objects are not supported as query parameters; use --input or a POST, PUT, or PATCH request body" },
+                _ => {
+                    let s = api_query_literal(pv, fp.key)?
+                    pairs.push((fp.key.clone(), s))
+                },
+            }
+        }
+    }
+    if pairs.len() == 0 { return path.clone() }
+    let encoded = api_encode_query(pairs)
+    let sep = if path.contains("?") { "&" } else { "?" }
+    "$path$sep$encoded"
+}
+
+fn api_fparam_val_j(v: J) -> J { v.clone() }
+
+fn api_body_json(params: [api_FParam], graphql: bool) -> str {
+    let top: Vec<Pair> = []
+    if graphql {
+        let vars: Vec<Pair> = []
+        for fp in params {
+            if fp.key == "query" || fp.key == "operationName" {
+                top.push(Pair { key: fp.key.clone(), val: api_fparam_val_j(fp.val) })
+            } else {
+                vars.push(Pair { key: fp.key.clone(), val: api_fparam_val_j(fp.val) })
+            }
+        }
+        if vars.len() > 0 {
+            top.push(Pair { key: "variables".clone(), val: J.Obj(vars) })
+        }
+    } else {
+        for fp in params {
+            top.push(Pair { key: fp.key.clone(), val: api_fparam_val_j(fp.val) })
+        }
+    }
+    let v = sorted_json(J.Obj(top))
+    let b = std.bytes.Bytes.new()
+    write_json(v, .Html, mut b)
+    b.to_str() ?? ""
+}
+
+fn api_has_per_page_query(query: str) -> bool {
+    for seg in query.split("&") {
+        if seg.len() == 0 { continue }
+        let eq = seg.find("=") ?? seg.len()
+        let k = pct_decode(seg[0..eq].clone())
+        if k == "per_page" {
+            let v = if eq < seg.len() { pct_decode(seg[eq + 1..seg.len()].clone()) } else { "".clone() }
+            return v.len() > 0
+        }
+    }
+    false
+}
+
+fn api_add_per_page(path: str, per_page: u64, params: [api_FParam]) -> str {
+    for fp in params {
+        if fp.key == "per_page" { return path.clone() }
+    }
+    let q = path.find("?") ?? path.len()
+    let sep = "?"
+    if q < path.len() {
+        if api_has_per_page_query(path[q + 1..path.len()]) { return path.clone() }
+        sep = "&"
+    }
+    "$path${sep}per_page=${per_page}"
+}
+
+fn api_effective_params(base: [api_FParam], graphql: bool, have_ec: bool, ec: str) -> Vec<api_FParam> {
+    let out: Vec<api_FParam> = []
+    for fp in base { out.push(fp.clone()) }
+    if graphql && have_ec {
+        let found = false
+        for i in 0..out.len() {
+            if out[i].key == "endCursor" {
+                out[i].val = .Str(ec.clone())
+                out[i].is_list = false
+                found = true
+            }
+        }
+        if !found {
+            out.push(api_FParam { key: "endCursor".clone(), val: .Str(ec.clone()) })
+        }
+    }
+    out
+}
+
+fn api_build_multipart(fields: [str]) -> (Vec<u8>, str) needs { std.sys.Stdio, std.sys.Fs } fails { api_Err } {
+    let boundary = "----blabFormBoundary7MA4YWxkTrZu0gW"
+    let body = std.bytes.Bytes.new()
+    for spec in fields {
+        let eq = spec.find("=") ?? spec.len()
+        if eq >= spec.len() {
+            fail api_Err { message: "field ${api_q(spec)} requires a value separated by an '=' sign" }
+        }
+        let key = spec[0..eq].clone()
+        let value = spec[eq + 1..spec.len()].clone()
+        if value.starts_with("@") {
+            let path = value[1..value.len()].clone()
+            let data = api_read_path(path.clone())?
+            let filename = if path == "-" { "-".clone() } else { api_basename(path) }
+            body.push_str("--$boundary\r\n")
+            body.push_str("Content-Disposition: form-data; name=\"${api_escape_quotes(key)}\"; filename=\"${api_escape_quotes(filename)}\"\r\n")
+            body.push_str("Content-Type: application/octet-stream\r\n\r\n")
+            body.push_bytes(data.view_of())
+            body.push_str("\r\n")
+        } else {
+            body.push_str("--$boundary\r\n")
+            body.push_str("Content-Disposition: form-data; name=\"${api_escape_quotes(key)}\"\r\n\r\n")
+            body.push_str(value)
+            body.push_str("\r\n")
+        }
+    }
+    body.push_str("--$boundary--\r\n")
+    (body.into_vec(), "multipart/form-data; boundary=$boundary")
+}
+
+fn api_status_reason(status: u16) -> str {
+    match status {
+        100 => "Continue",
+        101 => "Switching Protocols",
+        102 => "Processing",
+        103 => "Early Hints",
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        203 => "Non-Authoritative Information",
+        204 => "No Content",
+        205 => "Reset Content",
+        206 => "Partial Content",
+        207 => "Multi-Status",
+        208 => "Already Reported",
+        226 => "IM Used",
+        300 => "Multiple Choices",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        305 => "Use Proxy",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        407 => "Proxy Authentication Required",
+        408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
+        413 => "Request Entity Too Large",
+        414 => "Request URI Too Long",
+        415 => "Unsupported Media Type",
+        416 => "Requested Range Not Satisfiable",
+        417 => "Expectation Failed",
+        418 => "I'm a teapot",
+        421 => "Misdirected Request",
+        422 => "Unprocessable Entity",
+        423 => "Locked",
+        424 => "Failed Dependency",
+        425 => "Too Early",
+        426 => "Upgrade Required",
+        428 => "Precondition Required",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        451 => "Unavailable For Legal Reasons",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        505 => "HTTP Version Not Supported",
+        506 => "Variant Also Negotiates",
+        507 => "Insufficient Storage",
+        508 => "Loop Detected",
+        510 => "Not Extended",
+        511 => "Network Authentication Required",
+        _ => "",
+    }
+}
+
+fn api_canonical_header(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let d: [u8] = name
+    let upper = true
+    for c in d {
+        if c == '-' {
+            out.push_byte(c)
+            upper = true
+        } else if upper {
+            if c >= 'a' && c <= 'z' { out.push_byte(c - 32) } else { out.push_byte(c) }
+            upper = false
+        } else {
+            if c >= 'A' && c <= 'Z' { out.push_byte(c + 32) } else { out.push_byte(c) }
+        }
+    }
+    out.to_str() ?? name.clone()
+}
+
+fn api_print_headers(reply: Reply, mut r: CmdResult) {
+    let reason = api_status_reason(reply.status)
+    if reason.len() > 0 {
+        r.write("HTTP/1.1 ${reply.status} $reason\r\n")
+    } else {
+        r.write("HTTP/1.1 ${reply.status}\r\n")
+    }
+    let rows: Vec<(str, str)> = []
+    for e in reply.headers.entries() {
+        let cname = api_canonical_header(e.name.clone())
+        if ascii_lower(cname.clone()) == "status" { continue }
+        let val = std.text.from_utf8_lossy(e.value.view_of())
+        let found = false
+        for i in 0..rows.len() {
+            if rows[i].0 == cname {
+                let cur = rows[i].1.clone()
+                rows[i].1 = "$cur, $val"
+                found = true
+                break
+            }
+        }
+        if !found {
+            let pos = rows.len()
+            let placed = false
+            for j in 0..rows.len() {
+                if !placed && (std.bytes.cmp(rows[j].0.clone(), cname.clone()) is .Greater) {
+                    pos = j
+                    placed = true
+                }
+            }
+            rows.push((cname.clone(), val))
+            let k = rows.len() - 1
+            while k > pos {
+                rows.swap(k - 1, k)
+                k -= 1
+            }
+        }
+    }
+    for row in rows {
+        r.write("${row.0}: ${row.1}\r\n")
+    }
+    r.write("\r\n")
+}
+
+fn api_is_json(ct: str) -> bool {
+    let d: [u8] = ct
+    let n = d.len()
+    let i: u64 = 0
+    while i + 5 <= n {
+        if (d[i] == '/' || d[i] == '+') && d[i + 1] == 'j' && d[i + 2] == 's' && d[i + 3] == 'o' && d[i + 4] == 'n' {
+            if i + 5 == n || d[i + 5] == ';' { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+fn api_is_blank(d: [u8]) -> bool {
+    for c in d {
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' { return false }
+    }
+    true
+}
+
+fn api_skip_ws(d: [u8], from: u64) -> u64 {
+    let i = from
+    while i < d.len() && (d[i] == ' ' || d[i] == '\t' || d[i] == '\r' || d[i] == '\n') { i += 1 }
+    i
+}
+
+fn api_scan_string(d: [u8], at: u64) -> u64 {
+    let i = at + 1
+    while i < d.len() {
+        let c = d[i]
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '"' { return i + 1 }
+        i += 1
+    }
+    i
+}
+
+fn api_scan_value(d: [u8], at: u64) -> u64 {
+    let i = at
+    if i >= d.len() { return i }
+    let c = d[i]
+    if c == '"' { return api_scan_string(d, i) }
+    if c == '{' || c == '[' {
+        let depth: u64 = 0
+        while i < d.len() {
+            let x = d[i]
+            if x == '"' {
+                i = api_scan_string(d, i)
+                continue
+            }
+            if x == '{' || x == '[' {
+                depth += 1
+            } else if x == '}' || x == ']' {
+                depth -= 1
+                if depth == 0 { return i + 1 }
+            }
+            i += 1
+        }
+        return i
+    }
+    while i < d.len() {
+        let x = d[i]
+        if x == ',' || x == ']' || x == '}' || x == ' ' || x == '\t' || x == '\r' || x == '\n' { return i }
+        i += 1
+    }
+    i
+}
+
+fn api_stream_ndjson(d: [u8], mut out: std.bytes.Bytes) -> Option<str> {
+    let start = api_skip_ws(d, 0)
+    if start >= d.len() { return .None }
+    let res = api_parse_json_read(d, false)
+    if !res.ok { return .Some("invalid JSON response at byte ${res.at}") }
+    if d[start] == '[' {
+        let i = api_skip_ws(d, start + 1)
+        if i < d.len() && d[i] == ']' { return .None }
+        let done = false
+        while !done {
+            let es = api_scan_value(d, i)
+            out.push_bytes(d[i..es])
+            out.push_byte('\n')
+            i = api_skip_ws(d, es)
+            if i < d.len() && d[i] == ',' {
+                i = api_skip_ws(d, i + 1)
+            } else {
+                done = true
+            }
+        }
+        return .None
+    }
+    out.push_bytes(d[start..d.len()])
+    out.push_byte('\n')
+    .None
+}
+
+fn api_parse_error_response(d: [u8], status: u16) -> api_ParseRes {
+    let res = api_parse_json_read(d, false)
+    if !res.ok {
+        return api_ParseRes { bad: true, bad_msg: "invalid JSON response at byte ${res.at}", server: "" }
+    }
+    let j = res.val.clone()
+    match j {
+        .Obj(ps) => {
+            let msg = ""
+            let errors_j: J = .Null
+            for p in ps {
+                let lk = ascii_lower(p.key.clone())
+                if lk == "message" {
+                    let pv = p.val.clone()
+                    match pv {
+                        .Str(s) => msg = s,
+                        _ => (),
+                    }
+                } else if lk == "errors" {
+                    errors_j = p.val.clone()
+                }
+            }
+            if msg.len() > 0 {
+                return api_ParseRes { bad: false, bad_msg: "", server: "$msg (HTTP $status)" }
+            }
+            let collected: Vec<str> = []
+            match errors_j {
+                .Arr(items) => {
+                    for item in items {
+                        let it = item.clone()
+                        match it {
+                            .Str(s) => collected.push(s),
+                            .Obj(inner) => {
+                                let emsg = ""
+                                for q in inner {
+                                    if ascii_lower(q.key.clone()) == "message" {
+                                        let qv = q.val.clone()
+                                        match qv {
+                                            .Str(s) => emsg = s,
+                                            _ => (),
+                                        }
+                                    }
+                                }
+                                collected.push(emsg)
+                            },
+                            _ => (),
+                        }
+                    }
+                },
+                _ => (),
+            }
+            if collected.len() > 0 {
+                return api_ParseRes { bad: false, bad_msg: "", server: api_join(collected, "\n") }
+            }
+            api_ParseRes { bad: false, bad_msg: "", server: "" }
+        },
+        _ => api_ParseRes { bad: false, bad_msg: "", server: "" },
+    }
+}
+
+fn api_process_response(reply: Reply, is_graphql: bool, jq_filter: str, output_fmt: str, include_headers: bool, silent: bool, mut r: CmdResult) -> api_Proc {
+    if include_headers { api_print_headers(reply, mut r) }
+    if reply.status == 204 { return api_Proc { failed: false } }
+    let raw: [u8] = reply.body.view_of()
+    let ct = reply.headers.get("Content-Type") ?? ""
+    let is_json = api_is_json(ct)
+    let server_error = ""
+    if is_json && (is_graphql || reply.status >= 400) {
+        let pr = api_parse_error_response(raw, reply.status)
+        if pr.bad {
+            r.fail(pr.bad_msg)
+            return api_Proc { failed: true }
+        }
+        server_error = pr.server
+    }
+    let succeeded = reply.status >= 200 && reply.status < 300 && server_error.len() == 0
+    let out = std.bytes.Bytes.new()
+    if output_fmt == "ndjson" && is_json && reply.status == 200 {
+        match api_stream_ndjson(raw, mut out) {
+            .Some(msg) => {
+                r.fail(msg)
+                return api_Proc { failed: true }
+            },
+            .None => (),
+        }
+        if !silent { r.out.push_bytes(out.view_of()) }
+    } else if jq_filter.len() > 0 && is_json && succeeded {
+        if !api_is_blank(raw) {
+            match jq_apply_raw(jq_filter, raw, mut out) {
+                .Some(msg) => {
+                    r.fail(msg)
+                    return api_Proc { failed: true }
+                },
+                .None => (),
+            }
+        }
+        if !silent { r.out.push_bytes(out.view_of()) }
+    } else {
+        if !silent { r.out.push_bytes(raw) }
+    }
+    if server_error.len() > 0 || reply.status > 299 {
+        if server_error.len() > 0 {
+            r.fail_glab(server_error)
+        } else {
+            r.fail_glab("HTTP ${reply.status}")
+        }
+        return api_Proc { failed: true }
+    }
+    api_Proc { failed: false }
+}
+
+fn api_find_page_info(v: J) -> Option<(bool, str)> {
+    match v {
+        .Obj(ps) => {
+            for p in ps {
+                if p.key == "pageInfo" {
+                    let pv = p.val.clone()
+                    match pv {
+                        .Obj(inner) => {
+                            let has = false
+                            let ec = ""
+                            let found_has = false
+                            let found_ec = false
+                            for q in inner {
+                                if q.key == "hasNextPage" {
+                                    let qv = q.val.clone()
+                                    match qv {
+                                        .Bool(b) => {
+                                            has = b
+                                            found_has = true
+                                        },
+                                        _ => (),
+                                    }
+                                } else if q.key == "endCursor" {
+                                    let qv = q.val.clone()
+                                    match qv {
+                                        .Str(s) => {
+                                            ec = s
+                                            found_ec = true
+                                        },
+                                        _ => (),
+                                    }
+                                }
+                            }
+                            if found_has && found_ec {
+                                return .Some((has, ec))
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+            }
+            for p in ps {
+                let pv = p.val.clone()
+                let found = api_find_page_info(pv)
+                match found {
+                    .Some((h, c)) => return .Some((h, c)),
+                    .None => (),
+                }
+            }
+            .None
+        },
+        .Arr(xs) => {
+            for x in xs {
+                let xv = x.clone()
+                let found = api_find_page_info(xv)
+                match found {
+                    .Some((h, c)) => return .Some((h, c)),
+                    .None => (),
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+fn api_end_cursor(reply: Reply) -> str {
+    if reply.status != 200 { return "".clone() }
+    let ct = reply.headers.get("Content-Type") ?? ""
+    if !api_is_json(ct) { return "".clone() }
+    let v = try { parse_json(reply.body.view_of(), false)? } catch { BadJson { .. } => return "".clone() }
+    match api_find_page_info(v) {
+        .Some((has, ec)) => if has && ec.len() > 0 { ec } else { "".clone() },
+        .None => "".clone(),
+    }
+}
+
+fn api_check_group(p: Parsed, group: [str]) -> Option<str> {
+    let set: Vec<str> = []
+    for name in group {
+        if p.has(name.clone()) { set.push(name.clone()) }
+    }
+    if set.len() < 2 { return .None }
+    set.sort_by({ (a: str, b: str) -> std.Ordering => std.bytes.cmp(a, b) })
+    let gnames = api_join(group, " ")
+    let snames = api_join(set, " ")
+    .Some("if any flags in the group [$gnames] are set none of the others can be; [$snames] were all set")
+}
+
+pub fn run_api(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("hostname", 0))
+    specs.push(val("method", 'X'))
+    specs.push(val("field", 'F'))
+    specs.push(val("raw-field", 'f'))
+    specs.push(val("form", 0))
+    specs.push(val("header", 'H'))
+    specs.push(sw("include", 'i'))
+    specs.push(lsw("paginate"))
+    specs.push(val("input", 0))
+    specs.push(lsw("silent"))
+    specs.push(val("output", 0))
+    specs.push(val("placeholder", 0))
+    specs.push(val("jq", 0))
+    let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
+
+    let out_fmt = p.value("output", "json")
+    if out_fmt != "json" && out_fmt != "ndjson" {
+        r.fail("invalid argument ${api_q(out_fmt)} for \"--output\" flag: must be one of [json ndjson]")
+        return r.clone()
+    }
+    let jq_filter = p.value("jq", "")
+    if p.has("jq") && out_fmt != "json" {
+        r.fail("using --jq requires --output=json (got ${api_q(out_fmt)})")
+        return r.clone()
+    }
+    if jq_filter.len() > 0 {
+        let ok = try {
+            let _ = parse_jq(jq_filter.clone())?
+            true
+        } catch { NotCovered { .. } => false }
+        if !ok {
+            r.fail_usage("invalid argument \"$jq_filter\" for \"--jq\" flag: invalid --jq expression: unexpected EOF")
+            return r.clone()
+        }
+    }
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return r.clone()
+    }
+    let endpoint = p.rest[0].clone()
+
+    let conflict: Option<str> = api_check_group(p, ["paginate", "input"])
+    if conflict is .Some(msg) {
+        r.fail(msg)
+        return r.clone()
+    }
+    let conflict2: Option<str> = api_check_group(p, ["form", "field"])
+    if conflict2 is .Some(msg) {
+        r.fail(msg)
+        return r.clone()
+    }
+    let conflict3: Option<str> = api_check_group(p, ["form", "raw-field"])
+    if conflict3 is .Some(msg) {
+        r.fail(msg)
+        return r.clone()
+    }
+    let conflict4: Option<str> = api_check_group(p, ["form", "input"])
+    if conflict4 is .Some(msg) {
+        r.fail(msg)
+        return r.clone()
+    }
+
+    let is_graphql = endpoint == "graphql"
+    let field_count = p.all("field").len() + p.all("raw-field").len()
+    let form_specs = p.all("form")
+    let input_file = p.value("input", "")
+    let has_body_flag = field_count > 0 || form_specs.len() > 0 || input_file.len() > 0
+    let method = if p.has("method") {
+        p.value("method", "GET")
+    } else if has_body_flag {
+        "POST".clone()
+    } else {
+        "GET".clone()
+    }
+    let paginate = p.bool_of("paginate")
+    let method_upper = ascii_upper(method)
+    if paginate && method_upper != "GET" && !is_graphql {
+        r.fail("the '--paginate' option is not supported for non-GET requests")
+        return r.clone()
+    }
+    let mut_stdin_count: u64 = 0
+    for f in form_specs {
+        if f.ends_with("=@-") { mut_stdin_count += 1 }
+    }
+    if mut_stdin_count > 1 {
+        r.fail("'@-' (stdin) can only be used once across all --form fields")
+        return r.clone()
+    }
+    let customs = try { api_parse_placeholders(p.all("placeholder"))? } catch { api_Err { message } => { r.fail(message); return r.clone() } }
+
+    let hostname = p.value("hostname", "")
+    let t = target_for(cfg, "", hostname.clone())
+    if hostname == "" {
+        // Older config parsing can drop a leading host character on credential-less remotes;
+        // a configured host one byte longer that ends the parsed host restores it.
+        let h = t.host.clone()
+        let fixed = "".clone()
+        for ch in cfg.hosts {
+            if ch.len() == h.len() + 1 && ch.ends_with(h.clone()) { fixed = ch.clone() }
+        }
+        if fixed.len() > 0 && fixed != h { t = target_for(cfg, "", fixed) }
+    }
+    let repo_opt = t.repo.clone()
+    let json_body = input_file.len() == 0 && !api_is_query_method(method)
+
+    let params = try { api_parse_fields(p, json_body, t, repo_opt.clone(), customs)? } catch {
+        api_Err { message } => { r.fail(message); return r.clone() },
+    }
+
+    let request_path = try { api_fill_placeholders(endpoint, true, t, repo_opt.clone(), customs)? } catch {
+        api_Err { message } => { r.fail("unable to expand placeholder in path: $message"); return r.clone() },
+    }
+
+    let mut_path = request_path.clone()
+    if paginate && !is_graphql {
+        mut_path = api_add_per_page(mut_path, 100, params)
+    }
+
+    let user_headers = try { api_parse_headers(p.all("header"))? } catch {
+        api_Err { message } => { r.fail(message); return r.clone() },
+    }
+    let send_headers = user_headers.clone()
+
+    let input_bytes: Vec<u8> = []
+    if input_file.len() > 0 {
+        let data = try { api_read_path(input_file.clone())? } catch {
+            api_Err { message } => { r.fail(message); return r.clone() },
+        }
+        input_bytes = data
+        if !api_has_header(send_headers, "Content-Type") {
+            send_headers.push(("Content-Type".clone(), "application/json; charset=utf-8".clone()))
+        }
+    }
+
+    let multipart_bytes: Vec<u8> = []
+    let multipart_ct = ""
+    if form_specs.len() > 0 {
+        let built = try { api_build_multipart(form_specs)? } catch {
+            api_Err { message } => { r.fail(message); return r.clone() },
+        }
+        let (bytes, ct) = built
+        multipart_bytes = bytes
+        multipart_ct = ct
+        send_headers.push(("Content-Type".clone(), multipart_ct.clone()))
+    }
+
+    let include_headers = p.bool_of("include")
+    let silent = p.bool_of("silent")
+    let rest_next: Option<str> = .None
+    let have_end_cursor = false
+    let end_cursor = ""
+    let has_next = true
+    while has_next {
+        let effective = api_effective_params(params, is_graphql, have_end_cursor, end_cursor)
+        let send_path = mut_path.clone()
+        let mut_body: Body = Body.None
+        if rest_next is .Some(next_url) {
+            send_path = next_url.clone()
+            if !api_is_query_method(method) {
+                // Non-query bodies are not paginated without GraphQL; REST pagination is GET-only.
+                mut_body = Body.None
+            }
+        } else if input_file.len() > 0 {
+            send_path = try { api_append_query(mut_path, effective)? } catch {
+                api_Err { message } => { r.fail(message); return r.clone() },
+            }
+            mut_body = Body.Bytes { data: input_bytes.clone() }
+        } else if form_specs.len() > 0 {
+            mut_body = Body.Bytes { data: multipart_bytes.clone() }
+        } else if api_is_query_method(method) {
+            send_path = try { api_append_query(mut_path, effective)? } catch {
+                api_Err { message } => { r.fail(message); return r.clone() },
+            }
+            mut_body = Body.None
+        } else {
+            let json_text = api_body_json(effective, is_graphql)
+            mut_body = Body.Json { data: json_text.clone() }
+        }
+        let send_url = api_build_url(t, send_path, is_graphql)
+        let reply = try { send(t, method.clone(), send_url, move mut_body, send_headers.clone())? } catch {
+            NetErr { message } => { r.fail(message); return r.clone() },
+        }
+        let proc = api_process_response(reply, is_graphql, jq_filter.clone(), out_fmt.clone(), include_headers, silent, mut r)
+        if proc.failed { return r.clone() }
+        if !paginate { break }
+        if is_graphql {
+            let ec = api_end_cursor(reply)
+            has_next = ec.len() > 0
+            if has_next {
+                end_cursor = ec
+                have_end_cursor = true
+            }
+        } else {
+            let link = reply.headers.get("Link") ?? ""
+            match link_next(link) {
+                .Some(next_url) => {
+                    rest_next = .Some(next_url)
+                    has_next = true
+                },
+                .None => {
+                    has_next = false
+                },
+            }
+        }
+    }
+    r.clone()
+}
+
+fn api_is_query_method(method: str) -> bool {
+    let m = ascii_upper(method)
+    m == "GET" || m == "DELETE"
+}

@@ -1,0 +1,1787 @@
+﻿/// `glab repo` (project) command group: view, list, create, fork, clone, delete,
+/// contributors, archive, remote and search.
+namespace blab
+
+fn repo_help(mut r: CmdResult) {
+    r.write("Work with GitLab repositories and projects.\n\n")
+    r.write("Usage:\n  glab repo <command> [flags]\n\n")
+    r.write("Available Commands:\n")
+    r.write("  archive       Get an archive of the repository.\n")
+    r.write("  clone         Clone a GitLab repository or project.\n")
+    r.write("  contributors  Get repository contributors list.\n")
+    r.write("  create        Create a new GitLab project/repository.\n")
+    r.write("  delete        Delete an existing project on GitLab.\n")
+    r.write("  fork          Fork a GitLab repository.\n")
+    r.write("  list          Get list of repositories.\n")
+    r.write("  remote        Manage Git remotes for a GitLab project.\n")
+    r.write("  search        Search for GitLab repositories and projects by name.\n")
+    r.write("  view          View a project or repository.\n\n")
+    r.write("Flags:\n  -h, --help   Show help for this command.\n")
+    r.write("  -R, --repo   Select another repository.\n")
+}
+
+fn repo_sub_help(mut r: CmdResult, sub: str) {
+    if sub == "view" {
+        r.write("View a project or repository.\n\nUsage:\n  glab repo view [repository] [flags]\n\nFlags:\n")
+        r.write("  -b, --branch string      View a specific branch of the repository.\n")
+        r.write("  -F, --output string      Format output as: text, json.\n")
+        r.write("      --jq string          Filter JSON output with a jq expression.\n")
+        r.write("  -R, --repo string        Select another repository.\n")
+        r.write("  -w, --web                Open a project in the browser.\n")
+        r.write("  -h, --help               Show help for this command.\n")
+        return
+    }
+    if sub == "list" {
+        r.write("Get list of repositories.\n\nUsage:\n  glab repo list [flags]\n\nFlags:\n")
+        r.write("  -a, --all                List projects on the instance without the ownership filter.\n")
+        r.write("      --archived           Limit by archived status.\n")
+        r.write("  -F, --output string      Format output as: text, json.\n")
+        r.write("  -g, --group string       Return repositories in only the given group.\n")
+        r.write("  -G, --include-subgroups  Include projects in subgroups of this group.\n")
+        r.write("      --jq string          Filter JSON output with a jq expression.\n")
+        r.write("      --member             List only projects of which you are a member.\n")
+        r.write("  -m, --mine               List only projects you own.\n")
+        r.write("  -o, --order string       Return repositories ordered by a field. (default last_activity_at)\n")
+        r.write("  -p, --page int           Page number. (default 1)\n")
+        r.write("  -P, --per-page int       Number of items to list per page. (default 30)\n")
+        r.write("      --paginate           Fetch all pages of projects.\n")
+        r.write("  -R, --repo string        Select another repository.\n")
+        r.write("  -s, --sort string        Sort direction for --order field: asc or desc.\n")
+        r.write("      --starred            List only starred projects.\n")
+        r.write("  -u, --user string        List user projects.\n")
+        r.write("  -v, --visibility string  Limit by visibility: public, internal, private.\n")
+        r.write("  -h, --help               Show help for this command.\n")
+        return
+    }
+    if sub == "create" {
+        r.write("Create a new GitLab project/repository.\n\nUsage:\n  glab repo create [path] [flags]\n\nFlags:\n")
+        r.write("      --defaultBranch string  Branch name for the new project.\n")
+        r.write("  -d, --description string    Description of the new project.\n")
+        r.write("  -g, --group string          Namespace or group for the new project.\n")
+        r.write("      --internal              Make project internal.\n")
+        r.write("  -n, --name string           Name of the new project.\n")
+        r.write("  -p, --private               Make project private.\n")
+        r.write("  -P, --public                Make project public.\n")
+        r.write("      --readme                Initialize project with README.md.\n")
+        r.write("      --remoteName string     Remote name for the Git repository. (default origin)\n")
+        r.write("  -s, --skipGitInit           Skip local repository setup.\n")
+        r.write("  -t, --tag strings           The list of topics for the project.\n")
+        r.write("  -h, --help                  Show help for this command.\n")
+        return
+    }
+    if sub == "fork" {
+        r.write("Fork a GitLab repository.\n\nUsage:\n  glab repo fork [<repo>] [flags]\n\nFlags:\n")
+        r.write("  -c, --clone           Clone the fork.\n")
+        r.write("  -n, --name string     The name assigned to the new project after forking.\n")
+        r.write("  -p, --path string     The path assigned to the new project after forking.\n")
+        r.write("      --remote          Add a remote for the fork.\n")
+        r.write("  -R, --repo string     Select another repository.\n")
+        r.write("  -h, --help            Show help for this command.\n")
+        return
+    }
+    if sub == "clone" {
+        r.write("Clone a GitLab repository or project.\n\nUsage:\n  glab repo clone [<repo> | -g <group>] [<dir>] [flags]\n\nFlags:\n")
+        r.write("      --active                 Limit by project status.\n")
+        r.write("  -a, --archived               Limit by archived status.\n")
+        r.write("  -G, --include-subgroups      Include projects in subgroups. (default true)\n")
+        r.write("  -g, --group string           Specify the group to clone repositories from.\n")
+        r.write("  -m, --mine                   Limit by projects owned by the current user.\n")
+        r.write("      --paginate               Fetch all pages of projects.\n")
+        r.write("  -p, --preserve-namespace     Clone in a subdirectory based on namespace.\n")
+        r.write("  -R, --repo string            Select another repository.\n")
+        r.write("  -v, --visibility string      Limit by visibility: public, internal, private.\n")
+        r.write("      --wiki                   Clone the project's wiki repository.\n")
+        r.write("  -h, --help                   Show help for this command.\n")
+        return
+    }
+    if sub == "delete" {
+        r.write("Delete an existing project on GitLab.\n\nUsage:\n  glab repo delete [[<namespace>/]<name>] [flags]\n\nFlags:\n")
+        r.write("  -R, --repo string   Select another repository.\n")
+        r.write("  -y, --yes           Skip the confirmation prompt and immediately delete the project.\n")
+        r.write("  -h, --help          Show help for this command.\n")
+        return
+    }
+    if sub == "contributors" {
+        r.write("Get repository contributors list.\n\nUsage:\n  glab repo contributors [flags]\n\nFlags:\n")
+        r.write("  -F, --output string      Format output as: text, json.\n")
+        r.write("      --jq string          Filter JSON output with a jq expression.\n")
+        r.write("  -o, --order string       Return contributors ordered by name, email, or commits. (default commits)\n")
+        r.write("  -p, --page int           Page number. (default 1)\n")
+        r.write("  -P, --per-page int       Number of items to list per page. (default 30)\n")
+        r.write("  -R, --repo string        Select another repository.\n")
+        r.write("  -s, --sort string        Sort direction for --order field: asc or desc.\n")
+        r.write("  -h, --help               Show help for this command.\n")
+        return
+    }
+    if sub == "archive" {
+        r.write("Get an archive of the repository.\n\nUsage:\n  glab repo archive [<repo>] [<dir>] [flags]\n\nFlags:\n")
+        r.write("  -f, --format string   Archive format: tar.gz, tar.bz2, tbz, tbz2, tb2, bz2, tar, zip. (default zip)\n")
+        r.write("  -R, --repo string     Select another repository.\n")
+        r.write("  -s, --sha string      The commit SHA, tag, or branch to download.\n")
+        r.write("  -h, --help            Show help for this command.\n")
+        return
+    }
+    if sub == "remote" {
+        r.write("Manage Git remotes for a GitLab project.\n\nUsage:\n  glab repo remote <subcommand>\n\n")
+        r.write("Available Commands:\n  add         Add a Git remote for a GitLab project.\n\n")
+        r.write("Flags:\n  -h, --help   Show help for this command.\n")
+        return
+    }
+    if sub == "search" {
+        r.write("Search for GitLab repositories and projects by name.\n\nUsage:\n  glab repo search [flags]\n\nFlags:\n")
+        r.write("  -F, --output string      Format output as: text, json.\n")
+        r.write("      --jq string          Filter JSON output with a jq expression.\n")
+        r.write("  -p, --page int           Page number. (default 1)\n")
+        r.write("  -P, --per-page int       Number of items to list per page. (default 20)\n")
+        r.write("  -R, --repo string        Select another repository.\n")
+        r.write("  -s, --search string      A string contained in the project name. (required)\n")
+        r.write("  -h, --help               Show help for this command.\n")
+        return
+    }
+    repo_help(mut r)
+}
+
+fn repo_flags(args: [str], specs: [FlagSpec], mut r: CmdResult) -> Option<Parsed> {
+    let po: Option<Parsed> = try { .Some(parse_flags(args, specs)?) } catch { CliErr { message } => { r.fail_usage(message); .None } }
+    let .Some(p) = po else { return .None }
+    .Some(p)
+}
+
+fn repo_fmt(p: Parsed, mut r: CmdResult) -> Option<(str, str)> {
+    let fmt = p.value("output", "text")
+    if fmt != "text" && fmt != "json" {
+        r.fail("must be one of [text json]")
+        return .None
+    }
+    let jq = p.value("jq", "")
+    if jq != "" && fmt != "json" {
+        r.fail("using --jq requires --output=json (got \"${fmt}\")")
+        return .None
+    }
+    .Some((fmt, jq))
+}
+
+fn repo_request(t: Target, method: str, path: str, move body: Body, extra: Vec<(str, str)>) -> Result<Reply, str> needs { http.Client } {
+    try { .Ok(api_call(t, method, path, move body, extra)?) } catch { NetErr { message } => .Err(message) }
+}
+
+fn repo_send(t: Target, method: str, path: str, move body: Body) -> Result<Reply, str> needs { http.Client } {
+    repo_request(t, method, path, move body, [])
+}
+
+fn repo_check(mut r: CmdResult, reply: Reply, prefix: str) -> bool {
+    if status_ok(reply) { return true }
+    if prefix != "" { r.fail("${prefix} ${reply_error(reply)}") } else { r.fail(reply_error(reply)) }
+    false
+}
+
+fn repo_emit_json(mut r: CmdResult, raw: [u8], jq: str) -> bool {
+    let parsed: Option<J> = try { .Some(norm_repo(parse_json(raw, false)?)) } catch { BadJson { .. } => .None }
+    match parsed {
+        .Some(j) => {
+            match emit_json_value(j, jq, mut r.out) {
+                .Some(msg) => {
+                    r.fail(msg)
+                    false
+                },
+                .None => true,
+            }
+        },
+        .None => {
+            match emit_json_raw(raw, jq, mut r.out) {
+                .Some(msg) => {
+                    r.fail(msg)
+                    false
+                },
+                .None => true,
+            }
+        },
+    }
+}
+
+fn repo_header_u64(reply: Reply, name: str) -> u64 {
+    match reply.headers.get(name) {
+        .Some(v) => parse_u64(v.trim().clone()) ?? 0,
+        .None => 0,
+    }
+}
+
+fn repo_header_str(reply: Reply, name: str) -> str {
+    match reply.headers.get(name) {
+        .Some(v) => v.trim().clone(),
+        .None => "".clone(),
+    }
+}
+
+fn repo_bool_str(b: bool) -> str {
+    if b { "true".clone() } else { "false".clone() }
+}
+
+fn repo_month_num(m: str) -> i64 {
+    let l = ascii_lower(m.trim().clone())
+    if l == "jan" || l == "january" { return 1 }
+    if l == "feb" || l == "february" { return 2 }
+    if l == "mar" || l == "march" { return 3 }
+    if l == "apr" || l == "april" { return 4 }
+    if l == "may" { return 5 }
+    if l == "jun" || l == "june" { return 6 }
+    if l == "jul" || l == "july" { return 7 }
+    if l == "aug" || l == "august" { return 8 }
+    if l == "sep" || l == "sept" || l == "september" { return 9 }
+    if l == "oct" || l == "october" { return 10 }
+    if l == "nov" || l == "november" { return 11 }
+    if l == "dec" || l == "december" { return 12 }
+    0
+}
+
+fn repo_days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let sub = if m <= 2 { 1 } else { 0 }
+    let y = y_in - sub
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+fn repo_uint(s: str) -> i64 {
+    let v: i64 = 0
+    let d: [u8] = s
+    for c in d {
+        if c >= '0' && c <= '9' { v = v * 10 + (c - '0').to_i64() }
+    }
+    v
+}
+
+fn repo_rfc3339_epoch(s_in: str) -> Option<i64> {
+    let s = s_in.trim().clone()
+    if s.len() < 10 { return .None }
+    if s.byte(4) != '-' || s.byte(7) != '-' { return .None }
+    let y = repo_uint(s[0..4].clone())
+    let mo = repo_uint(s[5..7].clone())
+    let d = repo_uint(s[8..10].clone())
+    if mo < 1 || mo > 12 || d < 1 || d > 31 { return .None }
+    let h: i64 = 0
+    let mi: i64 = 0
+    let sec: i64 = 0
+    let tz: i64 = 0
+    if s.len() >= 19 {
+        if s.byte(10) != 'T' && s.byte(10) != 't' && s.byte(10) != ' ' { return .None }
+        h = repo_uint(s[11..13].clone())
+        mi = repo_uint(s[14..16].clone())
+        sec = repo_uint(s[17..19].clone())
+        if h > 23 || mi > 59 || sec > 60 { return .None }
+        if s.len() > 19 {
+            let i: u64 = 19
+            while i < s.len() {
+                let c = s.byte(i)
+                if c == '+' || c == '-' {
+                    if i + 6 <= s.len() {
+                        let oh = repo_uint(s[i + 1..i + 3].clone())
+                        let om = repo_uint(s[i + 4..i + 6].clone())
+                        tz = oh * 3600 + om * 60
+                        if c == '-' { tz = 0 - tz }
+                    }
+                    break
+                }
+                i += 1
+            }
+        }
+    }
+    .Some(repo_days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + sec - tz)
+}
+
+fn repo_http_epoch(s_in: str) -> Option<i64> {
+    let s = s_in.trim().clone()
+    if s.len() < 20 { return .None }
+    let all = s.split(" ")
+    let fields: Vec<str> = []
+    for part in all {
+        let t = part.trim().clone()
+        if t.len() > 0 { fields.push(t) }
+    }
+    let base: u64 = if fields.len() > 0 && fields[0].ends_with(",") { 1 } else { 0 }
+    if fields.len() < base + 5 { return .None }
+    let day = repo_uint(fields[base].clone())
+    let mo = repo_month_num(fields[base + 1].clone())
+    let y = repo_uint(fields[base + 2].clone())
+    let time = fields[base + 3].clone()
+    if mo == 0 || time.len() < 8 { return .None }
+    let h = repo_uint(time[0..2].clone())
+    let mi = repo_uint(time[3..5].clone())
+    let sec = repo_uint(time[6..8].clone())
+    .Some(repo_days_from_civil(y, mo, day) * 86400 + h * 3600 + mi * 60 + sec)
+}
+
+fn repo_ago(created: str, reply: Reply) -> str {
+    let date_hdr = match reply.headers.get("Date") {
+        .Some(v) => v.clone(),
+        .None => match reply.headers.get("date") {
+            .Some(v) => v.clone(),
+            .None => "".clone(),
+        },
+    }
+    let .Some(now) = repo_http_epoch(date_hdr) else { return created.clone() }
+    let .Some(when) = repo_rfc3339_epoch(created) else { return created.clone() }
+    let secs = if now >= when { now - when } else { 0 }
+    if secs < 60 { return "less than a minute ago".clone() }
+    let amount: i64 = 0
+    let unit: str = "minute"
+    if secs < 3600 {
+        amount = secs / 60
+    } else if secs < 86400 {
+        amount = secs / 3600
+        unit = "hour"
+    } else if secs < 30 * 86400 {
+        amount = (secs / 3600) / 24
+        unit = "day"
+    } else if secs < 365 * 86400 {
+        amount = (secs / 3600) / 24 / 30
+        unit = "month"
+    } else {
+        amount = (secs / 3600) / 24 / 365
+        unit = "year"
+    }
+    let suffix = if amount == 1 { "" } else { "s" }
+    "about ${amount} ${unit}${suffix} ago"
+}
+
+fn repo_table(head: Vec<str>, rows: Vec<Vec<str>>) -> str {
+    let out: str = ""
+    if head.len() > 0 && rows.len() > 0 {
+        out.push(std.text.join(head, "\t"))
+        out.push("\n")
+    }
+    for row in rows {
+        out.push(std.text.join(row, "\t"))
+        out.push("\n")
+    }
+    out
+}
+
+fn repo_b64_val(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c - 'A' }
+    else if c >= 'a' && c <= 'z' { c - 'a' + 26 }
+    else if c >= '0' && c <= '9' { c - '0' + 52 }
+    else if c == '+' { 62 }
+    else if c == '/' { 63 }
+    else { 255 }
+}
+
+fn repo_b64_decode(s: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let buf: u64 = 0
+    let bits: u64 = 0
+    let d: [u8] = s
+    for c in d {
+        if c == '=' || c == '\n' || c == '\r' || c == ' ' || c == '\t' { continue }
+        let v = repo_b64_val(c)
+        if v == 255 { return .None }
+        buf = (buf << 6) | v.to_u64()
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            let byte = ((buf >> bits) & 255).to_u8()
+            out.push(byte)
+        }
+    }
+    .Some(out)
+}
+
+fn repo_owner_of(full: str) -> str {
+    let slash = full.rfind("/") ?? full.len()
+    if slash < full.len() { full[0..slash].clone() } else { "".clone() }
+}
+
+fn repo_base(path: str) -> str {
+    let full = path.clone()
+    while full.len() > 1 && full.ends_with("/") { full = full[0..full.len() - 1].clone() }
+    let si = full.rfind("/") ?? std.u64.MAX
+    let bi = full.rfind("\\") ?? std.u64.MAX
+    let cut: u64 = if si == std.u64.MAX && bi == std.u64.MAX {
+        0
+    } else if si == std.u64.MAX {
+        bi + 1
+    } else if bi == std.u64.MAX {
+        si + 1
+    } else if si > bi {
+        si + 1
+    } else {
+        bi + 1
+    }
+    full[cut..full.len()].clone()
+}
+
+fn repo_write_file(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(path, data)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn repo_glob_at(p: str, pi: u64, n: str, ni: u64) -> bool {
+    if pi >= p.len() { return ni >= n.len() }
+    let c = p.byte(pi)
+    if c == '*' {
+        if repo_glob_at(p, pi + 1, n, ni) { return true }
+        if ni < n.len() { return repo_glob_at(p, pi, n, ni + 1) }
+        return false
+    }
+    if ni >= n.len() { return false }
+    if c == '?' || c == n.byte(ni) { return repo_glob_at(p, pi + 1, n, ni + 1) }
+    false
+}
+
+fn repo_glob_match(pattern: str, name: str) -> bool {
+    repo_glob_at(pattern, 0, name, 0)
+}
+
+/// Resolves a repository argument that may be a full URL, path on a known host, or (when
+/// `single_user` is set) a bare project name under the current user's namespace.
+fn repo_lookup_spec(cfg: Config, spec: str, single_user: bool, mut r: CmdResult) -> Option<RepoRef> needs { std.sys.Env, std.sys.Fs, http.Client } {
+    let s = spec.trim().clone()
+    if s == "" {
+        r.fail("repository is required when not running in a Git repository")
+        return .None
+    }
+    if s.contains("/") || s.contains("://") || s.starts_with("git@") {
+        let found = resolve_repo(cfg, s)
+        let .Some(repo) = found else {
+            r.fail("invalid repository: \"${spec}\"")
+            return .None
+        }
+        return .Some(repo)
+    }
+    if !single_user || is_digits(s.clone()) {
+        let found = resolve_repo(cfg, s)
+        let .Some(repo) = found else {
+            r.fail("invalid repository: \"${spec}\"")
+            return .None
+        }
+        return .Some(repo)
+    }
+    let t = target_for(cfg, "", "")
+    let res = repo_send(t, "GET", "user", Body.None)
+    let reply = match res {
+        .Ok(x) => x,
+        .Err(msg) => {
+            r.fail(msg)
+            return .None
+        },
+    }
+    if !status_ok(reply) {
+        r.fail("Failed to retrieve your current user. ${reply_error(reply)}")
+        return .None
+    }
+    let .Some(j) = reply_json(reply) else {
+        r.fail("Failed to retrieve your current user.")
+        return .None
+    }
+    let username = j_str(j, "username")
+    if username == "" {
+        r.fail("Failed to retrieve your current user.")
+        return .None
+    }
+    .Some(repo_ref(cfg.default_host.clone(), "${username}/${s}"))
+}
+
+fn repo_repo_flag(cfg: Config, repo_flag: str, mut r: CmdResult) -> Option<RepoRef> needs { std.sys.Env, std.sys.Fs } {
+    let found = resolve_repo(cfg, repo_flag)
+    let .Some(repo) = found else {
+        r.fail("not a git repository\n\nRun this command inside a Git repository, or use -R <group/project> to select a project.")
+        return .None
+    }
+    .Some(repo)
+}
+
+// ---------- view ----------
+
+fn repo_view(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [val("repo", 'R'), val("output", 'F'), val("jq", 0), sw("web", 'w'), val("branch", 'b')]
+    let parsed = match repo_flags(args, specs, mut r) { .Some(x) => x, .None => return }
+    let p = parsed
+    if p.help() {
+        repo_sub_help(mut r, "view")
+        return
+    }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let fmt_opt = repo_fmt(p, mut r)
+    let .Some((fmt, jq)) = fmt_opt else { return }
+    let repo_flag = p.value("repo", "")
+    let repo: RepoRef = if p.rest.len() == 1 {
+        let found = repo_lookup_spec(cfg, p.rest[0].clone(), true, mut r)
+        let .Some(x) = found else { return }
+        x
+    } else {
+        let found = resolve_repo(cfg, repo_flag.clone())
+        let .Some(x) = found else {
+            r.fail("`repository` is required when not running in a Git repository.\n\nRun this command inside a Git repository, or use -R <group/project> to select a project.")
+            return
+        }
+        x
+    }
+    let t = target_for(cfg, repo_flag.clone(), repo.host.clone())
+    let branch_flag = p.value("branch", "")
+    let branch = if branch_flag != "" { branch_flag.clone() } else if p.rest.len() == 0 { current_branch() } else { "".clone() }
+    let res = repo_send(t, "GET", "${project_path(repo)}?license=true&with_custom_attributes=true", Body.None)
+    let reply = match res {
+        .Ok(x) => x,
+        .Err(msg) => {
+            r.fail(msg)
+            return
+        },
+    }
+    if !status_ok(reply) {
+        r.fail("Failed to retrieve project information.\n${reply_cause(reply)}")
+        return
+    }
+    let .Some(project) = reply_json(reply) else {
+        r.fail("Failed to retrieve project information.")
+        return
+    }
+    if p.bool_of("web") {
+        let web = j_str(project, "web_url")
+        let db = j_str(project, "default_branch")
+        let url = if branch != "" && branch != db { "${web}/-/tree/${pct_encode(branch.clone())}" } else { web }
+        r.writeln(url)
+        return
+    }
+    if fmt == "json" {
+        let _ = repo_emit_json(mut r, reply.body.view_of(), jq)
+        return
+    }
+    let full_name = j_str(project, "name_with_namespace")
+    let description = j_str(project, "description")
+    let web_url = j_str(project, "web_url")
+    let default_branch = j_str(project, "default_branch")
+    r.write("name:\t${full_name}\n")
+    r.write("description:\t${description}\n")
+    let readme_url = j_str(project, "readme_url")
+    if readme_url == "" { return }
+    let prefix = "${web_url}/-/blob/"
+    if !readme_url.starts_with(prefix.clone()) {
+        r.fail("invalid README URL: \"${readme_url}\"")
+        return
+    }
+    let rel_path = readme_url[prefix.len()..readme_url.len()].clone()
+    let ref_name = branch.clone()
+    let file_name = "".clone()
+    if default_branch != "" && rel_path.starts_with("${default_branch}/") {
+        file_name = rel_path[default_branch.len() + 1..rel_path.len()].clone()
+        if ref_name == "" { ref_name = default_branch.clone() }
+    } else {
+        let slash = rel_path.find("/") ?? rel_path.len()
+        if slash >= rel_path.len() {
+            r.fail("invalid README URL: \"${readme_url}\"")
+            return
+        }
+        if ref_name == "" { ref_name = rel_path[0..slash].clone() }
+        file_name = rel_path[slash + 1..rel_path.len()].clone()
+    }
+    if ref_name == "" {
+        r.fail("invalid README URL: \"${readme_url}\"")
+        return
+    }
+    let q = query_from_pairs([("ref".clone(), ref_name.clone())])
+    let fres = repo_send(t, "GET", "${project_path(repo)}/repository/files/${pct_encode(file_name.clone())}?${q}", Body.None)
+    let freply = match fres {
+        .Ok(x) => x,
+        .Err(msg) => {
+            r.fail(msg)
+            return
+        },
+    }
+    if !status_ok(freply) {
+        r.fail("Failed to retrieve README file on the ${ref_name} branch. ${reply_error(freply)}")
+        return
+    }
+    let .Some(fj) = reply_json(freply) else {
+        r.fail("Failed to retrieve README file on the ${ref_name} branch.")
+        return
+    }
+    let encoded = j_str(fj, "content")
+    let .Some(decoded) = repo_b64_decode(encoded) else {
+        r.fail("Failed to decode README file.")
+        return
+    }
+    let content = slice_to_str(decoded.view_of())
+    r.write("---\n")
+    r.write(content)
+    r.write("\n")
+}
+
+// ---------- list ----------
+
+fn repo_list_page(cfg: Config, p: Parsed, group: str, user: str, repo_flag: str, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let fmt_opt = repo_fmt(p, mut r)
+    let .Some((fmt, jq)) = fmt_opt else { return }
+    let t = target_for(cfg, repo_flag.clone(), "")
+    let order = p.value("order", "last_activity_at")
+    let sort = p.value("sort", "")
+    let page = p.u64_of("page", 1)
+    let per_page = p.u64_of("per-page", 30)
+    let all = p.bool_of("all")
+    let mine = p.bool_of("mine")
+    let starred = p.bool_of("starred")
+    let member = p.bool_of("member") || p.bool_of("membership")
+    let archived_set = p.has("archived")
+    let archived = p.bool_of("archived")
+    let visibility = p.value("visibility", "")
+    let is_group = group != ""
+    let is_user = user != ""
+    let endpoint: str = if is_group {
+        let gres = repo_send(t, "GET", "groups/${pct_encode(group.clone())}", Body.None)
+        let greply = match gres {
+            .Ok(x) => x,
+            .Err(msg) => {
+                r.fail(msg)
+                return
+            },
+        }
+        if !status_ok(greply) {
+            if greply.status == 404 {
+                r.fail("no group matching path ${group}")
+            } else {
+                r.fail(reply_error(greply))
+            }
+            return
+        }
+        let .Some(gj) = reply_json(greply) else {
+            r.fail("invalid group response")
+            return
+        }
+        "groups/${j_int(gj, "id")}/projects"
+    } else if is_user {
+        "projects/user/${pct_encode(user.clone())}"
+    } else {
+        "projects".clone()
+    }
+    let base: Vec<(str, str)> = []
+    base.push(("order_by".clone(), order.clone()))
+    base.push(("page".clone(), "${page}"))
+    base.push(("per_page".clone(), "${per_page}"))
+    if sort != "" { base.push(("sort".clone(), sort.clone())) }
+    if visibility != "" { base.push(("visibility".clone(), visibility.clone())) }
+    if is_group {
+        if !all {
+            let owned_flag = (!starred && !member) || mine
+            if owned_flag { base.push(("owned".clone(), "true".clone())) }
+            if starred { base.push(("starred".clone(), "true".clone())) }
+        }
+        if !p.has("include-subgroups") || p.bool_of("include-subgroups") {
+            base.push(("include_subgroups".clone(), "true".clone()))
+        }
+    } else if !is_user {
+        if !all {
+            let owned_flag = (!starred && !member) || mine
+            if owned_flag { base.push(("owned".clone(), "true".clone())) }
+            if starred { base.push(("starred".clone(), "true".clone())) }
+            if member { base.push(("membership".clone(), "true".clone())) }
+        }
+    } else {
+        if starred { base.push(("starred".clone(), "true".clone())) }
+    }
+    if archived_set { base.push(("archived".clone(), repo_bool_str(archived))) }
+    let paginate = p.bool_of("paginate")
+    if !paginate {
+        let path = "${endpoint}?${query_from_pairs(base.clone())}"
+        let res = repo_send(t, "GET", path, Body.None)
+        let reply = match res {
+            .Ok(x) => x,
+            .Err(msg) => {
+                r.fail(msg)
+                return
+            },
+        }
+        if !repo_check(mut r, reply, "") { return }
+        if fmt == "json" {
+            let _ = repo_emit_json(mut r, reply.body.view_of(), jq)
+            return
+        }
+        let .Some(root) = reply_json(reply) else {
+            r.fail("failed to parse projects response")
+            return
+        }
+        let projects: Vec<J> = match root {
+            .Arr(xs) => xs,
+            _ => [],
+        }
+        let total = repo_header_u64(reply, "X-Total")
+        let current = repo_header_u64(reply, "X-Page")
+        let pages = repo_header_u64(reply, "X-Total-Pages")
+        let title = "Showing ${projects.len()} of ${total} projects (Page ${current} of ${pages}).\n"
+        let rows: Vec<Vec<str>> = []
+        for item in projects {
+            let row: Vec<str> = [
+                j_str(item, "path_with_namespace"),
+                j_str(item, "ssh_url_to_repo"),
+                j_str(item, "description"),
+            ]
+            rows.push(row)
+        }
+        let head: Vec<str> = ["Project path".clone(), "Git URL".clone(), "Description".clone()]
+        let table = repo_table(head, rows)
+        r.write("${title}\n${table}\n")
+        return
+    }
+    // Paginated: start at --page and follow X-Next-Page or Link headers.
+    let items: Vec<J> = []
+    let cur_page = page
+    let next_url = "".clone()
+    let more = true
+    while more {
+        let path = if next_url != "" {
+            next_url.clone()
+        } else {
+            let pairs: Vec<(str, str)> = []
+            for kv in base {
+                if kv.0 == "page" { pairs.push(("page".clone(), "${cur_page}")) } else { pairs.push(kv.clone()) }
+            }
+            "${endpoint}?${query_from_pairs(pairs)}"
+        }
+        let res = repo_send(t, "GET", path, Body.None)
+        let reply = match res {
+            .Ok(x) => x,
+            .Err(msg) => {
+                r.fail(msg)
+                return
+            },
+        }
+        if !repo_check(mut r, reply, "") { return }
+        let .Some(root) = reply_json(reply) else {
+            r.fail("failed to parse projects response")
+            return
+        }
+        let page_items: Vec<J> = match root {
+            .Arr(xs) => xs,
+            _ => [],
+        }
+        for item in page_items { items.push(item.clone()) }
+        if items.len() == 0 { more = false; continue }
+        let xnext = repo_header_str(reply, "X-Next-Page")
+        if xnext != "" {
+            let np = parse_u64(xnext) ?? 0
+            if np == 0 || np == cur_page {
+                more = false
+            } else {
+                next_url = "".clone()
+                cur_page = np
+            }
+        } else {
+            let link = repo_header_str(reply, "Link")
+            if link == "" {
+                more = false
+            } else {
+                match link_next(link) {
+                    .Some(u) => next_url = u,
+                    .None => more = false,
+                }
+            }
+        }
+    }
+    if fmt == "json" {
+        match emit_json_value(J.Arr(items), jq, mut r.out) {
+            .Some(msg) => r.fail(msg),
+            .None => (),
+        }
+        return
+    }
+    let rows: Vec<Vec<str>> = []
+    for item in items {
+        let row: Vec<str> = [
+            j_str(item, "path_with_namespace"),
+            j_str(item, "ssh_url_to_repo"),
+            j_str(item, "description"),
+        ]
+        rows.push(row)
+    }
+    let title = "Showing ${rows.len()} projects.\n"
+    let head: Vec<str> = ["Project path".clone(), "Git URL".clone(), "Description".clone()]
+    let table = repo_table(head, rows)
+    r.write("${title}\n${table}\n")
+}
+
+fn repo_list(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [
+        val("order", 'o'),
+        val("sort", 's'),
+        val("group", 'g'),
+        sw("include-subgroups", 'G'),
+        val("page", 'p'),
+        val("per-page", 'P'),
+        sw("paginate", 0),
+        sw("all", 'a'),
+        sw("mine", 'm'),
+        val("user", 'u'),
+        sw("member", 0),
+        sw("membership", 0),
+        sw("starred", 0),
+        sw("archived", 0),
+        val("output", 'F'),
+        val("jq", 0),
+        val("repo", 'R'),
+        val("visibility", 'v'),
+    ]
+    let parsed = match repo_flags(args, specs, mut r) { .Some(x) => x, .None => return }
+    let p = parsed
+    if p.help() {
+        repo_sub_help(mut r, "list")
+        return
+    }
+    if p.rest.len() > 0 {
+        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let group = p.value("group", "")
+    let user = p.value("user", "")
+    if group != "" && user != "" {
+        r.fail("if any flags in the group [user group] are set none of the others can be; [group user] were all set")
+        return
+    }
+    repo_list_page(cfg, p, group, user, p.value("repo", ""), mut r)
+}
+
+// ---------- create ----------
+
+fn repo_create(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [
+        val("name", 'n'),
+        val("group", 'g'),
+        val("namespace", 0),
+        val("description", 'd'),
+        val("defaultBranch", 0),
+        val("default-branch", 0),
+        val("remoteName", 0),
+        val("remote-name", 0),
+        val("tag", 't'),
+        sw("internal", 0),
+        sw("private", 'p'),
+        sw("public", 'P'),
+        sw("readme", 0),
+        sw("initialize-with-readme", 0),
+        sw("skipGitInit", 's'),
+        val("visibility", 0),
+        val("repo", 'R'),
+    ]
+    let parsed = match repo_flags(args, specs, mut r) { .Some(x) => x, .None => return }
+    let p = parsed
+    if p.help() {
+        repo_sub_help(mut r, "create")
+        return
+    }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let project_path_arg = if p.rest.len() == 1 { p.rest[0].clone() } else { "".clone() }
+    let ns_path = "".clone()
+    let host = cfg.default_host.clone()
+    let project_path = "".clone()
+    if project_path_arg != "" {
+        let cleaned = project_path_arg.trim().clone()
+        if cleaned.contains("/") {
+            let found = resolve_repo(cfg, cleaned.trim())
+            let .Some(rr) = found else {
+                r.fail("invalid project path: ${project_path_arg}")
+                return
+            }
+            host = rr.host.clone()
+            project_path = rr.name.clone()
+            ns_path = repo_owner_of(rr.full.clone())
+        } else if cleaned.contains("://") || cleaned.starts_with("git@") {
+            let found = resolve_repo(cfg, cleaned.trim())
+            let .Some(rr) = found else {
+                r.fail("invalid project path: ${project_path_arg}")
+                return
+            }
+            host = rr.host.clone()
+            project_path = rr.name.clone()
+            ns_path = repo_owner_of(rr.full.clone())
+        } else {
+            project_path = cleaned.clone()
+        }
+    } else {
+        let cwd = env_text("PWD")
+        let dir = if cwd != "" { cwd } else { ".".clone() }
+        project_path = repo_base(dir)
+    }
+    let name = p.value("name", "")
+    let final_name = if name != "" { name.clone() } else { project_path.clone() }
+    if final_name == "" {
+        r.fail("path or name required to create a project")
+        return
+    }
+    let final_path = if project_path != "" { project_path.clone() } else { final_name.clone() }
+    let group = p.value("group", "")
+    let ns_alias = p.value("namespace", "")
+    if group != "" { ns_path = group.clone() }
+    else if ns_alias != "" { ns_path = ns_alias.clone() }
+    let t = target_for(cfg, p.value("repo", ""), host.clone())
+    let namespace_id: i64 = 0
+    if ns_path != "" {
+        let gres = repo_send(t, "GET", "groups/${pct_encode(ns_path.clone())}", Body.None)
+        let greply = match gres {
+            .Ok(x) => x,
+            .Err(msg) => {
+                r.fail(msg)
+                return
+            },
+        }
+        if !status_ok(greply) {
+            r.fail("could not find group or namespace ${ns_path}: ${reply_error(greply)}")
+            return
+        }
+        let .Some(gj) = reply_json(greply) else {
+            r.fail("could not find group or namespace ${ns_path}: invalid response")
+            return
+        }
+        namespace_id = j_int(gj, "id")
+        if namespace_id == 0 {
+            r.fail("could not find group or namespace ${ns_path}")
+            return
+        }
+    }
+    let description = p.value("description", "")
+    let default_branch = if p.has("defaultBranch") { p.value("defaultBranch", "") } else { p.value("default-branch", "") }
+    let readme = p.bool_of("readme") || p.bool_of("initialize-with-readme")
+    let tags: Vec<str> = p.all("tag")
+    let tag_js: Vec<J> = []
+    for tg in tags { tag_js.push(J.Str(tg.clone())) }
+    let visibility = "".clone()
+    if p.bool_of("internal") { visibility = "internal".clone() }
+    else if p.bool_of("private") { visibility = "private".clone() }
+    else if p.bool_of("public") { visibility = "public".clone() }
+    else if p.has("visibility") { visibility = ascii_lower(p.value("visibility", "")) }
+    let body_pairs: Vec<(str, J)> = [
+        ("name".clone(), J.Str(final_name.clone())),
+        ("path".clone(), J.Str(final_path.clone())),
+        ("description".clone(), J.Str(description.clone())),
+        ("default_branch".clone(), J.Str(default_branch.clone())),
+        ("topics".clone(), J.Arr(tag_js)),
+        ("initialize_with_readme".clone(), J.Bool(readme)),
+    ]
+    if visibility != "" { body_pairs.push(("visibility".clone(), J.Str(visibility.clone()))) }
+    if namespace_id != 0 { body_pairs.push(("namespace_id".clone(), J.Int(namespace_id))) }
+    let body = pairs_json(body_pairs)
+    let res = repo_send(t, "POST", "projects", Body.Json { data: body })
+    let reply = match res {
+        .Ok(x) => x,
+        .Err(msg) => {
+            r.fail("error creating project: ${msg}")
+            return
+        },
+    }
+    if !status_ok(reply) {
+        r.fail("error creating project: ${reply_error(reply)}")
+        return
+    }
+    let .Some(project) = reply_json(reply) else {
+        r.fail("error creating project: invalid response")
+        return
+    }
+    let pname = j_str(project, "name_with_namespace")
+    let purl = j_str(project, "web_url")
+    r.writeln("✓ Created project on GitLab: ${pname} - ${purl}")
+}
+
+// ---------- fork ----------
+
+fn repo_fork(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [
+        val("name", 'n'),
+        val("path", 'p'),
+        sw("clone", 'c'),
+        sw("remote", 0),
+        sw("wait", 0),
+        sw("yes", 'y'),
+        val("repo", 'R'),
+    ]
+    let parsed = match repo_flags(args, specs, mut r) { .Some(x) => x, .None => return }
+    let p = parsed
+    if p.help() {
+        repo_sub_help(mut r, "fork")
+        return
+    }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let repo_flag = p.value("repo", "")
+    let source: RepoRef = if p.rest.len() == 1 {
+        let found = repo_lookup_spec(cfg, p.rest[0].clone(), false, mut r)
+        let .Some(x) = found else { return }
+        x
+    } else {
+        let found = repo_repo_flag(cfg, repo_flag.clone(), mut r)
+        let .Some(x) = found else { return }
+        x
+    }
+    let t = target_for(cfg, repo_flag.clone(), source.host.clone())
+    let body_pairs: Vec<(str, J)> = []
+    let fname = p.value("name", "")
+    let fpath = p.value("path", "")
+    if fname != "" { body_pairs.push(("name".clone(), J.Str(fname.clone()))) }
+    if fpath != "" { body_pairs.push(("path".clone(), J.Str(fpath.clone()))) }
+    let body = pairs_json(body_pairs)
+    let res = repo_send(t, "POST", "${project_path(source)}/fork", Body.Json { data: body })
+    let reply = match res {
+        .Ok(x) => x,
+        .Err(msg) => {
+            r.fail(msg)
+            return
+        },
+    }
+    if !status_ok(reply) {
+        let msg = reply_error(reply)
+        let conflict = reply.status == 409 || msg.contains("already exists in your namespace") || msg.contains("Project namespace name has already been taken") || msg.contains("Name has already been taken")
+        if conflict {
+            r.writeln("! Repository already exists in your namespace")
+            r.writeln("✓ Created fork but couldn't retrieve details.")
+            return
+        }
+        r.fail(msg)
+        return
+    }
+    let .Some(forked) = reply_json(reply) else {
+        r.fail("failed to parse fork response")
+        return
+    }
+    let fpath_ns = j_str(forked, "path_with_namespace")
+    let web = j_str(forked, "web_url")
+    let ssh = j_str(forked, "ssh_url_to_repo")
+    let http = j_str(forked, "http_url_to_repo")
+    r.writeln("✓ Created fork ${fpath_ns}.")
+    let protocol = cfg.host_value(source.host.clone(), "git_protocol")
+    let clone_url = if protocol == "ssh" && ssh != "" {
+        ssh.clone()
+    } else if http != "" {
+        http.clone()
+    } else {
+        ssh.clone()
+    }
+    if p.bool_of("clone") {
+        if web != "" { r.writeln("Fork URL: ${web}") }
+        if clone_url != "" {
+            r.writeln("Clone URL: ${clone_url}")
+            r.writeln("Run: git clone ${clone_url}")
+        }
+    } else if p.bool_of("remote") && clone_url != "" {
+        r.writeln("Run: git remote add <name> ${clone_url}")
+    }
+}
+
+// ---------- clone ----------
+
+fn repo_clone_group(cfg: Config, p: Parsed, group: str, dir: str, repo_flag: str, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let t = target_for(cfg, repo_flag.clone(), "")
+    let gres = repo_send(t, "GET", "groups/${pct_encode(group.clone())}", Body.None)
+    let greply = match gres {
+        .Ok(x) => x,
+        .Err(msg) => {
+            r.fail(msg)
+            return
+        },
+    }
+    if !status_ok(greply) {
+        if greply.status == 404 { r.fail("no group matching path ${group}") } else { r.fail(reply_error(greply)) }
+        return
+    }
+    let .Some(gj) = reply_json(greply) else {
+        r.fail("invalid group response")
+        return
+    }
+    let gid = j_int(gj, "id")
+    let per_page = p.u64_of("per-page", 30)
+    let base: Vec<(str, str)> = []
+    base.push(("page".clone(), "1".clone()))
+    base.push(("per_page".clone(), "${per_page}"))
+    if !p.has("include-subgroups") || p.bool_of("include-subgroups") {
+        base.push(("include_subgroups".clone(), "true".clone()))
+    }
+    if p.has("with-shared") && !p.bool_of("with-shared") {
+        base.push(("with_shared".clone(), "false".clone()))
+    }
+    if p.has("archived") { base.push(("archived".clone(), repo_bool_str(p.bool_of("archived")))) }
+    if p.has("active") { base.push(("active".clone(), repo_bool_str(p.bool_of("active")))) }
+    if p.bool_of("mine") { base.push(("owned".clone(), "true".clone())) }
+    if p.bool_of("with-mr-enabled") { base.push(("with_merge_requests_enabled".clone(), "true".clone())) }
+    if p.bool_of("with-issues-enabled") { base.push(("with_issues_enabled".clone(), "true".clone())) }
+    let vis = p.value("visibility", "")
+    if vis != "" { base.push(("visibility".clone(), vis.clone())) }
+    let endpoint = "groups/${gid}/projects"
+    let paginate = p.bool_of("paginate")
+    let projects: Vec<J> = []
+    let cur_page = p.u64_of("page", 1)
+    let next_url = "".clone()
+    let more = true
+    while more {
+        let path = if next_url != "" {
+            next_url.clone()
+        } else {
+            let pairs: Vec<(str, str)> = []
+            for kv in base {
+                if kv.0 == "page" { pairs.push(("page".clone(), "${cur_page}")) } else { pairs.push(kv.clone()) }
+            }
+            "${endpoint}?${query_from_pairs(pairs)}"
+        }
+        let res = repo_send(t, "GET", path, Body.None)
+        let reply = match res {
+            .Ok(x) => x,
+            .Err(msg) => {
+                r.fail(msg)
+                return
+            },
+        }
+        if !repo_check(mut r, reply, "") { return }
+        let .Some(root) = reply_json(reply) else {
+            r.fail("failed to parse projects response")
+            return
+        }
+        let items: Vec<J> = match root {
+            .Arr(xs) => xs,
+            _ => [],
+        }
+        let got = items.len()
+        for item in items { projects.push(item.clone()) }
+        if !paginate || got == 0 {
+            more = false
+        } else {
+            let xnext = repo_header_str(reply, "X-Next-Page")
+            if xnext != "" {
+                let np = parse_u64(xnext) ?? 0
+                if np == 0 || np == cur_page {
+                    more = false
+                } else {
+                    next_url = "".clone()
+                    cur_page = np
+                }
+            } else {
+                let link = repo_header_str(reply, "Link")
+                if link == "" {
+                    more = false
+                } else {
+                    match link_next(link) {
+                        .Some(u) => next_url = u,
+                        .None => more = false,
+                    }
+                }
+            }
+        }
+    }
+    if projects.len() == 0 {
+        r.fail("Group \"${group}\" does not have any projects.")
+        return
+    }
+    let protocol = cfg.host_value(t.host.clone(), "git_protocol")
+    for project in projects {
+        let path_ns = j_str(project, "path_with_namespace")
+        let proj_path = j_str(project, "path")
+        let ssh = j_str(project, "ssh_url_to_repo")
+        let http = j_str(project, "http_url_to_repo")
+        let url = if protocol == "ssh" && ssh != "" { ssh.clone() } else if http != "" { http.clone() } else { ssh.clone() }
+        if url == "" { continue }
+        let target_dir = if p.bool_of("preserve-namespace") {
+            if dir != "" { "${dir}/${path_ns}" } else { path_ns.clone() }
+        } else if dir != "" {
+            "${dir}/${proj_path}"
+        } else {
+            "".clone()
+        }
+        if target_dir != "" {
+            r.writeln("git clone ${url} ${target_dir}")
+        } else {
+            r.writeln("git clone ${url}")
+        }
+    }
+}
+
+fn repo_clone(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [
+        val("group", 'g'),
+        sw("preserve-namespace", 'p'),
+        sw("leaf-group", 0),
+        sw("active", 0),
+        sw("archived", 'a'),
+        sw("include-subgroups", 'G'),
+        val("exclude-subgroup", 0),
+        sw("mine", 'm'),
+        val("visibility", 'v'),
+        sw("with-issues-enabled", 'I'),
+        sw("with-mr-enabled", 'M'),
+        sw("with-shared", 'S'),
+        sw("paginate", 0),
+        val("page", 0),
+        val("per-page", 0),
+        sw("wiki", 0),
+        val("repo", 'R'),
+    ]
+    let parsed = match repo_flags(args, specs, mut r) { .Some(x) => x, .None => return }
+    let p = parsed
+    if p.help() {
+        repo_sub_help(mut r, "clone")
+        return
+    }
+    let group = p.value("group", "")
+    let repo_flag = p.value("repo", "")
+    let repo_arg = "".clone()
+    let dir = "".clone()
+    if group != "" {
+        if p.rest.len() >= 1 { dir = p.rest[0].clone() }
+    } else {
+        if p.rest.len() >= 1 {
+            repo_arg = p.rest[0].clone()
+            if p.rest.len() >= 2 { dir = p.rest[1].clone() }
+        } else if repo_flag != "" {
+            repo_arg = repo_flag.clone()
+        }
+    }
+    if p.bool_of("leaf-group") && (group == "" || !p.bool_of("preserve-namespace")) {
+        r.fail("--leaf-group requires --group and --preserve-namespace")
+        return
+    }
+    if repo_arg == "" && group == "" {
+        r.fail("specify repository argument, or use the --group flag to specify a group to clone all repos from the group")
+        return
+    }
+    if group != "" {
+        repo_clone_group(cfg, p, group, dir, repo_flag, mut r)
+        return
+    }
+    let source_opt = repo_lookup_spec(cfg, repo_arg.clone(), true, mut r)
+    let .Some(source) = source_opt else { return }
+    let t = target_for(cfg, repo_flag.clone(), source.host.clone())
+    let res = repo_send(t, "GET", "${project_path(source)}?license=true&with_custom_attributes=true", Body.None)
+    let reply = match res {
+        .Ok(x) => x,
+        .Err(msg) => {
+            r.fail(msg)
+            return
+        },
+    }
+    if !status_ok(reply) {
+        r.fail("failed to find project ${source.full}: ${reply_error(reply)}")
+        return
+    }
+    let .Some(project) = reply_json(reply) else {
+        r.fail("failed to find project ${source.full}")
+        return
+    }
+    let protocol = cfg.host_value(source.host.clone(), "git_protocol")
+    let ssh = j_str(project, "ssh_url_to_repo")
+    let http = j_str(project, "http_url_to_repo")
+    let path_ns = j_str(project, "path_with_namespace")
+    let url = "".clone()
+    if p.bool_of("wiki") {
+        let access = j_str(project, "wiki_access_level")
+        if access == "disabled" {
+            r.fail("wiki is not enabled for ${path_ns}")
+            return
+        }
+        let base_url = if protocol == "ssh" && ssh != "" { ssh.clone() } else if http != "" { http.clone() } else { ssh.clone() }
+        if base_url == "" {
+            r.fail("failed to determine wiki URL for ${path_ns}")
+            return
+        }
+        if base_url.ends_with(".git") {
+            url = "${base_url[0..base_url.len() - 4]}.wiki.git"
+        } else {
+            url = "${base_url}.wiki.git"
+        }
+    } else {
+        if protocol == "ssh" && ssh != "" {
+            url = ssh.clone()
+        } else if http != "" {
+            url = http.clone()
+        } else {
+            url = ssh.clone()
+        }
+    }
+    if url == "" {
+        r.fail("failed to determine clone URL for ${path_ns}")
+        return
+    }
+    r.writeln("Clone URL: ${url}")
+    if dir != "" {
+        r.writeln("Run: git clone ${url} ${dir}")
+    } else {
+        r.writeln("Run: git clone ${url}")
+    }
+}
+
+// ---------- delete ----------
+
+fn repo_delete(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [val("repo", 'R'), sw("yes", 'y')]
+    let parsed = match repo_flags(args, specs, mut r) { .Some(x) => x, .None => return }
+    let p = parsed
+    if p.help() {
+        repo_sub_help(mut r, "delete")
+        return
+    }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let repo_flag = p.value("repo", "")
+    let target_repo: RepoRef = if p.rest.len() == 1 {
+        let a = p.rest[0].trim().clone()
+        if a.contains("/") || a.contains("://") || a.starts_with("git@") {
+            let found = resolve_repo(cfg, a.clone())
+            let .Some(x) = found else {
+                r.fail("invalid project path: ${a}")
+                return
+            }
+            x
+        } else {
+            let base_opt = resolve_repo(cfg, repo_flag.clone())
+            let ns_host: (str, str) = match base_opt {
+                .Some(b) => (b.host.clone(), repo_owner_of(b.full.clone())),
+                .None => {
+                    let t0 = target_for(cfg, "", "")
+                    let ures = repo_send(t0, "GET", "user", Body.None)
+                    let urep = match ures {
+                        .Ok(x) => x,
+                        .Err(msg) => {
+                            r.fail(msg)
+                            return
+                        },
+                    }
+                    if !status_ok(urep) {
+                        r.fail(reply_error(urep))
+                        return
+                    }
+                    let .Some(uj) = reply_json(urep) else {
+                        r.fail("Failed to retrieve your current user.")
+                        return
+                    }
+                    (cfg.default_host.clone(), j_str(uj, "username"))
+                },
+            }
+            let (host, ns) = ns_host
+            if ns == "" {
+                r.fail("could not determine namespace for \"${a}\"")
+                return
+            }
+            repo_ref(host, "${ns}/${a}")
+        }
+    } else {
+        let found = repo_repo_flag(cfg, repo_flag.clone(), mut r)
+        let .Some(x) = found else { return }
+        x
+    }
+    if !p.bool_of("yes") {
+        r.fail("--yes or -y flag is required when not running interactively")
+        return
+    }
+    let t = target_for(cfg, repo_flag.clone(), target_repo.host.clone())
+    let res = repo_send(t, "DELETE", project_path(target_repo), Body.None)
+    let reply = match res {
+        .Ok(x) => x,
+        .Err(msg) => {
+            r.fail(msg)
+            return
+        },
+    }
+    if !status_ok(reply) {
+        if reply.status == 401 {
+            r.fail("you are not authorized to delete ${target_repo.full}; check your token used for glab and make sure it has the `api` and `write_repository` scopes enabled")
+        } else {
+            r.fail(reply_error(reply))
+        }
+        return
+    }
+}
+
+// ---------- contributors ----------
+
+fn repo_contributors(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [
+        val("order", 'o'),
+        val("sort", 's'),
+        val("page", 'p'),
+        val("per-page", 'P'),
+        val("output", 'F'),
+        val("jq", 0),
+        val("repo", 'R'),
+    ]
+    let parsed = match repo_flags(args, specs, mut r) { .Some(x) => x, .None => return }
+    let p = parsed
+    if p.help() {
+        repo_sub_help(mut r, "contributors")
+        return
+    }
+    if p.rest.len() > 0 {
+        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let fmt_opt = repo_fmt(p, mut r)
+    let .Some((fmt, jq)) = fmt_opt else { return }
+    let repo_opt = repo_repo_flag(cfg, p.value("repo", ""), mut r)
+    let .Some(repo) = repo_opt else { return }
+    let t = target_for(cfg, p.value("repo", ""), repo.host.clone())
+    let order = p.value("order", "commits")
+    let sort_val = p.value("sort", "")
+    let final_sort = if order == "commits" && sort_val == "" { "desc".clone() } else { sort_val.clone() }
+    let page = p.u64_of("page", 1)
+    let per_page = p.u64_of("per-page", 30)
+    let qp: Vec<(str, str)> = [
+        ("order_by".clone(), order.clone()),
+        ("page".clone(), "${page}"),
+        ("per_page".clone(), "${per_page}"),
+    ]
+    if final_sort != "" { qp.push(("sort".clone(), final_sort.clone())) }
+    let path = "${project_path(repo)}/repository/contributors?${query_from_pairs(qp)}"
+    let res = repo_send(t, "GET", path, Body.None)
+    let reply = match res {
+        .Ok(x) => x,
+        .Err(msg) => {
+            r.fail(msg)
+            return
+        },
+    }
+    if !repo_check(mut r, reply, "") { return }
+    if fmt == "json" {
+        let _ = repo_emit_json(mut r, reply.body.view_of(), jq)
+        return
+    }
+    let .Some(root) = reply_json(reply) else {
+        r.fail("failed to parse contributors response")
+        return
+    }
+    let users: Vec<J> = match root {
+        .Arr(xs) => xs,
+        _ => [],
+    }
+    let total = repo_header_u64(reply, "X-Total")
+    let n = users.len()
+    let noun = if total != 0 {
+        if total == 1 { "contributor".clone() } else { "contributors".clone() }
+    } else if n == 1 { "contributor".clone() } else { "contributors".clone() }
+    let count = if total != 0 { "${n} of ${total}" } else { "${n}" }
+    let page_info = if page != 0 { "(Page ${page})" } else { "".clone() }
+    let title = "Showing ${count} ${noun} on ${repo.full}. ${page_info}\n"
+    let rows: Vec<Vec<str>> = []
+    for u in users {
+        let row: Vec<str> = [
+            j_str(u, "name"),
+            j_str(u, "email"),
+            "${j_int(u, "commits")} commits",
+        ]
+        rows.push(row)
+    }
+    let head: Vec<str> = []
+    let table = repo_table(head, rows)
+    r.write("${title}\n${table}\n")
+}
+
+// ---------- archive ----------
+
+fn repo_archive(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [val("format", 'f'), val("sha", 's'), val("repo", 'R')]
+    let parsed = match repo_flags(args, specs, mut r) { .Some(x) => x, .None => return }
+    let p = parsed
+    if p.help() {
+        repo_sub_help(mut r, "archive")
+        return
+    }
+    if p.rest.len() > 2 {
+        r.fail("accepts at most 2 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let format = p.value("format", "zip")
+    let ok_fmt = format == "tar.gz" || format == "tar.bz2" || format == "tbz" || format == "tbz2" || format == "tb2" || format == "bz2" || format == "tar" || format == "zip"
+    if !ok_fmt {
+        r.fail("format must be one of tar.gz,tar.bz2,tbz,tbz2,tb2,bz2,tar,zip")
+        return
+    }
+    let repo_flag = p.value("repo", "")
+    let repo: RepoRef = if p.rest.len() >= 1 {
+        let found = repo_lookup_spec(cfg, p.rest[0].clone(), false, mut r)
+        let .Some(x) = found else { return }
+        x
+    } else {
+        let found = repo_repo_flag(cfg, repo_flag.clone(), mut r)
+        let .Some(x) = found else { return }
+        x
+    }
+    let dir_arg = if p.rest.len() >= 2 { p.rest[1].trim().clone() } else { "".clone() }
+    let t = target_for(cfg, repo_flag.clone(), repo.host.clone())
+    let sha = p.value("sha", "")
+    let q = if sha != "" { "?sha=${pct_encode(sha.clone())}" } else { "".clone() }
+    let path = "${project_path(repo)}/repository/archive.${format}${q}"
+    let res = repo_send(t, "GET", path, Body.None)
+    let reply = match res {
+        .Ok(x) => x,
+        .Err(msg) => {
+            r.fail("failed to get archive: ${msg}")
+            return
+        },
+    }
+    if !status_ok(reply) {
+        r.fail("failed to get archive: ${reply_error(reply)}")
+        return
+    }
+    let archive_name = if dir_arg != "" {
+        "${dir_arg}.${format}"
+    } else {
+        "${replace_all(repo.full.clone(), "/", "-")}.${format}"
+    }
+    if !repo_write_file(archive_name.clone(), reply.body.view_of()) {
+        r.fail("failed to create repository archive: ${archive_name}")
+        return
+    }
+    r.writeln("")
+    r.writeln("Complete... ${archive_name}")
+}
+
+// ---------- remote ----------
+
+fn repo_remote_add(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: [FlagSpec] = [val("name", 'n'), val("protocol", 'p')]
+    let parsed = match repo_flags(args, specs, mut r) { .Some(x) => x, .None => return }
+    let p = parsed
+    if p.help() {
+        r.write("Add a Git remote for a GitLab project.\n\nUsage:\n  glab repo remote add <namespace/project> [flags]\n\nFlags:\n")
+        r.write("  -n, --name string      Name for the remote (default: first path component).\n")
+        r.write("  -p, --protocol string  Git protocol: ssh, https.\n")
+        r.write("  -h, --help             Show help for this command.\n")
+        return
+    }
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let project_id = p.rest[0].trim().clone()
+    let remote_name = if p.value("name", "") != "" { p.value("name", "") } else {
+        let slash = project_id.find("/") ?? project_id.len()
+        project_id[0..slash].clone()
+    }
+    let host = match resolve_repo(cfg, project_id.clone()) {
+        .Some(rr) => rr.host.clone(),
+        .None => cfg.default_host.clone(),
+    }
+    let proto_cfg = cfg.host_value(host.clone(), "git_protocol")
+    let protocol = if p.value("protocol", "") != "" {
+        p.value("protocol", "")
+    } else if proto_cfg != "" {
+        proto_cfg.clone()
+    } else {
+        "https".clone()
+    }
+    if protocol != "ssh" && protocol != "https" {
+        r.fail("protocol must be 'ssh' or 'https', got \"${protocol}\"")
+        return
+    }
+    let cwd = env_text("PWD")
+    let start = if cwd != "" { cwd } else { ".".clone() }
+    let cfg_path = match git_dir_for(start) {
+        .Some(x) => x,
+        .None => {
+            r.fail("failed to list remotes: not a git repository")
+            return
+        },
+    }
+    let cfg_text = read_file_text(cfg_path.clone()) ?? "".clone()
+    let existing = git_config_remotes(cfg_text.clone())
+    for rm in existing {
+        if rm.0 == remote_name {
+            r.fail("remote \"${remote_name}\" already exists")
+            return
+        }
+    }
+    let t = target_for(cfg, project_id.clone(), host.clone())
+    let res = repo_send(t, "GET", "projects/${pct_encode(project_id.clone())}?license=true&with_custom_attributes=true", Body.None)
+    let reply = match res {
+        .Ok(x) => x,
+        .Err(msg) => {
+            r.fail("failed to find project \"${project_id}\": ${msg}")
+            return
+        },
+    }
+    if !status_ok(reply) {
+        r.fail("failed to find project \"${project_id}\": ${reply_error(reply)}")
+        return
+    }
+    let .Some(project) = reply_json(reply) else {
+        r.fail("failed to find project \"${project_id}\"")
+        return
+    }
+    let ssh = j_str(project, "ssh_url_to_repo")
+    let http = j_str(project, "http_url_to_repo")
+    let remote_url = if protocol == "ssh" && ssh != "" { ssh.clone() } else if http != "" { http.clone() } else { "".clone() }
+    if remote_url == "" {
+        r.fail("failed to add remote: could not determine remote URL")
+        return
+    }
+    let new_text = cfg_text.clone()
+    if new_text.len() > 0 && !new_text.ends_with("\n") { new_text.push("\n") }
+    new_text.push("[remote \"${remote_name}\"]\n\turl = ${remote_url}\n")
+    let ok = try {
+        std.sys.write_text(cfg_path.clone(), new_text.clone())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok {
+        r.fail("failed to add remote")
+        return
+    }
+    r.writeln("✓ Remote \"${remote_name}\" added using ${protocol} protocol.")
+}
+
+fn repo_remote(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+        repo_sub_help(mut r, "remote")
+        return
+    }
+    if args[0] == "add" {
+        let sub_args: [str] = args[1..args.len()]
+        repo_remote_add(sub_args, cfg, mut r)
+        return
+    }
+    r.fail("unknown command \"${args[0]}\" for \"glab repo remote\"")
+}
+
+// ---------- search ----------
+
+fn repo_search(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [
+        val("page", 'p'),
+        val("per-page", 'P'),
+        val("search", 's'),
+        val("output", 'F'),
+        val("jq", 0),
+        val("repo", 'R'),
+    ]
+    let parsed = match repo_flags(args, specs, mut r) { .Some(x) => x, .None => return }
+    let p = parsed
+    if p.help() {
+        repo_sub_help(mut r, "search")
+        return
+    }
+    if p.rest.len() > 0 {
+        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+        return
+    }
+    if !p.has("search") {
+        r.fail("required flag(s) \"search\" not set")
+        return
+    }
+    let fmt_opt = repo_fmt(p, mut r)
+    let .Some((fmt, jq)) = fmt_opt else { return }
+    let t = target_for(cfg, p.value("repo", ""), "")
+    let search = p.value("search", "")
+    let page = p.u64_of("page", 1)
+    let per_page = p.u64_of("per-page", 20)
+    let q = query_from_pairs([
+        ("page".clone(), "${page}"),
+        ("per_page".clone(), "${per_page}"),
+        ("scope".clone(), "projects".clone()),
+        ("search".clone(), search.clone()),
+    ])
+    let res = repo_send(t, "GET", "search?${q}", Body.None)
+    let reply = match res {
+        .Ok(x) => x,
+        .Err(msg) => {
+            r.fail(msg)
+            return
+        },
+    }
+    if !repo_check(mut r, reply, "") { return }
+    if fmt == "json" {
+        let _ = repo_emit_json(mut r, reply.body.view_of(), jq)
+        return
+    }
+    let .Some(root) = reply_json(reply) else {
+        r.fail("failed to parse search response")
+        return
+    }
+    let projects: Vec<J> = match root {
+        .Arr(xs) => xs,
+        _ => [],
+    }
+    let title = if projects.len() == 0 {
+        "No results found for \"${search}\"".clone()
+    } else {
+        "Showing results for \"${search}\"\n".clone()
+    }
+    let rows: Vec<Vec<str>> = []
+    for project in projects {
+        let description = j_str(project, "description")
+        let metadata = "${j_int(project, "star_count")} stars ${j_int(project, "forks_count")} forks ${j_int(project, "open_issues_count")} issues"
+        let row: Vec<str> = [
+            "${j_int(project, "id")}",
+            j_str(project, "path_with_namespace"),
+            description,
+            metadata,
+            repo_ago(j_str(project, "last_activity_at"), reply),
+        ]
+        rows.push(row)
+    }
+    let head: Vec<str> = [
+        "Project ID".clone(),
+        "Project path".clone(),
+        "Description".clone(),
+        "Stars, forks, open issues".clone(),
+        "Updated at".clone(),
+    ]
+    let table = repo_table(head, rows)
+    r.write("${title}\n${table}\n")
+}
+
+pub fn run_repo(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 {
+        repo_help(mut r)
+        return r.clone()
+    }
+    let sub = words[0].clone()
+    let args: [str] = words[1..words.len()]
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        repo_help(mut r)
+        return r.clone()
+    }
+    if sub == "view" {
+        repo_view(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "list" || sub == "ls" {
+        repo_list(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "create" {
+        repo_create(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "fork" {
+        repo_fork(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "clone" {
+        repo_clone(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "delete" {
+        repo_delete(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "contributors" || sub == "users" {
+        repo_contributors(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "archive" {
+        repo_archive(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "remote" {
+        repo_remote(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "search" || sub == "find" || sub == "lookup" {
+        repo_search(args, cfg, mut r)
+        return r.clone()
+    }
+    r.fail("unknown command \"${sub}\" for \"glab repo\"")
+    r.clone()
+}

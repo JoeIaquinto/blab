@@ -1,0 +1,1300 @@
+﻿/// Authentication, configuration, aliases, version and shell completion.
+namespace blab
+
+// ---------- shared helpers ----------
+
+const AC_VERSION_COMMIT: str = "891223a45"
+
+fn ac_stdin_text() -> str needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    let done = false
+    while !done {
+        let n = try { std.sys.Stdio.read_in(mut b)? } catch { std.sys.IoError { .. } => { done = true; 0 } }
+        if n == 0 { done = true }
+    }
+    let s = b.to_str() ?? ""
+    s.trim().clone()
+}
+
+fn ac_config_dir(cfg: Config) -> str needs { std.sys.Env, std.sys.Fs } {
+    if cfg.dir.len() > 0 { return cfg.dir.clone() }
+    let c = load_config()
+    c.dir.clone()
+}
+
+fn ac_config_file(cfg: Config) -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = ac_config_dir(cfg)
+    "$dir/config.yml"
+}
+
+fn ac_ensure_dir(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.len() == 0 { return false }
+    if file_exists(dir.clone()) { return true }
+    try {
+        std.sys.Fs.make_dir_all(dir.clone())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn ac_write_text(path: str, text: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        std.sys.write_text(path.clone(), text.clone())?
+        .None
+    } catch { std.sys.IoError { .. } => .Some("could not write $path") }
+}
+
+fn ac_yaml_scalar(s: str) -> str {
+    let n = s.len()
+    if n == 0 { return "".clone() }
+    let d: [u8] = s
+    let c0 = d[0]
+    let need = false
+    if c0 == ' ' || c0 == '!' || c0 == '&' || c0 == '*' || c0 == '#' || c0 == '{' || c0 == '[' || c0 == ']' || c0 == '}' || c0 == ',' || c0 == '|' || c0 == '>' || c0 == '@' || c0 == '`' || c0 == '"' || c0 == '\'' || c0 == '%' || c0 == '?' || c0 == ':' {
+        need = true
+    }
+    if c0 == '-' {
+        if n == 1 || d[1] == ' ' { need = true }
+    }
+    let i: u64 = 0
+    while i < n {
+        let c = d[i]
+        if c == '\n' || c == '\r' || c == '\t' || c == '"' || c == '\'' || c == '\\' || c == '#' || c == '{' || c == '}' || c == '[' || c == ']' || c == '&' || c == '*' || c == '!' || c == '|' || c == '>' || c == '%' || c == '@' || c == '`' {
+            need = true
+        }
+        if c == ':' {
+            if i + 1 == n || d[i + 1] == ' ' { need = true }
+        }
+        i += 1
+    }
+    if !need { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    i = 0
+    while i < n {
+        let c = d[i]
+        if c == '"' { out.push_str("\\\"") }
+        else if c == '\\' { out.push_str("\\\\") }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c == '\t' { out.push_str("\\t") }
+        else { out.push_byte(c) }
+        i += 1
+    }
+    out.push_byte('"')
+    out.to_str() ?? s.clone()
+}
+
+fn ac_alias_scalar(s: str) -> str {
+    let n = s.len()
+    if n == 0 { return "''".clone() }
+    let d: [u8] = s
+    let need = false
+    if d[0] == ' ' || d[n - 1] == ' ' { need = true }
+    let i: u64 = 0
+    while i < n {
+        let c = d[i]
+        if c == '!' || c == '#' || c == ':' || c == '|' || c == '>' || c == '&' || c == '*' || c == '%' || c == '@' || c == '`' || c == '{' || c == '}' || c == '[' || c == ']' || c == '"' || c == '\'' || c == '\\' || c == '\n' || c == '\r' || c == '\t' {
+            need = true
+        }
+        i += 1
+    }
+    if !need { return s.clone() }
+    if !s.contains("'") {
+        return "'$s'"
+    }
+    ac_yaml_scalar(s)
+}
+
+fn ac_render_config(entries: [Setting]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < entries.len() {
+        let p = entries[i].path.clone()
+        if !p.contains("\n") && p != "hosts" {
+            out.push_str(p.clone())
+            out.push_byte(':')
+            if entries[i].value.len() > 0 {
+                out.push_byte(' ')
+                out.push_str(ac_yaml_scalar(entries[i].value.clone()))
+            }
+            out.push_byte('\n')
+        }
+        i += 1
+    }
+    let hosts: Vec<str> = []
+    i = 0
+    while i < entries.len() {
+        let p = entries[i].path.clone()
+        if p.starts_with("hosts\n") {
+            let rest = p[6..p.len()].clone()
+            let cut = rest.find("\n") ?? rest.len()
+            let h = rest[0..cut].clone()
+            if h.len() > 0 && !hosts.contains(h.clone()) { hosts.push(h) }
+        }
+        i += 1
+    }
+    if hosts.len() > 0 {
+        out.push_str("hosts:\n")
+        let hi: u64 = 0
+        while hi < hosts.len() {
+            let h = hosts[hi].clone()
+            let prefix = "hosts\n$h\n"
+            let has_children = false
+            i = 0
+            while i < entries.len() {
+                if entries[i].path.starts_with(prefix.clone()) { has_children = true }
+                i += 1
+            }
+            if has_children {
+                out.push_str("    ")
+                out.push_str(ac_yaml_scalar(h.clone()))
+                out.push_str(":\n")
+                i = 0
+                while i < entries.len() {
+                    let p = entries[i].path.clone()
+                    if p.starts_with(prefix.clone()) {
+                        let key = p[prefix.len()..p.len()].clone()
+                        if !key.contains("\n") {
+                            out.push_str("        ")
+                            out.push_str(key.clone())
+                            out.push_byte(':')
+                            if entries[i].value.len() > 0 {
+                                out.push_byte(' ')
+                                out.push_str(ac_yaml_scalar(entries[i].value.clone()))
+                            }
+                            out.push_byte('\n')
+                        }
+                    }
+                    i += 1
+                }
+            } else {
+                out.push_str("    ")
+                out.push_str(h.clone())
+                out.push_str(":\n")
+            }
+            hi += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn ac_save_config_file(dir: str, entries: [Setting]) -> Option<str> needs { std.sys.Fs } {
+    if !ac_ensure_dir(dir.clone()) {
+        return .Some("could not create the configuration directory $dir")
+    }
+    let path = "$dir/config.yml"
+    let text = ac_render_config(entries)
+    match ac_write_text(path, text) {
+        .None => .None,
+        .Some(_) => .Some("failed to write config: $dir/config.yml"),
+    }
+}
+
+fn ac_load_entries(cfg: Config) -> Vec<Setting> needs { std.sys.Env, std.sys.Fs } {
+    let path = ac_config_file(cfg)
+    let text = read_file_text(path) ?? ""
+    parse_yaml(text)
+}
+
+fn ac_set_setting(entries: Vec<Setting>, path: str, value: str) -> Vec<Setting> {
+    let out: Vec<Setting> = []
+    let placed = false
+    for e in entries {
+        if e.path == path {
+            if !placed {
+                if value.len() > 0 {
+                    out.push(Setting { path: path.clone(), value: value.clone() })
+                }
+                placed = true
+            }
+        } else {
+            out.push(Setting { path: e.path.clone(), value: e.value.clone() })
+        }
+    }
+    if !placed && value.len() > 0 {
+        out.push(Setting { path: path.clone(), value: value.clone() })
+    }
+    out
+}
+
+fn ac_entries_get(entries: [Setting], path: str) -> str {
+    let i: u64 = 0
+    while i < entries.len() {
+        if entries[i].path == path { return entries[i].value.clone() }
+        i += 1
+    }
+    "".clone()
+}
+
+fn ac_ensure_host(entries: Vec<Setting>, hkey: str) -> Vec<Setting> {
+    let prefix = "hosts\n$hkey\n"
+    let exact = "hosts\n$hkey"
+    let found = false
+    let out: Vec<Setting> = []
+    for e in entries {
+        if e.path == exact || e.path.starts_with(prefix.clone()) { found = true }
+        out.push(Setting { path: e.path.clone(), value: e.value.clone() })
+    }
+    if found { return out }
+    out.push(Setting { path: exact, value: "" })
+    out
+}
+
+fn ac_existing_host_key(entries: [Setting], host: str) -> str {
+    let want = normal_host(host)
+    let i: u64 = 0
+    while i < entries.len() {
+        let p = entries[i].path.clone()
+        if p.starts_with("hosts\n") {
+            let rest = p[6..p.len()].clone()
+            let cut = rest.find("\n") ?? rest.len()
+            let h = rest[0..cut].clone()
+            if h.len() > 0 && normal_host(h.clone()) == want { return h }
+        }
+        i += 1
+    }
+    host.clone()
+}
+
+fn ac_cfg_host_value(cfg: Config, host: str, key: str) -> str {
+    let hk = host_key_for(cfg, host)
+    cfg.host_value(hk, key)
+}
+
+fn ac_cfg_global_value(cfg: Config, key: str) -> str {
+    cfg.global_value(key)
+}
+
+fn ac_canonical_key(key: str) -> str {
+    let k = ascii_lower(key.trim().clone())
+    if k == "visual" || k == "glab_editor" { return "editor" }
+    if k == "gitlab_host" || k == "gitlab_uri" || k == "gl_host" { return "host" }
+    if k == "prompt_disabled" { return "no_prompt" }
+    if k == "gitlab_token" || k == "oauth_token" { return "token" }
+    if k == "gitlab_api_host" { return "api_host" }
+    if k == "gitlab_ssh_host" { return "ssh_host" }
+    if k == "gitlab_subfolder" { return "subfolder" }
+    if k == "git_remote_url_var" || k == "git_remote_alias" || k == "remote_nickname" || k == "git_remote_nickname" { return "remote_alias" }
+    k
+}
+
+fn ac_is_known_key(k: str) -> bool {
+    for x in ["git_protocol", "branch_prefix", "remote_alias", "editor", "browser", "glab_pager", "debug", "glamour_style", "color", "glamour_style_auto_migrated", "check_update", "last_update_check_timestamp", "show_whats_new", "last_seen_version", "last_whatsnew_version", "notify_skill_updates", "no_minder_prompt", "minder_prompt_snoozed_at", "display_hyperlinks", "host", "no_prompt", "telemetry", "duo_cli_auto_run", "duo_cli_auto_download", "duo_cli_binary_path", "duo_cli_binary_version", "duo_cli_binary_checksum", "duo_cli_last_update_check", "orbit_cli_auto_run", "orbit_cli_auto_download", "orbit_cli_binary_path", "orbit_cli_binary_version", "orbit_cli_binary_checksum", "orbit_cli_last_update_check", "minder_cli_auto_run", "minder_cli_auto_download", "minder_cli_binary_path", "minder_cli_binary_version", "minder_cli_binary_checksum", "minder_cli_last_update_check", "api_protocol", "api_host", "subfolder", "ssh_host", "token", "job_token", "user", "client_id", "use_keyring", "proxy", "ca_cert", "client_cert", "client_key", "client_cert_password", "skip_tls_verify", "container_registry_domains", "artifact_central_domains", "custom_headers", "is_oauth2", "oauth2_refresh_token", "oauth2_expiry_date", "oauth2_issuing_client_id", "refresh_token"] {
+        if x == k { return true }
+    }
+    false
+}
+
+fn ac_default_value(k: str) -> str {
+    if k == "git_protocol" { return "ssh" }
+    if k == "glamour_style" { return "auto" }
+    if k == "color" { return "auto" }
+    if k == "debug" { return "false" }
+    if k == "glamour_style_auto_migrated" { return "false" }
+    if k == "check_update" { return "true" }
+    if k == "show_whats_new" { return "true" }
+    if k == "last_seen_version" { return "v1.100.0" }
+    if k == "last_whatsnew_version" { return "v1.100.0" }
+    if k == "notify_skill_updates" { return "true" }
+    if k == "no_minder_prompt" { return "false" }
+    if k == "display_hyperlinks" { return "true" }
+    if k == "host" { return "gitlab.com" }
+    if k == "no_prompt" { return "false" }
+    if k == "telemetry" { return "true" }
+    if k == "api_protocol" { return "https" }
+    if k == "container_registry_domains" { return "gitlab.com,gitlab.com:443,registry.gitlab.com" }
+    "".clone()
+}
+
+fn ac_env_value(k: str) -> str needs { std.sys.Env } {
+    if k == "git_protocol" { return env_first(["GLAB_GIT_PROTOCOL", "GIT_PROTOCOL"]) }
+    if k == "debug" { return env_first(["GLAB_DEBUG"]) }
+    if k == "glamour_style" { return env_first(["GLAB_GLAMOUR_STYLE", "GLAMOUR_STYLE"]) }
+    if k == "color" { return env_first(["GLAB_COLOR"]) }
+    if k == "editor" { return env_first(["GLAB_EDITOR", "VISUAL", "EDITOR"]) }
+    if k == "browser" { return env_first(["GLAB_BROWSER", "BROWSER"]) }
+    if k == "glab_pager" { return env_first(["GLAB_PAGER"]) }
+    if k == "host" { return env_first(["GITLAB_HOST", "GITLAB_URI", "GL_HOST"]) }
+    if k == "token" { return env_first(["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN"]) }
+    if k == "api_protocol" { return env_first(["GLAB_API_PROTOCOL", "API_PROTOCOL"]) }
+    if k == "api_host" { return env_first(["GITLAB_API_HOST"]) }
+    if k == "subfolder" { return env_first(["GITLAB_SUBFOLDER"]) }
+    if k == "ssh_host" { return env_first(["GITLAB_SSH_HOST"]) }
+    if k == "check_update" { return env_first(["GLAB_CHECK_UPDATE", "CHECK_UPDATE"]) }
+    if k == "no_prompt" { return env_first(["GLAB_NO_PROMPT", "NO_PROMPT", "PROMPT_DISABLED"]) }
+    if k == "telemetry" { return env_first(["GLAB_SEND_TELEMETRY"]) }
+    if k == "display_hyperlinks" { return env_first(["GLAB_DISPLAY_HYPERLINKS", "DISPLAY_HYPERLINKS"]) }
+    if k == "skip_tls_verify" { return env_first(["GLAB_SKIP_TLS_VERIFY", "SKIP_TLS_VERIFY"]) }
+    if k == "proxy" { return env_first(["GLAB_PROXY"]) }
+    if k == "ca_cert" { return env_first(["GLAB_CA_CERT", "CA_CERT"]) }
+    if k == "client_cert" { return env_first(["GLAB_CLIENT_CERT", "CLIENT_CERT"]) }
+    if k == "client_key" { return env_first(["GLAB_CLIENT_KEY", "CLIENT_KEY"]) }
+    if k == "client_id" { return env_first(["GITLAB_CLIENT_ID"]) }
+    if k == "container_registry_domains" { return env_first(["GLAB_CONTAINER_REGISTRY_DOMAINS", "CONTAINER_REGISTRY_DOMAINS"]) }
+    if k == "branch_prefix" { return env_first(["GLAB_BRANCH_PREFIX", "BRANCH_PREFIX"]) }
+    if k == "remote_alias" { return env_first(["GLAB_REMOTE_ALIAS", "GIT_REMOTE_URL_VAR", "GIT_REMOTE_ALIAS", "REMOTE_ALIAS", "REMOTE_NICKNAME", "GIT_REMOTE_NICKNAME"]) }
+    "".clone()
+}
+
+fn ac_get_value(cfg: Config, host: str, key_in: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let k = ac_canonical_key(key_in)
+    let ev = ac_env_value(k.clone())
+    if ev != "" { return ev }
+    if host != "" {
+        let hv = ac_cfg_host_value(cfg, host.clone(), k.clone())
+        if hv != "" { return hv }
+    }
+    let gv = ac_cfg_global_value(cfg, k.clone())
+    if gv != "" { return gv }
+    ac_default_value(k)
+}
+
+fn ac_fetch_user(t: Target) -> (bool, str, str) needs { http.Client } {
+    let reply: Option<Reply> = try { .Some(api_get(t, "user")?) } catch { NetErr { message } => return (false, "", message) }
+    let .Some(rp) = reply else { return (false, "", "request failed") }
+    if !status_ok(rp) {
+        let msg = error_message(rp)
+        let detail = if msg != "" { "GET ${rp.url}: ${rp.status} {message: ${msg}}" } else { "GET ${rp.url}: ${rp.status}" }
+        return (false, "", detail)
+    }
+    match reply_json(rp) {
+        .Some(j) => {
+            let u = j_str(j, "username")
+            if u != "" { return (true, u, "") }
+            (false, "", "response did not include a username")
+        },
+        .None => (false, "", "response was not valid JSON"),
+    }
+}
+
+// ---------- auth ----------
+
+const AC_AUTH_HELP: str = "Manage authentication for glab.\n\nUSAGE\n  glab auth <command> [flags]\n\nCOMMANDS\n  login     Authenticate with a GitLab instance.\n  logout    Log out from a GitLab instance.\n  status    View authentication status.\n\nFLAGS\n  -h --help   Show help for this command.\n"
+
+const AC_AUTH_STATUS_HELP: str = "USAGE\n  glab auth status [flags]\n\nFLAGS\n  -a --all         Check the authentication status of all configured instances.\n  -h --help        Show help for this command.\n  --hostname       Check the authentication status of a specific instance.\n  -F --output      Format output as: text, json. (text)\n  --jq             Filter JSON output with a jq expression.\n  -t --show-token  Display the authentication token.\n"
+
+const AC_AUTH_LOGIN_HELP: str = "USAGE\n  glab auth login [flags]\n\nFLAGS\n  -a --api-host                  Hostname for the API endpoint, if different from --hostname.\n  -p --api-protocol              API protocol. Options: https, http.\n  --container-registry-domains   Container registry and image dependency proxy domains, comma-separated.\n  --device                       Use the OAuth 2.0 device authorization flow.\n  -g --git-protocol              Git protocol. Options: ssh, https, http.\n  -h --help                      Show help for this command.\n  --hostname                     The hostname of the GitLab instance to authenticate with.\n  --insecure-storage             Store the token as plaintext in the configuration file.\n  -j --job-token                 CI job token.\n  --setup-git-credential-helper  Configure glab as the Git credential helper for this host.\n  --ssh-hostname                 SSH hostname for instances with a different SSH endpoint.\n  --stdin                        Read the token from standard input.\n  -t --token                     Your GitLab access token.\n  --use-keyring                  Store the token in your operating system's keyring.\n  --web                          Skip the login type prompt and use web/OAuth login.\n"
+
+const AC_AUTH_LOGOUT_HELP: str = "USAGE\n  glab auth logout [flags]\n\nFLAGS\n  -h --help     Show help for this command.\n  --hostname    The hostname of the GitLab instance.\n"
+
+fn ac_auth_status(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [val("hostname", 0), sw("show-token", 't'), sw("all", 'a'), val("output", 'F'), val("jq", 0)]
+    let p = try { parse_flags(args, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
+    if p.help() {
+        r.write(AC_AUTH_STATUS_HELP)
+        return r.clone()
+    }
+    let show_token = p.bool_of("show-token")
+    let all = p.bool_of("all")
+    let out_fmt = p.value("output", "text")
+    let jq = p.value("jq", "")
+    if out_fmt != "text" && out_fmt != "json" {
+        r.fail("invalid output format: $out_fmt")
+        return r.clone()
+    }
+    if p.has("jq") && out_fmt != "json" {
+        r.fail("using --jq requires --output=json (got \"$out_fmt\")")
+        return r.clone()
+    }
+    if show_token && out_fmt == "json" {
+        r.fail("--show-token cannot be used with --output json")
+        return r.clone()
+    }
+    if all && p.has("hostname") {
+        r.fail("if any flags in the group [all hostname] are set none of the others can be; [all hostname] were all set")
+        return r.clone()
+    }
+    let hosts: Vec<str> = []
+    for h in cfg.hosts { hosts.push(h.clone()) }
+    if hosts.len() == 0 && cfg.default_host != "" { hosts.push(cfg.default_host.clone()) }
+    if hosts.len() == 0 {
+        r.fail("no GitLab instances have been authenticated with glab; run `glab auth login` to authenticate")
+        return r.clone()
+    }
+    let want_host = p.value("hostname", "")
+    if want_host == "" && !all {
+        if cfg.default_host != "gitlab.com" { want_host = cfg.default_host.clone() }
+    }
+    if want_host != "" && !hosts.contains(want_host.clone()) {
+        r.fail("${want_host} has not been authenticated with glab; run `glab auth login --hostname ${want_host}` to authenticate")
+        return r.clone()
+    }
+    let results: Vec<J> = []
+    let failed = false
+    let di = 0
+    while di < hosts.len() {
+        let host = hosts[di].clone()
+        di += 1
+        if want_host != "" && host != want_host { continue }
+        let hk = host_key_for(cfg, host.clone())
+        let t = cfg.target(host.clone(), .None)
+        let git_proto = ac_cfg_host_value(cfg, host.clone(), "git_protocol")
+        let git_proto_final = if git_proto != "" { git_proto } else {
+            let gp = ac_cfg_global_value(cfg, "git_protocol")
+            if gp != "" { gp } else { "ssh".clone() }
+        }
+        let api_proto = ac_cfg_host_value(cfg, host.clone(), "api_protocol")
+        let api_proto_final = if api_proto != "" { api_proto } else { "https".clone() }
+        let subfolder = t.subfolder.clone()
+        let ssh_host = cfg.host_value(hk.clone(), "ssh_host")
+        let api_base = t.api_base(false)
+        let gql_base = t.api_base(true)
+        let file_token = cfg.host_value(hk.clone(), "token")
+        let tok = "".clone()
+        let token_source = "none".clone()
+        let src_label = "".clone()
+        if cfg.env_token != "" && cfg.is_trusted_host(host.clone()) {
+            tok = cfg.env_token.clone()
+            token_source = "environment".clone()
+            src_label = cfg.env_token_source.clone()
+        } else if file_token != "" {
+            tok = file_token.clone()
+            token_source = "config_file".clone()
+            src_label = "${ac_config_file(cfg)}"
+        }
+        let (ok, username, api_err) = ac_fetch_user(t)
+        let state = if ok { "success".clone() } else { "error".clone() }
+        if !ok { failed = true }
+        if out_fmt == "text" {
+            r.errln(host.clone())
+            if ok {
+                r.errln("  ✓ Logged in to $host as $username ($src_label)")
+            } else {
+                r.errln("  x $host: API call failed: $api_err")
+            }
+            if git_proto_final != "" {
+                r.errln("  ✓ Git operations for $host configured to use $git_proto_final protocol.")
+            }
+            if api_proto_final != "" {
+                r.errln("  ✓ API calls for $host are made over $api_proto_final protocol.")
+                r.errln("  ✓ REST API Endpoint: ${api_base}/")
+                r.errln("  ✓ GraphQL Endpoint: ${gql_base}/")
+            }
+            if subfolder != "" {
+                r.errln("  ✓ Subfolder: $subfolder")
+            }
+            if ssh_host != "" {
+                r.errln("  ✓ SSH Host: $ssh_host")
+            }
+            if token_source != "none" {
+                let display = if show_token { tok.clone() } else { "**************************".clone() }
+                if token_source == "environment" {
+                    r.errln("  ✓ Token found in environment variable $src_label: $display")
+                } else {
+                    r.errln("  ✓ Token found in configuration file (plaintext): $display")
+                    r.errln("  ! To store this token more securely, run glab auth login --hostname $host to move it into the operating system keyring.")
+                }
+            } else {
+                r.errln("  ! No token found (checked config file, keyring, and environment variables).")
+            }
+        } else {
+            let ps: Vec<Pair> = []
+            ps.push(Pair { key: "host".clone(), val: .Str(host.clone()) })
+            ps.push(Pair { key: "state".clone(), val: .Str(state.clone()) })
+            if ok { ps.push(Pair { key: "user".clone(), val: .Str(username.clone()) }) }
+            if !ok { ps.push(Pair { key: "error".clone(), val: .Str(api_err.clone()) }) }
+            ps.push(Pair { key: "token_source".clone(), val: .Str(token_source.clone()) })
+            if git_proto_final != "" { ps.push(Pair { key: "git_protocol".clone(), val: .Str(git_proto_final.clone()) }) }
+            if api_proto_final != "" { ps.push(Pair { key: "api_protocol".clone(), val: .Str(api_proto_final.clone()) }) }
+            ps.push(Pair { key: "api_endpoint".clone(), val: .Str("${api_base}/".clone()) })
+            ps.push(Pair { key: "graphql_endpoint".clone(), val: .Str("${gql_base}/".clone()) })
+            if subfolder != "" { ps.push(Pair { key: "subfolder".clone(), val: .Str(subfolder.clone()) }) }
+            if ssh_host != "" { ps.push(Pair { key: "ssh_host".clone(), val: .Str(ssh_host.clone()) }) }
+            results.push(.Obj(ps))
+        }
+    }
+    if out_fmt == "text" {
+        if cfg.env_token != "" {
+            r.errln("")
+            r.errln("! Token is from environment variable ${cfg.env_token_source}. This takes precedence over tokens stored in config or keyring.")
+            r.errln("  Run type glab to find the source: an alias such as 'op plugin run -- glab' means a wrapper (for example, a 1Password shell plugin) is injecting it, which is expected and needs no action.")
+            r.errln("  A plain path means it is set in your environment (for example, a shell profile such as ~/.bashrc or ~/.zshrc, or a CI/CD variable); remove it there so glab uses your stored credentials.")
+        }
+        if failed {
+            r.errln("  x could not authenticate to one or more of the configured GitLab instances.")
+            r.code = 1
+        }
+        return r.clone()
+    }
+    let obj: Vec<Pair> = []
+    obj.push(Pair { key: "hosts".clone(), val: .Arr(results) })
+    match emit_json_value(.Obj(obj), jq, mut r.out) {
+        .None => (),
+        .Some(msg) => r.fail(msg),
+    }
+    if failed { r.code = 1 }
+    r.clone()
+}
+
+fn ac_auth_login(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [val("hostname", 0), val("token", 't'), val("job-token", 'j'), sw("stdin", 0), sw("use-keyring", 0), sw("insecure-storage", 0), sw("web", 0), sw("device", 0), val("api-host", 'a'), val("api-protocol", 'p'), val("git-protocol", 'g'), val("ssh-hostname", 0), val("container-registry-domains", 0), sw("setup-git-credential-helper", 0)]
+    let p = try { parse_flags(args, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
+    if p.help() {
+        r.write(AC_AUTH_LOGIN_HELP)
+        return r.clone()
+    }
+    if p.rest.len() != 0 {
+        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+        return r.clone()
+    }
+    let chosen: u64 = 0
+    if p.has("token") { chosen += 1 }
+    if p.has("stdin") { chosen += 1 }
+    if p.has("job-token") { chosen += 1 }
+    if p.has("web") { chosen += 1 }
+    if p.has("device") { chosen += 1 }
+    if chosen > 1 {
+        r.fail("if any flags in the group [token stdin job-token web device] are set none of the others can be; [token stdin job-token web device] were all set")
+        return r.clone()
+    }
+    let web = p.bool_of("web")
+    let device = p.bool_of("device")
+    if web || device {
+        r.fail("interactive login requires a browser and is not supported by blab; use --token or --stdin")
+        return r.clone()
+    }
+    let token = p.value("token", "")
+    let job = p.value("job-token", "")
+    if p.bool_of("stdin") {
+        let got = ac_stdin_text()
+        if got == "" {
+            r.fail("'--stdin' received an empty token")
+            return r.clone()
+        }
+        token = got
+    }
+    if token == "" && job == "" {
+        if cfg.env_token != "" {
+            token = cfg.env_token.clone()
+        } else {
+            if std.sys.Stdio.is_tty(0) {
+                r.fail("interactive login requires a browser and is not supported by blab; use --token or --stdin")
+            } else {
+                r.fail("'--stdin', '--token', '--job-token', '--web', or '--device' required when not running interactively")
+            }
+            return r.clone()
+        }
+    }
+    let raw_host = p.value("hostname", "")
+    let host = "".clone()
+    let sub = "".clone()
+    if raw_host != "" {
+        let trimmed = raw_host.trim().clone()
+        let (_, h, s) = host_parts(trimmed)
+        host = h
+        sub = s
+        if host == "" {
+            r.fail("error parsing '--hostname': hostname cannot be empty")
+            return r.clone()
+        }
+    } else {
+        match resolve_repo(cfg, "") {
+            .Some(rr) => {
+                host = rr.host.clone()
+                if cfg.host_subfolder != "" { sub = cfg.host_subfolder.clone() }
+            },
+            .None => {
+                host = cfg.default_host.clone()
+                if cfg.host_subfolder != "" { sub = cfg.host_subfolder.clone() }
+            },
+        }
+    }
+    if host == "" {
+        r.fail("hostname cannot be empty")
+        return r.clone()
+    }
+    let api_host_flag = p.value("api-host", "")
+    if api_host_flag.contains("://") {
+        r.fail("error parsing '--api-host': value must be a hostname, not a URL. Use \"${api_host_flag}\" instead")
+        return r.clone()
+    }
+    let api_proto_flag = ascii_lower(p.value("api-protocol", ""))
+    let git_proto_flag = ascii_lower(p.value("git-protocol", ""))
+    let ssh_host_flag = p.value("ssh-hostname", "")
+    let cr_flag = p.value("container-registry-domains", "")
+    let entries0 = ac_load_entries(cfg)
+    let hkey = ac_existing_host_key(entries0, host.clone())
+    let entries = entries0
+    let auth_keys: [str] = ["token", "job_token", "is_oauth2", "oauth2_refresh_token", "oauth2_expiry_date", "oauth2_issuing_client_id"]
+    for ak in auth_keys {
+        entries = ac_set_setting(entries, "hosts\n$hkey\n$ak", "")
+    }
+    entries = ac_set_setting(entries, "hosts\n$hkey\nuse_keyring", "false")
+    if job != "" {
+        entries = ac_set_setting(entries, "hosts\n$hkey\njob_token", job.clone())
+    } else {
+        entries = ac_set_setting(entries, "hosts\n$hkey\ntoken", token.clone())
+    }
+    if api_host_flag != "" {
+        let (_, ah, _) = host_parts(api_host_flag.clone())
+        entries = ac_set_setting(entries, "hosts\n$hkey\napi_host", ah)
+    }
+    if sub != "" {
+        entries = ac_set_setting(entries, "hosts\n$hkey\nsubfolder", sub.clone())
+    }
+    if api_proto_flag != "" {
+        entries = ac_set_setting(entries, "hosts\n$hkey\napi_protocol", api_proto_flag.clone())
+    }
+    if git_proto_flag != "" {
+        entries = ac_set_setting(entries, "hosts\n$hkey\ngit_protocol", git_proto_flag.clone())
+    }
+    if ssh_host_flag != "" && ssh_host_flag != hkey {
+        entries = ac_set_setting(entries, "hosts\n$hkey\nssh_host", ssh_host_flag.clone())
+    }
+    let saved_domains = ac_entries_get(entries, "hosts\n$hkey\ncontainer_registry_domains")
+    let domains = if cr_flag != "" {
+        cr_flag.clone()
+    } else if saved_domains != "" {
+        saved_domains
+    } else if host.contains(":") {
+        "$host,registry.$host"
+    } else {
+        "$host,${host}:443,registry.$host"
+    }
+    entries = ac_set_setting(entries, "hosts\n$hkey\ncontainer_registry_domains", domains)
+    let scheme = if api_proto_flag != "" {
+        api_proto_flag.clone()
+    } else {
+        let sv = ac_cfg_host_value(cfg, host.clone(), "api_protocol")
+        if sv != "" { sv } else { "https".clone() }
+    }
+    let api_host = if api_host_flag != "" {
+        let (_, ah, _) = host_parts(api_host_flag.clone())
+        ah
+    } else {
+        let sav = cfg.host_value(hkey.clone(), "api_host")
+        if sav != "" { sav } else { host.clone() }
+    }
+    let subfolder_val = if sub != "" {
+        sub.clone()
+    } else {
+        cfg.host_value(hkey.clone(), "subfolder")
+    }
+    let lookup_token = if job != "" { job.clone() } else { token.clone() }
+    let target = Target { host: host.clone(), scheme, api_host, subfolder: subfolder_val, token: lookup_token, bearer: false, repo: .None }
+    let username = "".clone()
+    if job == "" {
+        let (ok, user, err) = ac_fetch_user(target)
+        if ok {
+            username = user.clone()
+            entries = ac_set_setting(entries, "hosts\n$hkey\nuser", username.clone())
+            r.errln("✓ Logged in as $username")
+        } else {
+            r.errln("WARNING: Could not look up the username for this token: $err")
+        }
+    }
+    let dir = ac_config_dir(cfg)
+    match ac_save_config_file(dir.clone(), entries.clone()) {
+        .None => (),
+        .Some(msg) => {
+            r.fail(msg)
+            return r.clone()
+        },
+    }
+    r.errln("✓ Stored your credentials in the configuration file.")
+    if job == "" {
+        let env_host = env_first(["GITLAB_HOST", "GITLAB_URI", "GL_HOST"])
+        if env_host == "" {
+            let cur_raw = ac_entries_get(entries, "host")
+            let cur = if cur_raw != "" {
+                let (_, ch, _) = host_parts(cur_raw)
+                ch
+            } else {
+                "gitlab.com".clone()
+            }
+            if normal_host(cur.clone()) != normal_host(host.clone()) {
+                if normal_host(cur.clone()) == "gitlab.com" {
+                    let gh = ac_existing_host_key(entries, "gitlab.com".clone())
+                    let gt = ac_entries_get(entries, "hosts\n$gh\ntoken")
+                    let gj = ac_entries_get(entries, "hosts\n$gh\njob_token")
+                    if gt == "" && gj == "" {
+                        let entries2 = ac_set_setting(entries, "host", hkey.clone())
+                        match ac_save_config_file(dir.clone(), entries2) {
+                            .None => {
+                                r.errln("✓ Default host set to $hkey")
+                            },
+                            .Some(msg) => {
+                                r.fail(msg)
+                                return r.clone()
+                            },
+                        }
+                    } else {
+                        r.errln("WARNING: Outside a Git repository, glab uses the default host $cur. To use $hkey instead, run: glab config set --global host $hkey")
+                    }
+                } else {
+                    r.errln("WARNING: Outside a Git repository, glab uses the default host $cur. To use $hkey instead, run: glab config set --global host $hkey")
+                }
+            }
+        }
+    }
+    r.clone()
+}
+
+fn ac_auth_logout(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [val("hostname", 0), val("host", 0)]
+    let p = try { parse_flags(args, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
+    if p.help() {
+        r.write(AC_AUTH_LOGOUT_HELP)
+        return r.clone()
+    }
+    if p.rest.len() != 0 {
+        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+        return r.clone()
+    }
+    let raw_host = p.value("hostname", p.value("host", ""))
+    if raw_host == "" {
+        r.fail("required flag(s) \"hostname\" not set")
+        return r.clone()
+    }
+    let host = "".clone()
+    let (_, h, _) = host_parts(raw_host.trim().clone())
+    if h != "" { host = h } else { host = raw_host.clone() }
+    let entries0 = ac_load_entries(cfg)
+    let hkey = ac_existing_host_key(entries0, host.clone())
+    let entries = entries0
+    let auth_keys: [str] = ["token", "job_token", "is_oauth2", "oauth2_refresh_token", "oauth2_expiry_date", "oauth2_issuing_client_id", "use_keyring"]
+    for ak in auth_keys {
+        entries = ac_set_setting(entries, "hosts\n$hkey\n$ak", "")
+    }
+    let entries = ac_ensure_host(entries, hkey.clone())
+    let dir = ac_config_dir(cfg)
+    match ac_save_config_file(dir, entries) {
+        .None => (),
+        .Some(msg) => {
+            r.fail(msg)
+            return r.clone()
+        },
+    }
+    r.writeln("Successfully logged out of $raw_host")
+    r.clone()
+}
+
+pub fn run_auth(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 {
+        r.write(AC_AUTH_HELP)
+        return r.clone()
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for wi in 1..words.len() { args.push(words[wi].clone()) }
+    if sub == "status" {
+        return ac_auth_status(args, cfg, mut r)
+    }
+    if sub == "login" {
+        return ac_auth_login(args, cfg, mut r)
+    }
+    if sub == "logout" {
+        return ac_auth_logout(args, cfg, mut r)
+    }
+    if sub == "docker" || sub == "credential-helper" || sub == "configure-docker" || sub == "generate" {
+        r.fail("\"$sub\" is not supported by blab; use --token or --stdin with glab auth login")
+        return r.clone()
+    }
+    if sub == "-h" || sub == "--help" {
+        r.write(AC_AUTH_HELP)
+        return r.clone()
+    }
+    r.fail("unknown command \"$sub\" for \"glab auth\"")
+    r.clone()
+}
+
+// ---------- config ----------
+
+const AC_CONFIG_HELP: str = "Manage glab settings.\n\nUSAGE\n  glab config <command> [flags]\n\nCOMMANDS\n  edit    Open the glab configuration file.\n  get     Print the value of a given configuration key.\n  list    Print the current configuration values.\n  path    Print the location of the global configuration file.\n  set     Update configuration with the value of a given key.\n\nFLAGS\n  -g --global   Use global config file.\n  -h --help     Show help for this command.\n"
+
+const AC_CONFIG_GET_HELP: str = "USAGE\n  glab config get <key> [flags]\n\nFLAGS\n  -g --global   Read from global config file.\n  -h --help     Show help for this command.\n  --host        Get per-host setting.\n"
+
+const AC_CONFIG_SET_HELP: str = "USAGE\n  glab config set <key> <value> [flags]\n\nFLAGS\n  -g --global   Write to global config file.\n  -h --help     Show help for this command.\n  --host        Set per-host setting.\n"
+
+const AC_CONFIG_PATH_HELP: str = "USAGE\n  glab config path [flags]\n\nFLAGS\n  --dir       Print the configuration directory instead of the configuration file.\n  -h --help   Show help for this command.\n"
+
+const AC_CONFIG_EDIT_HELP: str = "USAGE\n  glab config edit [flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  -l --local   Open the repository-local configuration file.\n"
+
+const AC_CONFIG_LIST_HELP: str = "USAGE\n  glab config list [flags]\n\nFLAGS\n  -h --help   Show help for this command.\n  --host      List settings for one host.\n"
+
+fn ac_config_get(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [val("host", 0), val("hostname", 0), sw("global", 'g')]
+    let p = try { parse_flags(args, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
+    if p.help() {
+        r.write(AC_CONFIG_GET_HELP)
+        return r.clone()
+    }
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return r.clone()
+    }
+    let key = p.rest[0].clone()
+    if ascii_lower(key.trim().clone()) == "artifact_registry_domains" {
+        r.fail("\"artifact_registry_domains\" was renamed to \"artifact_central_domains\"")
+        return r.clone()
+    }
+    let host = p.value("host", p.value("hostname", ""))
+    let val = ac_get_value(cfg, host, key)
+    if val != "" { r.writeln(val) }
+    r.clone()
+}
+
+fn ac_config_set(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [val("host", 0), val("hostname", 0), sw("global", 'g')]
+    let p = try { parse_flags(args, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
+    if p.help() {
+        r.write(AC_CONFIG_SET_HELP)
+        return r.clone()
+    }
+    if p.rest.len() != 2 {
+        r.fail("accepts 2 arg(s), received ${p.rest.len()}")
+        return r.clone()
+    }
+    let key_raw = p.rest[0].clone()
+    let value = p.rest[1].clone()
+    if ascii_lower(key_raw.trim().clone()) == "artifact_registry_domains" {
+        r.fail("\"artifact_registry_domains\" was renamed to \"artifact_central_domains\"")
+        return r.clone()
+    }
+    let key = ac_canonical_key(key_raw.clone())
+    if !ac_is_known_key(key.clone()) {
+        r.fail("\"$key_raw\" is not a recognized glab config key, run `glab config` to see the supported keys")
+        return r.clone()
+    }
+    let mut_value = if key == "client_id" { trim(value.clone()) } else { value.clone() }
+    let host = p.value("host", p.value("hostname", ""))
+    let entries0 = ac_load_entries(cfg)
+    let hkey = if host != "" { ac_existing_host_key(entries0, host.clone()) } else { "".clone() }
+    let entries = entries0
+    if key == "token" && hkey != "" && mut_value != "" {
+        let oauth = ac_entries_get(entries, "hosts\n$hkey\nis_oauth2")
+        if ascii_lower(oauth) == "true" {
+            for ok in ["is_oauth2", "oauth2_refresh_token", "oauth2_expiry_date", "oauth2_issuing_client_id"] {
+                entries = ac_set_setting(entries, "hosts\n$hkey\n$ok", "")
+            }
+            r.errln("! Cleared the OAuth configuration for $hkey, which authenticates with the token you set.")
+        }
+    }
+    let path = if host != "" { "hosts\n$hkey\n$key" } else { key.clone() }
+    let entries = ac_set_setting(entries, path, mut_value)
+    let dir = ac_config_dir(cfg)
+    match ac_save_config_file(dir, entries) {
+        .None => (),
+        .Some(msg) => {
+            r.fail(msg)
+            return r.clone()
+        },
+    }
+    r.clone()
+}
+
+fn ac_config_path(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [sw("dir", 0)]
+    let p = try { parse_flags(args, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
+    if p.help() {
+        r.write(AC_CONFIG_PATH_HELP)
+        return r.clone()
+    }
+    if p.rest.len() != 0 {
+        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+        return r.clone()
+    }
+    let dir = ac_config_dir(cfg)
+    if p.bool_of("dir") {
+        r.writeln(dir)
+    } else {
+        r.writeln("$dir/config.yml")
+    }
+    r.clone()
+}
+
+fn ac_config_edit(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [sw("local", 'l')]
+    let p = try { parse_flags(args, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
+    if p.help() {
+        r.write(AC_CONFIG_EDIT_HELP)
+        return r.clone()
+    }
+    if p.rest.len() != 0 {
+        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+        return r.clone()
+    }
+    if p.bool_of("local") {
+        let cwd = env_text("PWD")
+        let start = if cwd != "" { cwd } else { ".".clone() }
+        let cfgp = match git_dir_for(start) {
+            .Some(p) => p.clone(),
+            .None => {
+                r.fail("not a Git repository")
+                return r.clone()
+            },
+        }
+        let cut = cfgp.rfind("/") ?? cfgp.len()
+        let base = if cut > 0 { cfgp[0..cut].clone() } else { ".".clone() }
+        r.writeln("Edit the local configuration file at ${base}/glab-cli/config.yml")
+        return r.clone()
+    }
+    let path = ac_config_file(cfg)
+    r.writeln("Open $path in your editor to edit the configuration.")
+    r.clone()
+}
+
+fn ac_config_list(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [val("host", 0), val("hostname", 0)]
+    let p = try { parse_flags(args, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
+    if p.help() {
+        r.write(AC_CONFIG_LIST_HELP)
+        return r.clone()
+    }
+    if p.rest.len() != 0 {
+        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+        return r.clone()
+    }
+    let want_host = p.value("host", p.value("hostname", ""))
+    let global_keys: [str] = ["git_protocol", "branch_prefix", "remote_alias", "editor", "browser", "glab_pager", "debug", "glamour_style", "color", "check_update", "show_whats_new", "notify_skill_updates", "no_minder_prompt", "display_hyperlinks", "host", "no_prompt", "telemetry"]
+    if want_host == "" {
+        for k in global_keys {
+            let v = ac_get_value(cfg, "", k)
+            if v != "" { r.writeln("$k: $v") }
+        }
+    }
+    let hosts: Vec<str> = []
+    if want_host != "" {
+        hosts.push(want_host.clone())
+    } else {
+        for h in cfg.hosts { hosts.push(h.clone()) }
+    }
+    if hosts.len() > 0 { r.writeln("hosts:") }
+    for h in hosts {
+        r.writeln("  $h:")
+        let host_keys: [str] = ["api_protocol", "api_host", "subfolder", "ssh_host", "user", "token", "job_token", "use_keyring", "client_id", "proxy", "ca_cert", "client_cert", "client_key", "skip_tls_verify", "container_registry_domains", "artifact_central_domains"]
+        for k in host_keys {
+            let v = ac_cfg_host_value(cfg, h.clone(), k)
+            if k == "api_protocol" && v == "" { v = "https".clone() }
+            if v != "" { r.writeln("    $k: $v") }
+        }
+    }
+    r.clone()
+}
+
+pub fn run_config(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 {
+        r.write(AC_CONFIG_HELP)
+        return r.clone()
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for wi in 1..words.len() { args.push(words[wi].clone()) }
+    if sub == "get" {
+        return ac_config_get(args, cfg, mut r)
+    }
+    if sub == "set" {
+        return ac_config_set(args, cfg, mut r)
+    }
+    if sub == "path" {
+        return ac_config_path(args, cfg, mut r)
+    }
+    if sub == "edit" {
+        return ac_config_edit(args, cfg, mut r)
+    }
+    if sub == "list" {
+        return ac_config_list(args, cfg, mut r)
+    }
+    if sub == "-h" || sub == "--help" {
+        r.write(AC_CONFIG_HELP)
+        return r.clone()
+    }
+    r.fail("unknown command \"$sub\" for \"glab config\"")
+    r.clone()
+}
+
+// ---------- aliases ----------
+
+const AC_ALIAS_HELP: str = "Create, list, and delete aliases.\n\nUSAGE\n  glab alias <command> [flags]\n\nCOMMANDS\n  delete    Delete an alias.\n  expand    Print the expansion of an alias.\n  list      List aliases.\n  set       Set an alias for a longer command.\n\nFLAGS\n  -h --help   Show help for this command.\n"
+
+const AC_ALIAS_LIST_HELP: str = "USAGE\n  glab alias list [flags]\n\nFLAGS\n  -h --help   Show help for this command.\n"
+
+const AC_ALIAS_SET_HELP: str = "USAGE\n  glab alias set <alias name> '<command>' [flags]\n\nFLAGS\n  -h --help   Show help for this command.\n  -s --shell  Declare an alias to be passed through a shell interpreter.\n"
+
+const AC_ALIAS_DELETE_HELP: str = "USAGE\n  glab alias delete <alias name> [flags]\n\nFLAGS\n  -h --help   Show help for this command.\n"
+
+const AC_ALIAS_EXPAND_HELP: str = "USAGE\n  glab alias expand <alias name> [flags]\n\nFLAGS\n  -h --help   Show help for this command.\n"
+
+fn ac_alias_path(cfg: Config) -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = ac_config_dir(cfg)
+    "$dir/aliases.yml"
+}
+
+fn ac_load_aliases(cfg: Config) -> Vec<Setting> needs { std.sys.Env, std.sys.Fs } {
+    let path = ac_alias_path(cfg)
+    if !file_exists(path.clone()) {
+        let out: Vec<Setting> = []
+        out.push(Setting { path: "ci".clone(), value: "pipeline ci".clone() })
+        out.push(Setting { path: "co".clone(), value: "mr checkout".clone() })
+        return out
+    }
+    let text = read_file_text(path) ?? ""
+    parse_yaml(text)
+}
+
+fn ac_alias_get(aliases: [Setting], name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < aliases.len() {
+        if aliases[i].path == name { return .Some(aliases[i].value.clone()) }
+        i += 1
+    }
+    .None
+}
+
+fn ac_save_aliases(cfg: Config, aliases: [Setting]) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let dir = ac_config_dir(cfg)
+    if !ac_ensure_dir(dir.clone()) {
+        return .Some("could not create the configuration directory $dir")
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < aliases.len() {
+        out.push_str(aliases[i].path.clone())
+        out.push_str(": ")
+        out.push_str(ac_alias_scalar(aliases[i].value.clone()))
+        out.push_byte('\n')
+        i += 1
+    }
+    let text = out.to_str() ?? ""
+    let path = "$dir/aliases.yml"
+    match ac_write_text(path, text) {
+        .None => .None,
+        .Some(_) => .Some("failed to write aliases config: $dir/aliases.yml"),
+    }
+}
+
+fn ac_is_root_command(name: str) -> bool {
+    for c in ["alias", "api", "artifact-central", "attestation", "auth", "changelog", "ci", "cluster", "completion", "config", "container-registry", "deploy-key", "deploy-token", "df", "duo", "gpg-key", "help", "incident", "issuable", "issue", "iteration", "job", "label", "mcp", "milestone", "minder", "mr", "orbit", "packages", "pipeline", "project", "release", "repo", "runner", "runnercontroller", "schedule", "search", "securefile", "security", "service-account", "skills", "snippet", "ssh-key", "stack", "token", "todo", "update", "user", "variable", "version", "whatsnew", "workitems", "conf"] {
+        if c == name { return true }
+    }
+    false
+}
+
+fn ac_first_word(s: str) -> str {
+    let t = s.trim().clone()
+    if t == "" { return "".clone() }
+    let d: [u8] = t
+    let i: u64 = 0
+    if d[0] == '"' || d[0] == '\'' {
+        let q = d[0]
+        i = 1
+        while i < d.len() && d[i] != q { i += 1 }
+        if i < d.len() { return t[1..i].clone() }
+        return t[1..t.len()].clone()
+    }
+    while i < d.len() && d[i] != ' ' && d[i] != '\t' { i += 1 }
+    t[0..i].clone()
+}
+
+fn ac_alias_list(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = []
+    let p = try { parse_flags(args, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
+    if p.help() {
+        r.write(AC_ALIAS_LIST_HELP)
+        return r.clone()
+    }
+    if p.rest.len() != 0 {
+        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+        return r.clone()
+    }
+    let aliases = ac_load_aliases(cfg)
+    if aliases.len() == 0 {
+        r.errln("no aliases configured.")
+        return r.clone()
+    }
+    let names: Vec<str> = []
+    for e in aliases { names.push(e.path.clone()) }
+    names.sort_by({ (a: str, b: str) -> std.Ordering => std.bytes.cmp(a, b) })
+    r.writeln("Alias\tCommand")
+    for name in names {
+        match ac_alias_get(aliases, name.clone()) {
+            .Some(v) => r.writeln("$name\t$v"),
+            .None => (),
+        }
+    }
+    r.clone()
+}
+
+fn ac_alias_set(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [sw("shell", 's')]
+    let p = try { parse_flags(args, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
+    if p.help() {
+        r.write(AC_ALIAS_SET_HELP)
+        return r.clone()
+    }
+    if p.rest.len() != 2 {
+        r.fail("accepts 2 arg(s), received ${p.rest.len()}")
+        return r.clone()
+    }
+    let name = p.rest[0].clone()
+    let mut_exp = p.rest[1].clone()
+    if p.bool_of("shell") && !mut_exp.starts_with("!") {
+        mut_exp = "!${mut_exp}"
+    }
+    let is_shell = mut_exp.starts_with("!")
+    if ac_is_root_command(name.clone()) {
+        r.fail("could not create alias: \"$name\" is already a glab command")
+        return r.clone()
+    }
+    if !is_shell {
+        let first = ac_first_word(mut_exp.clone())
+        if first == "" || !ac_is_root_command(first) {
+            r.fail("could not create alias: $mut_exp does not correspond to a glab command")
+            return r.clone()
+        }
+    }
+    let aliases = ac_load_aliases(cfg)
+    let old = ac_alias_get(aliases, name.clone())
+    let new_aliases = ac_set_setting(aliases, name.clone(), mut_exp.clone())
+    match ac_save_aliases(cfg, new_aliases) {
+        .None => (),
+        .Some(msg) => {
+            r.fail(msg)
+            return r.clone()
+        },
+    }
+    match old {
+        .Some(o) => r.errln("✓ Changed alias $name from $o to $mut_exp."),
+        .None => r.errln("✓ Added alias."),
+    }
+    r.clone()
+}
+
+fn ac_alias_delete(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = []
+    let p = try { parse_flags(args, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
+    if p.help() {
+        r.write(AC_ALIAS_DELETE_HELP)
+        return r.clone()
+    }
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return r.clone()
+    }
+    let name = p.rest[0].clone()
+    let aliases = ac_load_aliases(cfg)
+    let old = match ac_alias_get(aliases, name.clone()) {
+        .Some(v) => v,
+        .None => {
+            r.fail("no such alias \"$name\"")
+            return r.clone()
+        },
+    }
+    let new_aliases = ac_set_setting(aliases, name.clone(), "")
+    match ac_save_aliases(cfg, new_aliases) {
+        .None => (),
+        .Some(msg) => {
+            r.fail(msg)
+            return r.clone()
+        },
+    }
+    r.errln("✓ Deleted alias '$name'; was '$old'.")
+    r.clone()
+}
+
+fn ac_alias_expand(args: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = []
+    let p = try { parse_flags(args, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
+    if p.help() {
+        r.write(AC_ALIAS_EXPAND_HELP)
+        return r.clone()
+    }
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return r.clone()
+    }
+    let name = p.rest[0].clone()
+    let aliases = ac_load_aliases(cfg)
+    match ac_alias_get(aliases, name.clone()) {
+        .Some(v) => r.writeln(v),
+        .None => r.fail("no such alias \"$name\""),
+    }
+    r.clone()
+}
+
+pub fn run_alias(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 {
+        r.write(AC_ALIAS_HELP)
+        return r.clone()
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for wi in 1..words.len() { args.push(words[wi].clone()) }
+    if sub == "list" || sub == "ls" {
+        return ac_alias_list(args, cfg, mut r)
+    }
+    if sub == "set" {
+        return ac_alias_set(args, cfg, mut r)
+    }
+    if sub == "delete" || sub == "rm" || sub == "remove" {
+        return ac_alias_delete(args, cfg, mut r)
+    }
+    if sub == "expand" {
+        return ac_alias_expand(args, cfg, mut r)
+    }
+    if sub == "-h" || sub == "--help" {
+        r.write(AC_ALIAS_HELP)
+        return r.clone()
+    }
+    r.fail("unknown command \"$sub\" for \"glab alias\"")
+    r.clone()
+}
+
+// ---------- version ----------
+
+const AC_VERSION_HELP: str = "USAGE\n  glab version [flags]\n\nFLAGS\n  -h --help   Show help for this command.\n"
+
+pub fn run_version(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = []
+    let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
+    if p.help() {
+        r.write(AC_VERSION_HELP)
+        return r.clone()
+    }
+    r.writeln("glab ${VERSION} ($AC_VERSION_COMMIT)")
+    r.clone()
+}
+
+// ---------- completion ----------
+
+const AC_COMPLETION_HELP: str = "Generate shell completion scripts.\n\nUSAGE\n  glab completion [flags]\n\nFLAGS\n  -h --help     Show help for this command.\n  --no-desc     Do not include shell completion description.\n  -s --shell    Shell type: bash, zsh, fish, powershell. (bash)\n"
+
+const AC_COMPLETION_BASH: str = "# bash completion V2 for glab                                 -*- shell-script -*-\n\n__start_glab() {\n    COMPREPLY=()\n}\n\ncomplete -o default -F __start_glab glab\n"
+
+const AC_COMPLETION_ZSH: str = "#compdef glab\n# zsh completion for glab\n\n_glab() {\n    local -a commands\n    commands=(auth config alias completion version)\n    _describe 'command' commands\n}\n\ncompdef _glab glab\n"
+
+const AC_COMPLETION_FISH: str = "# fish completion for glab\n\ncomplete -c glab -f -a 'auth config alias completion version'\n"
+
+const AC_COMPLETION_POWERSHELL: str = "# powershell completion for glab\n\nRegister-ArgumentCompleter -CommandName 'glab' -ScriptBlock {\n}\n"
+
+pub fn run_completion(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [val("shell", 's'), sw("no-desc", 0)]
+    let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return r.clone() } }
+    if p.help() {
+        r.write(AC_COMPLETION_HELP)
+        return r.clone()
+    }
+    if p.rest.len() != 0 {
+        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+        return r.clone()
+    }
+    let shell = p.value("shell", "bash")
+    if shell == "bash" {
+        r.write(AC_COMPLETION_BASH)
+        return r.clone()
+    }
+    if shell == "zsh" {
+        r.write(AC_COMPLETION_ZSH)
+        return r.clone()
+    }
+    if shell == "fish" {
+        r.write(AC_COMPLETION_FISH)
+        return r.clone()
+    }
+    if shell == "powershell" {
+        r.write(AC_COMPLETION_POWERSHELL)
+        return r.clone()
+    }
+    r.fail("unsupported shell type \"$shell\"")
+    r.clone()
+}

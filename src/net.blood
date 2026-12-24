@@ -194,6 +194,16 @@ fn error_message(reply: Reply) -> str {
     }
 }
 
+/// The cause glab's GitLab SDK prints for a failed response (404 is always "404 Not Found").
+pub fn reply_cause(reply: Reply) -> str {
+    if reply.status == 404 { return "404 Not Found" }
+    if reply.status == 401 { return "401 Unauthorized" }
+    if reply.status == 403 { return "403 Forbidden" }
+    let msg = error_message(reply)
+    if msg != "" { return msg }
+    "HTTP ${reply.status}"
+}
+
 /// glab's error line after a failed HTTP response.
 fn reply_error(reply: Reply) -> str {
     let msg = error_message(reply)

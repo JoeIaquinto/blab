@@ -1,0 +1,1532 @@
+﻿/// `glab release` command group: list, view, create, upload, download and delete releases.
+namespace blab
+
+fn rel_help(mut r: CmdResult) {
+    r.write("Manage GitLab releases.\n\n")
+    r.write("Usage:\n  glab release <command> [flags]\n\n")
+    r.write("Available Commands:\n")
+    r.write("  create      Create a new GitLab release, or update an existing one.\n")
+    r.write("  delete      Delete a GitLab release.\n")
+    r.write("  download    Download asset files from a GitLab release.\n")
+    r.write("  list        List releases in a repository.\n")
+    r.write("  upload      Upload release asset files or links to a GitLab release.\n")
+    r.write("  view        View information about a GitLab release.\n\n")
+    r.write("Flags:\n  -h, --help   Show help for this command.\n")
+    r.write("  -R, --repo   Select another repository.\n")
+}
+
+fn rel_sub_help(mut r: CmdResult, sub: str) {
+    if sub == "list" {
+        r.write("List releases in a repository.\n\nUsage:\n  glab release list [flags]\n\nFlags:\n")
+        r.write("  -F, --output string      Format output as: text, json.\n")
+        r.write("      --jq string          Filter JSON output with a jq expression.\n")
+        r.write("  -p, --page int           Page number. (default 1)\n")
+        r.write("  -P, --per-page int       Number of items to list per page. (default 30)\n")
+        r.write("  -R, --repo string        Select another repository.\n")
+        r.write("  -h, --help               Show help for this command.\n")
+        return
+    }
+    if sub == "view" {
+        r.write("View information about a GitLab release.\n\nUsage:\n  glab release view [<tag>] [flags]\n\nFlags:\n")
+        r.write("  -F, --output string      Format output as: text, json.\n")
+        r.write("      --jq string          Filter JSON output with a jq expression.\n")
+        r.write("  -R, --repo string        Select another repository.\n")
+        r.write("  -w, --web                Open the release in the browser.\n")
+        r.write("  -h, --help               Show help for this command.\n")
+        return
+    }
+    if sub == "create" {
+        r.write("Create a new GitLab release, or update an existing one.\n\nUsage:\n  glab release create <tag> [<files>...] [flags]\n\nFlags:\n")
+        r.write("  -n, --name string         The release name or title.\n")
+        r.write("  -N, --notes string        The release notes or description. Accepts Markdown.\n")
+        r.write("  -F, --notes-file string   Read release notes from a file. Use '-' for stdin.\n")
+        r.write("  -r, --ref string          Create the tag from this ref if it does not exist.\n")
+        r.write("  -T, --tag-message string  Message to use if creating a new annotated tag.\n")
+        r.write("  -D, --released-at string  ISO 8601 datetime when the release was ready.\n")
+        r.write("  -m, --milestone strings   Milestones to associate with the release.\n")
+        r.write("  -a, --assets-links string JSON string representation of assets links.\n")
+        r.write("  -R, --repo string         Select another repository.\n")
+        r.write("  -h, --help                Show help for this command.\n")
+        return
+    }
+    if sub == "delete" {
+        r.write("Delete a GitLab release.\n\nUsage:\n  glab release delete <tag> [flags]\n\nFlags:\n")
+        r.write("  -t, --with-tag      Delete the associated tag.\n")
+        r.write("  -y, --yes           Skip the confirmation prompt.\n")
+        r.write("  -R, --repo string   Select another repository.\n")
+        r.write("  -h, --help          Show help for this command.\n")
+        return
+    }
+    if sub == "upload" {
+        r.write("Upload release asset files or links to a GitLab release.\n\nUsage:\n  glab release upload <tag> [<files>...] [flags]\n\nFlags:\n")
+        r.write("  -a, --assets-links string JSON string representation of assets links.\n")
+        r.write("  -R, --repo string         Select another repository.\n")
+        r.write("  -h, --help                Show help for this command.\n")
+        return
+    }
+    if sub == "download" {
+        r.write("Download asset files from a GitLab release.\n\nUsage:\n  glab release download [<tag>] [flags]\n\nFlags:\n")
+        r.write("  -n, --asset-name strings  Download only assets matching name or glob pattern.\n")
+        r.write("  -D, --dir string          Directory to download the release assets to. (default \".\")\n")
+        r.write("      --clobber             Overwrite files that already exist.\n")
+        r.write("      --skip-existing       Keep files that already exist.\n")
+        r.write("  -R, --repo string         Select another repository.\n")
+        r.write("  -h, --help                Show help for this command.\n")
+        return
+    }
+    rel_help(mut r)
+}
+
+fn rel_flags(args: [str], specs: [FlagSpec], mut r: CmdResult) -> Option<Parsed> {
+    let po: Option<Parsed> = try { .Some(parse_flags(args, specs)?) } catch { CliErr { message } => { r.fail_usage(message); .None } }
+    let .Some(p) = po else { return .None }
+    .Some(p)
+}
+
+fn rel_fmt(p: Parsed, mut r: CmdResult) -> Option<(str, str)> {
+    let fmt = p.value("output", "text")
+    if fmt != "text" && fmt != "json" {
+        r.fail("must be one of [text json]")
+        return .None
+    }
+    let jq = p.value("jq", "")
+    if jq != "" && fmt != "json" {
+        r.fail("using --jq requires --output=json (got \"${fmt}\")")
+        return .None
+    }
+    .Some((fmt, jq))
+}
+
+fn rel_repo(cfg: Config, flag: str, mut r: CmdResult) -> Option<RepoRef> needs { std.sys.Env, std.sys.Fs } {
+    let found = resolve_repo(cfg, flag)
+    let .Some(repo) = found else {
+        r.fail("not a git repository\n\nRun this command inside a Git repository, or use -R <group/project> to select a project.")
+        return .None
+    }
+    .Some(repo)
+}
+
+fn rel_request(t: Target, method: str, path: str, move body: Body, extra: Vec<(str, str)>) -> Result<Reply, str> needs { http.Client } {
+    try { .Ok(api_call(t, method, path, move body, extra)?) } catch { NetErr { message } => .Err(message) }
+}
+
+fn rel_send(t: Target, method: str, path: str, move body: Body) -> Result<Reply, str> needs { http.Client } {
+    rel_request(t, method, path, move body, [])
+}
+
+fn rel_check(mut r: CmdResult, reply: Reply, prefix: str) -> bool {
+    if status_ok(reply) { return true }
+    if prefix != "" { r.fail("${prefix} ${reply_error(reply)}") } else { r.fail(reply_error(reply)) }
+    false
+}
+
+fn rel_write_json(mut r: CmdResult, raw: [u8], jq: str) -> bool {
+    let parsed: Option<J> = try { .Some(norm_release(parse_json(raw, false)?)) } catch { BadJson { .. } => .None }
+    match parsed {
+        .Some(j) => {
+            match emit_json_value(j, jq, mut r.out) {
+                .Some(msg) => {
+                    r.fail(msg)
+                    false
+                },
+                .None => true,
+            }
+        },
+        .None => {
+            match emit_json_raw(raw, jq, mut r.out) {
+                .Some(msg) => {
+                    r.fail(msg)
+                    false
+                },
+                .None => true,
+            }
+        },
+    }
+}
+
+fn rel_header_u64(reply: Reply, name: str) -> u64 {
+    match reply.headers.get(name) {
+        .Some(v) => parse_u64(v.trim().clone()) ?? 0,
+        .None => 0,
+    }
+}
+
+fn rel_header_str(reply: Reply, name: str) -> str {
+    match reply.headers.get(name) {
+        .Some(v) => v.trim().clone(),
+        .None => "".clone(),
+    }
+}
+
+fn rel_plural(n: u64, word: str) -> str {
+    if n == 1 { word.clone() } else { "${word}s" }
+}
+
+fn rel_month_num(m: str) -> i64 {
+    let l = ascii_lower(m.trim().clone())
+    if l == "jan" || l == "january" { return 1 }
+    if l == "feb" || l == "february" { return 2 }
+    if l == "mar" || l == "march" { return 3 }
+    if l == "apr" || l == "april" { return 4 }
+    if l == "may" { return 5 }
+    if l == "jun" || l == "june" { return 6 }
+    if l == "jul" || l == "july" { return 7 }
+    if l == "aug" || l == "august" { return 8 }
+    if l == "sep" || l == "sept" || l == "september" { return 9 }
+    if l == "oct" || l == "october" { return 10 }
+    if l == "nov" || l == "november" { return 11 }
+    if l == "dec" || l == "december" { return 12 }
+    0
+}
+
+fn rel_days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let sub = if m <= 2 { 1 } else { 0 }
+    let y = y_in - sub
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+fn rel_uint(s: str) -> i64 {
+    let v: i64 = 0
+    let d: [u8] = s
+    for c in d {
+        if c >= '0' && c <= '9' { v = v * 10 + (c - '0').to_i64() }
+    }
+    v
+}
+
+/// Parses a leading `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS` timestamp to epoch seconds.
+fn rel_rfc3339_epoch(s_in: str) -> Option<i64> {
+    let s = s_in.trim().clone()
+    if s.len() < 10 { return .None }
+    if s.byte(4) != '-' || s.byte(7) != '-' { return .None }
+    let y = rel_uint(s[0..4].clone())
+    let mo = rel_uint(s[5..7].clone())
+    let d = rel_uint(s[8..10].clone())
+    if mo < 1 || mo > 12 || d < 1 || d > 31 { return .None }
+    let h: i64 = 0
+    let mi: i64 = 0
+    let sec: i64 = 0
+    let tz: i64 = 0
+    if s.len() >= 19 {
+        if s.byte(10) != 'T' && s.byte(10) != 't' && s.byte(10) != ' ' { return .None }
+        h = rel_uint(s[11..13].clone())
+        mi = rel_uint(s[14..16].clone())
+        sec = rel_uint(s[17..19].clone())
+        if h > 23 || mi > 59 || sec > 60 { return .None }
+        if s.len() > 19 {
+            let i: u64 = 19
+            while i < s.len() {
+                let c = s.byte(i)
+                if c == '+' || c == '-' {
+                    if i + 6 <= s.len() {
+                        let oh = rel_uint(s[i + 1..i + 3].clone())
+                        let om = rel_uint(s[i + 4..i + 6].clone())
+                        tz = oh * 3600 + om * 60
+                        if c == '-' { tz = 0 - tz }
+                    }
+                    break
+                }
+                i += 1
+            }
+        }
+    }
+    .Some(rel_days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + sec - tz)
+}
+
+fn rel_http_epoch(s_in: str) -> Option<i64> {
+    let s = s_in.trim().clone()
+    if s.len() < 20 { return .None }
+    let all = s.split(" ")
+    let fields: Vec<str> = []
+    for part in all {
+        let t = part.trim().clone()
+        if t.len() > 0 { fields.push(t) }
+    }
+    let base: u64 = if fields.len() > 0 && fields[0].ends_with(",") { 1 } else { 0 }
+    if fields.len() < base + 5 { return .None }
+    let day = rel_uint(fields[base].clone())
+    let mo = rel_month_num(fields[base + 1].clone())
+    let y = rel_uint(fields[base + 2].clone())
+    let time = fields[base + 3].clone()
+    if mo == 0 || time.len() < 8 { return .None }
+    let h = rel_uint(time[0..2].clone())
+    let mi = rel_uint(time[3..5].clone())
+    let sec = rel_uint(time[6..8].clone())
+    .Some(rel_days_from_civil(y, mo, day) * 86400 + h * 3600 + mi * 60 + sec)
+}
+
+fn rel_ago(created: str, reply: Reply) -> str {
+    let date_hdr = match reply.headers.get("Date") {
+        .Some(v) => v.clone(),
+        .None => match reply.headers.get("date") {
+            .Some(v) => v.clone(),
+            .None => "".clone(),
+        },
+    }
+    let .Some(now) = rel_http_epoch(date_hdr) else { return created.clone() }
+    let .Some(when) = rel_rfc3339_epoch(created) else { return created.clone() }
+    let secs = if now >= when { now - when } else { 0 }
+    if secs < 60 { return "less than a minute ago".clone() }
+    let amount: i64 = 0
+    let unit: str = "minute"
+    if secs < 3600 {
+        amount = secs / 60
+    } else if secs < 86400 {
+        amount = secs / 3600
+        unit = "hour"
+    } else if secs < 30 * 86400 {
+        amount = (secs / 3600) / 24
+        unit = "day"
+    } else if secs < 365 * 86400 {
+        amount = (secs / 3600) / 24 / 30
+        unit = "month"
+    } else {
+        amount = (secs / 3600) / 24 / 365
+        unit = "year"
+    }
+    let suffix = if amount == 1 { "" } else { "s" }
+    "about ${amount} ${unit}${suffix} ago"
+}
+
+fn rel_table(head: Vec<str>, rows: Vec<Vec<str>>) -> str {
+    let out: str = ""
+    if head.len() > 0 && rows.len() > 0 {
+        out.push(std.text.join(head, "\t"))
+        out.push("\n")
+    }
+    for row in rows {
+        out.push(std.text.join(row, "\t"))
+        out.push("\n")
+    }
+    out
+}
+
+fn rel_display(release: J, reply: Reply) -> str {
+    let name = j_str(release, "name")
+    let author = j_get(release, "author")
+    let author_name = j_str(author, "name")
+    let created = j_str(release, "created_at")
+    let ago = rel_ago(created, reply)
+    let commit = j_get(release, "commit")
+    let short_id = j_str(commit, "short_id")
+    let tag = j_str(release, "tag_name")
+    let desc_raw = j_str(release, "description")
+    let desc = desc_raw.trim().clone()
+    let assets = j_get(release, "assets")
+    let links = j_arr(assets, "links")
+    let assets_text: str = if links.len() == 0 {
+        "There are no assets for this release".clone()
+    } else {
+        let b: str = ""
+        for l in links {
+            let bname = j_str(l, "name")
+            let burl = j_str(l, "direct_asset_url")
+            let url = if burl != "" { burl } else { j_str(l, "url") }
+            b.push("${bname}\t${url}\n")
+        }
+        b
+    }
+    let sources = j_arr(assets, "sources")
+    let src: str = ""
+    for s in sources {
+        let u = j_str(s, "url")
+        src.push("${u}\n")
+    }
+    let links_obj = j_get(release, "_links")
+    let self_url = j_str(links_obj, "self")
+    let body: str = ""
+    body.push("${name}\n")
+    body.push("${author_name} released this ${ago}\n")
+    body.push("${short_id} - ${tag}\n")
+    if desc != "" {
+        body.push("\n${rel_render_desc(desc)}\n\n")
+    }
+    body.push("\nASSETS\n")
+    body.push("${assets_text}\n")
+    body.push("SOURCES\n")
+    body.push("${src}\n\n")
+    body.push("View this release on GitLab at ${self_url}")
+    body
+}
+
+/// Renders a release description like glab's markdown renderer in a non-TTY: two-space
+/// margin, wrapped at 76 columns, each line padded to 78 columns.
+fn rel_render_desc(desc: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let mut_lines: Vec<str> = []
+    for raw in desc.split("\n") {
+        let line = raw.trim().clone()
+        if line.len() == 0 {
+            mut_lines.push("".clone())
+        } else {
+            let rest = line
+            while rest.len() > 76 {
+                let d: [u8] = rest
+                let cut: u64 = 0
+                let i: u64 = 0
+                while i < d.len() && i < 76 {
+                    if d[i] == ' ' { cut = i }
+                    i += 1
+                }
+                if cut == 0 { cut = 76 }
+                mut_lines.push(rest[0..cut].clone())
+                rest = rest[cut..rest.len()].trim().clone()
+            }
+            mut_lines.push(rest)
+        }
+    }
+    let first = true
+    for l in mut_lines {
+        if !first { out.push_byte(10) }
+        first = false
+        if l.len() > 0 {
+            out.push_str("  ")
+            out.push_str(l)
+            let w = 2 + l.len()
+            if w < 78 { for _ in w..78 { out.push_byte(' ') } }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn rel_parse_links(raw_in: str) -> Result<Vec<J>, str> {
+    let raw = raw_in.trim().clone()
+    if raw.len() == 0 { return .Ok([]) }
+    let d: [u8] = raw
+    let parsed: Option<J> = try { .Some(parse_json(d, false)?) } catch { BadJson { .. } => .None }
+    let .Some(j) = parsed else { return .Err("failed to parse JSON string".clone()) }
+    let .Arr(items) = j else { return .Err("failed to parse JSON string".clone()) }
+    let out: Vec<J> = []
+    let i: u64 = 0
+    for item in items {
+        if item is .Null {
+            return .Err("failed to parse JSON string: the asset link at index ${i} is null")
+        }
+        out.push(item.clone())
+        i += 1
+    }
+    .Ok(out)
+}
+
+fn rel_file_spec(spec: str) -> (str, str, str, str) {
+    let at = spec.find("#") ?? spec.len()
+    let path = spec[0..at].clone()
+    let rest = if at < spec.len() { spec[at + 1..spec.len()].clone() } else { "".clone() }
+    let at2 = rest.find("#") ?? rest.len()
+    let label = rest[0..at2].clone()
+    let typ = if at2 < rest.len() { rest[at2 + 1..rest.len()].clone() } else { "".clone() }
+    let filename = rel_base(path.clone())
+    let final_label = if label != "" { label } else { filename.clone() }
+    (path, final_label, typ, filename)
+}
+
+fn rel_base(path: str) -> str {
+    let si = path.rfind("/") ?? std.u64.MAX
+    let bi = path.rfind("\\") ?? std.u64.MAX
+    let cut: u64 = if si == std.u64.MAX && bi == std.u64.MAX {
+        0
+    } else if si == std.u64.MAX {
+        bi + 1
+    } else if bi == std.u64.MAX {
+        si + 1
+    } else if si > bi {
+        si + 1
+    } else {
+        bi + 1
+    }
+    path[cut..path.len()].clone()
+}
+
+fn rel_read_stdin() -> str needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    let done = false
+    while !done {
+        let n = try { std.sys.Stdio.read_in(mut b)? } catch { std.sys.IoError { .. } => return "" }
+        if n == 0 { done = true }
+    }
+    b.to_str() ?? ""
+}
+
+fn rel_link_object(name: str, url: str, direct: str, typ: str) -> J {
+    let ps: Vec<Pair> = [
+        Pair { key: "name".clone(), val: J.Str(name.clone()) },
+        Pair { key: "url".clone(), val: J.Str(url.clone()) },
+        Pair { key: "direct_asset_path".clone(), val: J.Str(direct.clone()) },
+    ]
+    if typ != "" {
+        ps.push(Pair { key: "link_type".clone(), val: J.Str(typ.clone()) })
+    }
+    .Obj(ps)
+}
+
+fn rel_upload_file(t: Target, repo: RepoRef, path: str, filename: str, label: str, typ: str) -> Result<J, str> needs { http.Client, std.sys.Fs } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .Err("open ${path}: no such file or directory") }
+    let boundary = "----blabformboundary7MA4YWxkTrZu0gW"
+    let out = std.bytes.Bytes.new()
+    out.push_str("--${boundary}\r\n")
+    out.push_str("Content-Disposition: form-data; name=\"file\"; filename=\"${filename}\"\r\n")
+    out.push_str("Content-Type: application/octet-stream\r\n\r\n")
+    out.push_bytes(bytes.view_of())
+    out.push_str("\r\n--${boundary}--\r\n")
+    let data = std.bytes.Bytes.into_vec(move out)
+    let headers: Vec<(str, str)> = [("Content-Type".clone(), "multipart/form-data; boundary=${boundary}".clone())]
+    let res = rel_request(t, "POST", "${project_path(repo)}/uploads", Body.Bytes { data }, headers)
+    let reply = match res {
+        .Ok(x) => x,
+        .Err(msg) => return .Err("uploading ${path}: ${msg}"),
+    }
+    if !status_ok(reply) { return .Err("uploading ${path}: ${reply_error(reply)}") }
+    let .Some(j) = reply_json(reply) else { return .Err("uploading ${path}: invalid response") }
+    let full = j_str(j, "full_path")
+    let base = "${t.scheme}://${t.api_host}"
+    let url: str = if full != "" {
+        if full.starts_with("/") { "${base}${full}" } else { "${base}/${full}" }
+    } else {
+        let u = j_str(j, "url")
+        if u.starts_with("/") { "${base}${u}" } else { u }
+    }
+    let direct = "/${pct_encode(filename)}"
+    .Ok(rel_link_object(label, url, direct, typ))
+}
+
+fn rel_create_link(t: Target, repo: RepoRef, tag: str, link: J) -> Result<J, str> needs { http.Client } {
+    let b = std.bytes.Bytes.new()
+    write_json(link.clone(), .Html, mut b)
+    let body = b.to_str() ?? "{}"
+    let res = rel_send(t, "POST", "${project_path(repo)}/releases/${pct_encode(tag)}/assets/links", Body.Json { data: body })
+    let reply = match res {
+        .Ok(x) => x,
+        .Err(msg) => return .Err(msg),
+    }
+    if !status_ok(reply) { return .Err(reply_error(reply)) }
+    match reply_json(reply) {
+        .Some(j) => .Ok(j),
+        .None => .Ok(link.clone()),
+    }
+}
+
+fn rel_norm_time(s_in: str) -> Option<str> {
+    let s = s_in.trim().clone()
+    if s.len() < 10 { return .None }
+    let .Some(_) = rel_rfc3339_epoch(s.clone()) else { return .None }
+    if s.len() == 10 { return .Some("${s}T00:00:00Z") }
+    if s.len() == 16 { return .Some("${s}:00Z") }
+    if s.len() == 19 { return .Some("${s}Z") }
+    .Some(s)
+}
+
+fn rel_write_file(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(path, data)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn rel_glob_at(p: str, pi: u64, n: str, ni: u64) -> bool {
+    if pi >= p.len() { return ni >= n.len() }
+    let c = p.byte(pi)
+    if c == '*' {
+        if rel_glob_at(p, pi + 1, n, ni) { return true }
+        if ni < n.len() { return rel_glob_at(p, pi, n, ni + 1) }
+        return false
+    }
+    if ni >= n.len() { return false }
+    if c == '?' || c == n.byte(ni) { return rel_glob_at(p, pi + 1, n, ni + 1) }
+    false
+}
+
+fn rel_glob_match(pattern: str, name: str) -> bool {
+    rel_glob_at(pattern, 0, name, 0)
+}
+
+fn rel_sanitize(name_in: str) -> str {
+    let parts: Vec<str> = []
+    for seg in name_in.split("/") {
+        let s = seg.clone()
+        if s == "" || s == "." { continue }
+        if s == ".." {
+            if parts.len() > 0 { let _ = parts.pop() ?? "" }
+            continue
+        }
+        parts.push(s)
+    }
+    if parts.len() == 0 { return "download".clone() }
+    std.text.join(parts, "/")
+}
+
+fn rel_url_base(url: str) -> str {
+    let scheme = url.find("://") ?? url.len()
+    if scheme >= url.len() { return "".clone() }
+    let rest = url[scheme + 3..url.len()]
+    let slash = rest.find("/") ?? rest.len()
+    rest[0..slash].clone()
+}
+
+/// Closes a project milestone by title. Returns None on success or an error message.
+fn rel_close_milestone(t: Target, repo: RepoRef, title: str) -> Option<str> needs { http.Client } {
+    let q = query_from_pairs([("title".clone(), title.clone())])
+    let res = rel_send(t, "GET", "${project_path(repo)}/milestones?${q}", Body.None)
+    let reply = match res {
+        .Ok(x) => x,
+        .Err(msg) => return .Some(msg),
+    }
+    if !status_ok(reply) { return .Some(reply_error(reply)) }
+    let .Some(j) = reply_json(reply) else { return .Some("invalid milestones response".clone()) }
+    let .Arr(items) = j else { return .Some("invalid milestones response".clone()) }
+    let id: i64 = 0
+    let found = false
+    for item in items {
+        if j_str(item, "title") == title {
+            id = j_int(item, "id")
+            found = true
+            break
+        }
+    }
+    if !found { return .Some("could not find milestone: \"${title}\"") }
+    let body = pairs_json([("state_event".clone(), J.Str("close".clone()))])
+    let res2 = rel_send(t, "PUT", "${project_path(repo)}/milestones/${id}", Body.Json { data: body })
+    let reply2 = match res2 {
+        .Ok(x) => x,
+        .Err(msg) => return .Some(msg),
+    }
+    if !status_ok(reply2) { return .Some(reply_error(reply2)) }
+    .None
+}
+
+pub fn run_release(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 {
+        rel_help(mut r)
+        return r.clone()
+    }
+    let sub = words[0].clone()
+    let args: [str] = words[1..words.len()]
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        rel_help(mut r)
+        return r.clone()
+    }
+    if sub == "list" || sub == "ls" {
+        rel_list(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "view" {
+        rel_view(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "create" {
+        rel_create(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "delete" {
+        rel_delete(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "upload" {
+        rel_upload(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "download" {
+        rel_download(args, cfg, mut r)
+        return r.clone()
+    }
+    r.fail("unknown command \"${sub}\" for \"glab release\"")
+    r.clone()
+}
+
+fn rel_list(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [
+        val("repo", 'R'),
+        val("output", 'F'),
+        val("jq", 0),
+        val("page", 'p'),
+        val("per-page", 'P'),
+        val("tag", 't'),
+    ]
+    let flags_opt = rel_flags(args, specs, mut r)
+    let .Some(p) = flags_opt else { return }
+    if p.help() {
+        rel_sub_help(mut r, "list")
+        return
+    }
+    if p.rest.len() > 0 {
+        r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let fmt_opt = rel_fmt(p, mut r)
+    let .Some((fmt, jq)) = fmt_opt else { return }
+    let repo_opt = rel_repo(cfg, p.value("repo", ""), mut r)
+    let .Some(repo) = repo_opt else { return }
+    let t = target_for(cfg, p.value("repo", ""), "")
+    let page = p.u64_of("page", 1)
+    let per_page = p.u64_of("per-page", 30)
+    let tag = p.value("tag", "")
+    if tag != "" {
+        let res = rel_send(t, "GET", "${project_path(repo)}/releases/${pct_encode(tag)}", Body.None)
+        let reply = match res {
+            .Ok(x) => x,
+            .Err(msg) => {
+                r.fail(msg)
+                return
+            },
+        }
+        if !status_ok(reply) {
+            r.fail("release does not exist.\n${reply_cause(reply)}")
+            return
+        }
+        if fmt == "json" {
+            let _ = rel_write_json(mut r, reply.body.view_of(), jq)
+            return
+        }
+        let .Some(j) = reply_json(reply) else {
+            r.fail("failed to parse release response")
+            return
+        }
+        r.write("${rel_display(j, reply)}\n")
+        return
+    }
+    let path = "${project_path(repo)}/releases?page=${page}&per_page=${per_page}"
+    let res = rel_send(t, "GET", path, Body.None)
+    let reply = match res {
+        .Ok(x) => x,
+        .Err(msg) => {
+            r.fail(msg)
+            return
+        },
+    }
+    if !rel_check(mut r, reply, "") { return }
+    if fmt == "json" {
+        let _ = rel_write_json(mut r, reply.body.view_of(), jq)
+        return
+    }
+    let .Some(root) = reply_json(reply) else {
+        r.fail("failed to parse releases response")
+        return
+    }
+    let releases: Vec<J> = match root {
+        .Arr(xs) => xs,
+        _ => [],
+    }
+    let total = rel_header_u64(reply, "X-Total")
+    let n = releases.len()
+    let title = if total != 0 {
+        "Showing ${n} of ${total} ${rel_plural(total, "release")} on ${repo.full}. "
+    } else {
+        "Showing ${n} ${rel_plural(n, "release")} on ${repo.full}. "
+    }
+    r.write("${title}\n\n")
+    r.write("Name\tTag\tCreated\n")
+    for item in releases {
+        let name = j_str(item, "name")
+        let tag_name = j_str(item, "tag_name")
+        let ago = rel_ago(j_str(item, "created_at"), reply)
+        r.write("${name}\t${tag_name}\t${ago}\n")
+    }
+    r.write("\n")
+}
+
+fn rel_view(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [
+        val("repo", 'R'),
+        val("output", 'F'),
+        val("jq", 0),
+        sw("web", 'w'),
+    ]
+    let flags_opt = rel_flags(args, specs, mut r)
+    let .Some(p) = flags_opt else { return }
+    if p.help() {
+        rel_sub_help(mut r, "view")
+        return
+    }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let fmt_opt = rel_fmt(p, mut r)
+    let .Some((fmt, jq)) = fmt_opt else { return }
+    let repo_opt = rel_repo(cfg, p.value("repo", ""), mut r)
+    let .Some(repo) = repo_opt else { return }
+    let t = target_for(cfg, p.value("repo", ""), "")
+    let tag = if p.rest.len() == 1 { p.rest[0].clone() } else { "".clone() }
+    let fetched: Option<(J, Reply)> = if tag == "" {
+        let res = rel_send(t, "GET", "${project_path(repo)}/releases", Body.None)
+        let rep = match res {
+            .Ok(x) => x,
+            .Err(msg) => {
+                r.fail(msg)
+                return
+            },
+        }
+        if !rel_check(mut r, rep, "could not fetch latest release.") { return }
+        let .Some(root) = reply_json(rep) else {
+            r.fail("could not fetch latest release.")
+            return
+        }
+        let items: Vec<J> = match root {
+            .Arr(xs) => xs,
+            _ => [],
+        }
+        if items.len() == 0 {
+            r.fail("no release found for \"${repo.full}\" not found")
+            return
+        }
+        .Some((items[0].clone(), rep))
+    } else {
+        let res = rel_send(t, "GET", "${project_path(repo)}/releases/${pct_encode(tag)}", Body.None)
+        let rep = match res {
+            .Ok(x) => x,
+            .Err(msg) => {
+                r.fail(msg)
+                return
+            },
+        }
+        if !status_ok(rep) {
+            if rep.status == 404 || rep.status == 403 {
+                r.fail("release does not exist.\n${reply_cause(rep)}")
+            } else {
+                r.fail("failed to fetch release. ${reply_error(rep)}")
+            }
+            return
+        }
+        match reply_json(rep) {
+            .Some(j) => .Some((j, rep)),
+            .None => .None,
+        }
+    }
+    let .Some(fetched_pair) = fetched else {
+        r.fail("failed to parse release response")
+        return
+    }
+    let (j, reply) = fetched_pair
+    if p.bool_of("web") {
+        let links = j_get(j, "links")
+        let url = j_str(links, "self")
+        r.writeln(url)
+        return
+    }
+    if fmt == "json" {
+        if tag == "" {
+            match emit_json_value(norm_release(j), jq, mut r.out) {
+                .Some(msg) => r.fail(msg),
+                .None => (),
+            }
+        } else {
+            let _ = rel_write_json(mut r, reply.body.view_of(), jq)
+        }
+        return
+    }
+    r.write("${rel_display(j, reply)}\n")
+}
+
+fn rel_compact(v: J) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    write_json(v, .Html, mut b)
+    b.into_vec()
+}
+
+fn rel_read_notes(p: Parsed, mut r: CmdResult) -> Option<(str, bool)> needs { std.sys.Stdio, std.sys.Fs } {
+    if p.has("notes") { return .Some((p.value("notes", ""), true)) }
+    if p.has("description") { return .Some((p.value("description", ""), true)) }
+    if p.has("notes-file") {
+        let f = p.value("notes-file", "")
+        if f == "-" { return .Some((rel_read_stdin(), true)) }
+        match read_file_text(f.clone()) {
+            .Some(x) => return .Some((x, true)),
+            .None => {
+                r.fail("failed to read notes file: open ${f}: no such file or directory")
+                return .None
+            },
+        }
+    }
+    if p.has("experimental-notes-text-or-file") {
+        let val = p.value("experimental-notes-text-or-file", "")
+        if val.contains(" ") { return .Some((val, true)) }
+        match read_file_text(val.clone()) {
+            .Some(x) => return .Some((x, true)),
+            .None => return .Some((val, true)),
+        }
+    }
+    .Some(("".clone(), false))
+}
+
+fn rel_milestones(p: Parsed) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in p.sliced("milestone") {
+        if !out.contains(m.clone()) { out.push(m.clone()) }
+    }
+    for m in p.sliced("milestones") {
+        if !out.contains(m.clone()) { out.push(m.clone()) }
+    }
+    out
+}
+
+fn rel_create(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [
+        val("name", 'n'),
+        val("tag", 't'),
+        val("description", 'd'),
+        val("notes", 'N'),
+        val("notes-file", 'F'),
+        val("experimental-notes-text-or-file", 0),
+        val("ref", 'r'),
+        val("tag-message", 'T'),
+        val("released-at", 'D'),
+        val("milestone", 'm'),
+        val("milestones", 0),
+        val("assets-links", 'a'),
+        val("repo", 'R'),
+        sw("publish-to-catalog", 0),
+        sw("no-update", 0),
+        sw("no-close-milestone", 0),
+        sw("use-package-registry", 0),
+        val("package-name", 0),
+    ]
+    let flags_opt = rel_flags(args, specs, mut r)
+    let .Some(p) = flags_opt else { return }
+    if p.help() {
+        rel_sub_help(mut r, "create")
+        return
+    }
+    let tag_flag = p.value("tag", "")
+    let tag: str = if tag_flag != "" {
+        tag_flag.clone()
+    } else if p.rest.len() >= 1 {
+        p.rest[0].clone()
+    } else {
+        r.fail("requires at least 1 arg(s), only received 0")
+        return
+    }
+    let files_start: u64 = if tag_flag != "" { 0 } else { 1 }
+    let files: Vec<str> = []
+    for i in files_start..p.rest.len() {
+        files.push(p.rest[i].clone())
+    }
+    let notes_opt = rel_read_notes(p, mut r)
+    let .Some((notes, notes_provided)) = notes_opt else { return }
+    let links_opt = rel_parse_or_fail(p.value("assets-links", ""), mut r)
+    let .Some(links) = links_opt else { return }
+    let repo_opt = rel_repo(cfg, p.value("repo", ""), mut r)
+    let .Some(repo) = repo_opt else { return }
+    let t = target_for(cfg, p.value("repo", ""), "")
+    let ref_flag = p.value("ref", "")
+    let use_ref: str = ref_flag.clone()
+    let default_branch: str = "".clone()
+
+    if ref_flag == "" {
+        r.writeln("• Validating tag\trepo=${repo.full} tag=${tag}")
+        let res = rel_send(t, "GET", "${project_path(repo)}/repository/tags/${pct_encode(tag)}", Body.None)
+        let tag_reply = match res {
+            .Ok(x) => x,
+            .Err(msg) => {
+                r.fail("release failed after 0.00 seconds. ${msg}")
+                return
+            },
+        }
+        if tag_reply.status == 404 {
+            r.writeln("• Tag does not exist.")
+            r.writeln("• No ref provided. Creating the tag from the latest state of the default branch.")
+            let pres = rel_send(t, "GET", "${project_path(repo)}?license=true&with_custom_attributes=true", Body.None)
+            match pres {
+                .Ok(prep) => {
+                    if status_ok(prep) {
+                        match reply_json(prep) {
+                            .Some(pj) => {
+                                let db = j_str(pj, "default_branch")
+                                if db != "" {
+                                    default_branch = db.clone()
+                                    r.writeln("• using default branch \"${db}\" as ref")
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                },
+                .Err(_) => (),
+            }
+            if default_branch != "" {
+                use_ref = default_branch.clone()
+            } else {
+                let cidb = env_text("CI_DEFAULT_BRANCH")
+                if cidb != "" {
+                    use_ref = cidb.clone()
+                    r.writeln("• using default branch \"${cidb}\" as ref from CI_DEFAULT_BRANCH")
+                }
+            }
+        } else if !status_ok(tag_reply) {
+            r.fail("release failed after 0.00 seconds. could not fetch tag: ${reply_error(tag_reply)}")
+            return
+        }
+    }
+
+    r.writeln("• Creating or updating release\trepo=${repo.full} tag=${tag}")
+
+    // Does a release already exist?
+    let eres = rel_send(t, "GET", "${project_path(repo)}/releases/${pct_encode(tag)}", Body.None)
+    let existing_reply = match eres {
+        .Ok(x) => x,
+        .Err(msg) => {
+            r.fail("release failed after 0.00 seconds. ${msg}")
+            return
+        },
+    }
+    let existing_opt: Option<J> = if existing_reply.status == 404 || existing_reply.status == 403 {
+        .None
+    } else if status_ok(existing_reply) {
+        reply_json(existing_reply)
+    } else {
+        r.fail("release failed after 0.00 seconds. ${reply_error(existing_reply)}")
+        return
+    }
+    let name_val = p.value("name", "")
+    let name_provided = p.has("name") || p.has("name")
+    let released_raw = p.value("released-at", "")
+    let released_at = "".clone()
+    if released_raw != "" {
+        match rel_norm_time(released_raw.clone()) {
+            .Some(x) => released_at = x,
+            .None => {
+                r.fail("release failed after 0.00 seconds. parsing time \"${released_raw}\" as RFC3339: invalid")
+                return
+            },
+        }
+    }
+    let milestones = rel_milestones(p)
+    let no_close = p.bool_of("no-close-milestone")
+
+    let self_url = "".clone()
+    let release_name = "".clone()
+    let assets_out: Vec<J> = []
+    if existing_opt is .None {
+        if p.bool_of("no-update") {
+            // nothing exists, so this flag does not block creation
+        }
+        let name = if name_val != "" { name_val.clone() } else { tag.clone() }
+        let pairs: Vec<(str, J)> = [
+            ("name".clone(), J.Str(name.clone())),
+            ("tag_name".clone(), J.Str(tag.clone())),
+        ]
+        if notes != "" {
+            pairs.push(("description".clone(), J.Str(notes.clone())))
+        }
+        if use_ref != "" {
+            pairs.push(("ref".clone(), J.Str(use_ref.clone())))
+        }
+        let tag_message = p.value("tag-message", "")
+        if tag_message != "" {
+            pairs.push(("tag_message".clone(), J.Str(tag_message)))
+        }
+        if released_at != "" {
+            pairs.push(("released_at".clone(), J.Str(released_at.clone())))
+        }
+        if milestones.len() > 0 {
+            let ms: Vec<J> = []
+            for m in milestones { ms.push(J.Str(m.clone())) }
+            pairs.push(("milestones".clone(), J.Arr(ms)))
+        }
+        let all_links: Vec<J> = []
+        for l in links { all_links.push(l.clone()) }
+        for spec in files {
+            let (path, label, typ, filename) = rel_file_spec(spec.clone())
+            r.writeln("• Uploading to release\tfile=${path} name=${filename}")
+            match rel_upload_file(t, repo, path, filename, label, typ) {
+                .Ok(j) => all_links.push(j),
+                .Err(msg) => {
+                    r.fail("release failed after 0.00 seconds. upload failed. ${msg}")
+                    return
+                },
+            }
+        }
+        if all_links.len() > 0 {
+            let asset_pairs: Vec<Pair> = [Pair { key: "links".clone(), val: J.Arr(all_links) }]
+            pairs.push(("assets".clone(), J.Obj(asset_pairs)))
+        }
+        let body = pairs_json(pairs)
+        let cres = rel_send(t, "POST", "${project_path(repo)}/releases", Body.Json { data: body })
+        let creply = match cres {
+            .Ok(x) => x,
+            .Err(msg) => {
+                r.fail("release failed after 0.00 seconds. ${msg}")
+                return
+            },
+        }
+        if !status_ok(creply) {
+            r.fail("release failed after 0.00 seconds. ${reply_error(creply)}")
+            return
+        }
+        let .Some(rj) = reply_json(creply) else {
+            r.fail("release failed after 0.00 seconds. invalid response")
+            return
+        }
+        release_name = j_str(rj, "name")
+        let rlinks = j_get(rj, "links")
+        self_url = j_str(rlinks, "self")
+        r.writeln("✓ Release created:\turl=${self_url}")
+        let rassets = j_get(rj, "assets")
+        for l in j_arr(rassets, "links") {
+            let lname = j_str(l, "name")
+            let lurl = j_str(l, "direct_asset_url")
+            r.writeln("✓ Added release asset\tname=${lname} url=${lurl}")
+            assets_out.push(l.clone())
+        }
+    } else {
+        let existing = match existing_opt {
+            .Some(x) => x,
+            .None => J.Null,
+        }
+        if p.bool_of("no-update") {
+            r.fail("release failed after 0.00 seconds. release for tag \"${tag}\" already exists and --no-update flag was specified")
+            return
+        }
+        let existing_name = j_str(existing, "name")
+        let existing_desc = j_str(existing, "description")
+        let final_name: str = if name_provided {
+            if name_val != "" { name_val.clone() } else { tag.clone() }
+        } else if existing_name != "" {
+            existing_name.clone()
+        } else {
+            tag.clone()
+        }
+        let final_desc: str = if notes_provided { notes.clone() } else { existing_desc.clone() }
+        let pairs: Vec<(str, J)> = [
+            ("name".clone(), J.Str(final_name.clone())),
+            ("description".clone(), J.Str(final_desc.clone())),
+        ]
+        if released_at != "" {
+            pairs.push(("released_at".clone(), J.Str(released_at.clone())))
+        }
+        if milestones.len() > 0 {
+            let ms: Vec<J> = []
+            for m in milestones { ms.push(J.Str(m.clone())) }
+            pairs.push(("milestones".clone(), J.Arr(ms)))
+        }
+        let body = pairs_json(pairs)
+        let ures = rel_send(t, "PUT", "${project_path(repo)}/releases/${pct_encode(tag)}", Body.Json { data: body })
+        let ureply = match ures {
+            .Ok(x) => x,
+            .Err(msg) => {
+                r.fail("release failed after 0.00 seconds. ${msg}")
+                return
+            },
+        }
+        if !status_ok(ureply) {
+            r.fail("release failed after 0.00 seconds. ${reply_error(ureply)}")
+            return
+        }
+        let .Some(rj) = reply_json(ureply) else {
+            r.fail("release failed after 0.00 seconds. invalid response")
+            return
+        }
+        release_name = j_str(rj, "name")
+        let rlinks = j_get(rj, "links")
+        self_url = j_str(rlinks, "self")
+        r.writeln("✓ Release updated\turl=${self_url}")
+        // Update branch attaches additional files and links to the existing release.
+        for spec in files {
+            let (path, label, typ, filename) = rel_file_spec(spec.clone())
+            r.writeln("• Uploading to release\tfile=${path} name=${filename}")
+            match rel_upload_file(t, repo, path, filename, label, typ) {
+                .Ok(link) => {
+                    match rel_create_link(t, repo, tag, link) {
+                        .Ok(_) => (),
+                        .Err(msg) => {
+                            r.fail("release failed after 0.00 seconds. failed to create release link: ${msg}")
+                            return
+                        },
+                    }
+                },
+                .Err(msg) => {
+                    r.fail("release failed after 0.00 seconds. upload failed. ${msg}")
+                    return
+                },
+            }
+        }
+        for link in links {
+            match rel_create_link(t, repo, tag, link.clone()) {
+                .Ok(lj) => {
+                    let dl = j_str(lj, "direct_asset_url")
+                    let nm = j_str(lj, "name")
+                    let final_nm = if nm != "" { nm } else { j_str(link, "name") }
+                    r.writeln("✓ Added release asset\tname=${final_nm} url=${dl}")
+                },
+                .Err(msg) => {
+                    r.fail("release failed after 0.00 seconds. failed to create release link: ${msg}")
+                    return
+                },
+            }
+        }
+    }
+
+    if no_close {
+        r.writeln("✓ Skipping closing milestones")
+    } else if milestones.len() > 0 {
+        for ms in milestones {
+            match rel_close_milestone(t, repo, ms.clone()) {
+                .None => r.writeln("✓ Closed milestone \"${ms}\""),
+                .Some(msg) => r.errln("x ${msg}"),
+            }
+        }
+    }
+    r.writeln("✓ Release succeeded after 0.00 seconds.")
+    let _ = release_name
+    let _ = self_url
+    let _ = assets_out
+}
+
+fn rel_delete(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [
+        val("repo", 'R'),
+        sw("yes", 'y'),
+        sw("with-tag", 't'),
+    ]
+    let flags_opt = rel_flags(args, specs, mut r)
+    let .Some(p) = flags_opt else { return }
+    if p.help() {
+        rel_sub_help(mut r, "delete")
+        return
+    }
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    if !p.bool_of("yes") {
+        r.fail("--yes or -y flag is required when not running interactively")
+        return
+    }
+    let tag = p.rest[0].clone()
+    let repo_opt = rel_repo(cfg, p.value("repo", ""), mut r)
+    let .Some(repo) = repo_opt else { return }
+    let t = target_for(cfg, p.value("repo", ""), "")
+    r.writeln("• Validating tag\trepo=${repo.full} tag=${tag}")
+    let gres = rel_send(t, "GET", "${project_path(repo)}/releases/${pct_encode(tag)}", Body.None)
+    let greply = match gres {
+        .Ok(x) => x,
+        .Err(msg) => {
+            r.fail(msg)
+            return
+        },
+    }
+    if !status_ok(greply) {
+        if greply.status == 404 || greply.status == 403 {
+            r.fail("no release found for \"${repo.full}\". ${reply_error(greply)}")
+        } else {
+            r.fail("failed to fetch release. ${reply_error(greply)}")
+        }
+        return
+    }
+    let rname = "".clone()
+    match reply_json(greply) {
+        .Some(rj) => rname = j_str(rj, "name"),
+        .None => (),
+    }
+    r.writeln("• Deleting release\trepo=${repo.full} tag=${tag}")
+    let dres = rel_send(t, "DELETE", "${project_path(repo)}/releases/${pct_encode(tag)}", Body.None)
+    let dreply = match dres {
+        .Ok(x) => x,
+        .Err(msg) => {
+            r.fail(msg)
+            return
+        },
+    }
+    if !status_ok(dreply) {
+        r.fail("failed to delete release. ${reply_error(dreply)}")
+        return
+    }
+    let shown = if rname != "" { rname.clone() } else { tag.clone() }
+    r.writeln("✓ Release \"${shown}\" deleted.")
+    if p.bool_of("with-tag") {
+        r.writeln("• Deleting associated tag \"${tag}\".")
+        let tres = rel_send(t, "DELETE", "${project_path(repo)}/repository/tags/${pct_encode(tag)}", Body.None)
+        let treply = match tres {
+            .Ok(x) => x,
+            .Err(msg) => {
+                r.fail(msg)
+                return
+            },
+        }
+        if !status_ok(treply) {
+            r.fail("failed to delete tag. ${reply_error(treply)}")
+            return
+        }
+        r.writeln("✓ Tag \"${shown}\" deleted.")
+    }
+}
+
+fn rel_upload(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [
+        val("repo", 'R'),
+        val("assets-links", 'a'),
+        sw("use-package-registry", 0),
+        val("package-name", 0),
+    ]
+    let flags_opt = rel_flags(args, specs, mut r)
+    let .Some(p) = flags_opt else { return }
+    if p.help() {
+        rel_sub_help(mut r, "upload")
+        return
+    }
+    if p.rest.len() < 1 {
+        r.fail("no tag name provided")
+        return
+    }
+    let tag = p.rest[0].clone()
+    let raw_links = p.value("assets-links", "")
+    if p.rest.len() < 2 && raw_links == "" {
+        r.fail("no files specified")
+        return
+    }
+    let links_opt = rel_parse_or_fail(raw_links, mut r)
+    let .Some(links) = links_opt else { return }
+    let repo_opt = rel_repo(cfg, p.value("repo", ""), mut r)
+    let .Some(repo) = repo_opt else { return }
+    let t = target_for(cfg, p.value("repo", ""), "")
+    r.writeln("• Validating tag\trepo=${repo.full} tag=${tag}")
+    let gres = rel_send(t, "GET", "${project_path(repo)}/releases/${pct_encode(tag)}", Body.None)
+    let greply = match gres {
+        .Ok(x) => x,
+        .Err(msg) => {
+            r.fail(msg)
+            return
+        },
+    }
+    if !status_ok(greply) {
+        if greply.status == 404 || greply.status == 403 {
+            r.fail("release does not exist. Create a new release with `glab release create ${tag}`.\n${reply_cause(greply)}")
+        } else {
+            r.fail("failed to fetch release. ${reply_error(greply)}")
+        }
+        return
+    }
+    for i in 1..p.rest.len() {
+        let spec = p.rest[i].clone()
+        let (path, label, typ, filename) = rel_file_spec(spec)
+        r.writeln("• Uploading to release\tfile=${path} name=${filename}")
+        match rel_upload_file(t, repo, path, filename, label, typ) {
+            .Ok(link) => {
+                match rel_create_link(t, repo, tag, link) {
+                    .Ok(_) => (),
+                    .Err(msg) => {
+                        r.fail("creating release assets failed. ${msg}")
+                        return
+                    },
+                }
+            },
+            .Err(msg) => {
+                r.fail("creating release assets failed. ${msg}")
+                return
+            },
+        }
+    }
+    for link in links {
+        let nm = j_str(link, "name")
+        match rel_create_link(t, repo, tag, link) {
+            .Ok(lj) => {
+                let dl = j_str(lj, "direct_asset_url")
+                r.writeln("✓ Added release asset\tname=${nm} url=${dl}")
+            },
+            .Err(msg) => {
+                r.fail("creating release assets failed. ${msg}")
+                return
+            },
+        }
+    }
+    r.writeln("✓ Upload succeeded after 0.00s.")
+}
+
+/// Parses --assets-links and reports errors through the command result.
+fn rel_parse_or_fail(raw: str, mut r: CmdResult) -> Option<Vec<J>> {
+    match rel_parse_links(raw) {
+        .Ok(xs) => .Some(xs),
+        .Err(msg) => {
+            r.fail(msg)
+            .None
+        },
+    }
+}
+
+fn rel_download(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: [FlagSpec] = [
+        val("repo", 'R'),
+        val("asset-name", 'n'),
+        val("dir", 'D'),
+        sw("clobber", 0),
+        sw("skip-existing", 0),
+    ]
+    let flags_opt = rel_flags(args, specs, mut r)
+    let .Some(p) = flags_opt else { return }
+    if p.help() {
+        rel_sub_help(mut r, "download")
+        return
+    }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let clobber = p.bool_of("clobber")
+    let skip_existing = p.bool_of("skip-existing")
+    if clobber && skip_existing {
+        r.fail("if any flags in the group [clobber skip-existing] are set none of the others can be; [clobber skip-existing] were all set")
+        return
+    }
+    let repo_opt = rel_repo(cfg, p.value("repo", ""), mut r)
+    let .Some(repo) = repo_opt else { return }
+    let t = target_for(cfg, p.value("repo", ""), "")
+    let tag_arg = if p.rest.len() == 1 { p.rest[0].clone() } else { "".clone() }
+    let release_j: J = if tag_arg == "" {
+        r.writeln("• fetching latest release\trepo=${repo.full}")
+        let res = rel_send(t, "GET", "${project_path(repo)}/releases", Body.None)
+        let rep = match res {
+            .Ok(x) => x,
+            .Err(msg) => {
+                r.fail(msg)
+                return
+            },
+        }
+        if !rel_check(mut r, rep, "could not fetch latest release.") { return }
+        let .Some(root) = reply_json(rep) else {
+            r.fail("could not fetch latest release.")
+            return
+        }
+        let items: Vec<J> = match root {
+            .Arr(xs) => xs,
+            _ => [],
+        }
+        if items.len() == 0 {
+            r.fail("no release found for \"${repo.full}\" not found")
+            return
+        }
+        items[0].clone()
+    } else {
+        r.writeln("• fetching release\trepo=${repo.full} tag=${tag_arg}.")
+        let res = rel_send(t, "GET", "${project_path(repo)}/releases/${pct_encode(tag_arg.clone())}", Body.None)
+        let rep = match res {
+            .Ok(x) => x,
+            .Err(msg) => {
+                r.fail(msg)
+                return
+            },
+        }
+        if !status_ok(rep) {
+            if rep.status == 404 || rep.status == 403 {
+                r.fail("release does not exist.\n${reply_cause(rep)}")
+            } else {
+                r.fail("failed to fetch release. ${reply_error(rep)}")
+            }
+            return
+        }
+        match reply_json(rep) {
+            .Some(j) => j,
+            .None => {
+                r.fail("failed to fetch release.")
+                return
+            },
+        }
+    }
+    let tag = if tag_arg != "" { tag_arg.clone() } else { j_str(release_j, "tag_name") }
+    let patterns = p.all("asset-name")
+    let names: Vec<str> = []
+    let urls: Vec<str> = []
+    let assets = j_get(release_j, "assets")
+    for link in j_arr(assets, "links") {
+        let nm = j_str(link, "name")
+        let u = j_str(link, "url")
+        if patterns.len() > 0 {
+            let mutch = false
+            for pat in patterns {
+                if rel_glob_match(pat.clone(), nm.clone()) { mutch = true }
+            }
+            if !mutch { continue }
+        }
+        names.push(nm)
+        urls.push(u)
+    }
+    for src in j_arr(assets, "sources") {
+        let u = j_str(src, "url")
+        let qat = u.find("?") ?? u.len()
+        let clean = if qat < u.len() { u[0..qat].clone() } else { u.clone() }
+        let nm = rel_base(clean)
+        if patterns.len() > 0 {
+            let mutch = false
+            for pat in patterns {
+                if rel_glob_match(pat.clone(), nm.clone()) { mutch = true }
+            }
+            if !mutch { continue }
+        }
+        names.push(nm)
+        urls.push(u)
+    }
+    if names.len() == 0 {
+        r.writeln("• no release assets found!")
+        return
+    }
+    r.writeln("• downloading release assets\trepo=${repo.full} tag=${tag}")
+
+    let dir = p.value("dir", ".")
+    let cwd = env_text("PWD")
+    let dest_dir = if dir.starts_with("/") || (dir.len() >= 2 && dir.byte(1) == ':') {
+        dir.clone()
+    } else if cwd != "" {
+        "${cwd}/${dir}"
+    } else {
+        dir.clone()
+    }
+    let base_dir = if dest_dir.ends_with("/") { dest_dir[0..dest_dir.len() - 1].clone() } else { dest_dir.clone() }
+    let base_api = "${t.scheme}://${t.api_host}"
+    let base_web = "${t.scheme}://${t.host}"
+    let allow_auth = base_api
+    let allow_web = base_web
+    let anon = Target {
+        host: t.host.clone(),
+        scheme: t.scheme.clone(),
+        api_host: t.api_host.clone(),
+        subfolder: t.subfolder.clone(),
+        token: "".clone(),
+        bearer: false,
+        repo: .None,
+    }
+    let i: u64 = 0
+    while i < names.len() {
+        let nm = names[i].clone()
+        let u = urls[i].clone()
+        let safe = rel_sanitize(nm.clone())
+        let dest = "${base_dir}/${safe}"
+        let exists = file_exists(dest.clone())
+        if exists && skip_existing {
+            r.writeln("• skipping file, it exists already\tname=${safe}")
+            i += 1
+            continue
+        }
+        if exists && !clobber {
+            r.fail("file \"${dest}\" already exists. Use '--clobber' to overwrite it, or '--skip-existing' to keep it: file exists")
+            return
+        }
+        r.writeln("• downloading file\tname=${nm} url=${u}.")
+        let same_host = u.starts_with(allow_auth.clone()) || u.starts_with(allow_web.clone())
+        let res = if same_host {
+            rel_request(t, "GET", u.clone(), Body.None, [("Accept".clone(), "application/octet-stream".clone())])
+        } else {
+            rel_request(anon, "GET", u.clone(), Body.None, [("Accept".clone(), "application/octet-stream".clone())])
+        }
+        let drep = match res {
+            .Ok(x) => x,
+            .Err(msg) => {
+                r.fail("failed to download release. ${msg}")
+                return
+            },
+        }
+        if !status_ok(drep) {
+            r.fail("failed to download release. ${reply_error(drep)}")
+            return
+        }
+        if !rel_write_file(dest.clone(), drep.body.view_of()) {
+            r.fail("failed to create file ${dest}")
+            return
+        }
+        i += 1
+    }
+    let rname = j_str(release_j, "name")
+    let shown = if rname != "" { rname } else { tag.clone() }
+    r.writeln("✓ release \"${shown}\" downloaded")
+}

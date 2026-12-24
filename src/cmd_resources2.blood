@@ -1,0 +1,2812 @@
+﻿/// Resource commands (part 2): deploy-key, deploy-token, ssh-key, gpg-key,
+/// token, runner and securefile.
+namespace blab
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+fn res2_bool_text(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+fn res2_parse(words: [str], specs: [FlagSpec], mut r: CmdResult) -> Option<Parsed> {
+    let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return .None } }
+    .Some(p)
+}
+
+fn res2_out_check(p: Parsed, default_fmt: str, mut r: CmdResult) -> Option<(str, str)> {
+    let out = p.value("output", default_fmt)
+    let jq = p.value("jq", "")
+    if out != "text" && out != "json" {
+        r.fail("invalid argument \"$out\" for \"-F, --output\" flag: must be one of [text json]")
+        return .None
+    }
+    if p.has("jq") && out != "json" {
+        r.fail("using --jq requires --output=json (got \"$out\")")
+        return .None
+    }
+    .Some((out, jq))
+}
+
+fn res2_with_query(path: str, pairs: Vec<(str, str)>) -> str {
+    let q = query_from_pairs(pairs)
+    if q == "" { path.clone() } else { "$path?$q" }
+}
+
+fn res2_req(t: Target, method: str, path: str, move body: Body, extra: Vec<(str, str)>, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    let reply = try { api_call(t, method, path, move body, extra)? } catch { NetErr { message } => { r.fail(message); return .None } }
+    .Some(reply)
+}
+
+fn res2_req_ok(t: Target, method: str, path: str, move body: Body, extra: Vec<(str, str)>, what: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    let .Some(reply) = res2_req(t, method, path, move body, extra, mut r) else { return .None }
+    if !status_ok(reply) {
+        let msg = api_error(reply, what) ?? what
+        r.fail(msg)
+        return .None
+    }
+    .Some(reply)
+}
+
+fn res2_get(t: Target, path: str, what: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    res2_req_ok(t, "GET", path, Body.None, [], what, mut r)
+}
+
+fn res2_delete(t: Target, path: str, what: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    res2_req_ok(t, "DELETE", path, Body.None, [], what, mut r)
+}
+
+fn res2_post(t: Target, path: str, json: str, what: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    res2_req_ok(t, "POST", path, Body.Json { data: json.clone() }, [], what, mut r)
+}
+
+fn res2_post_h(t: Target, path: str, json: str, extra: Vec<(str, str)>, what: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    res2_req_ok(t, "POST", path, Body.Json { data: json.clone() }, extra, what, mut r)
+}
+
+fn res2_put(t: Target, path: str, json: str, what: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    res2_req_ok(t, "PUT", path, Body.Json { data: json.clone() }, [], what, mut r)
+}
+
+fn res2_emit_raw(reply: Reply, filter: str, mut r: CmdResult) {
+    let raw = reply.body.view_of()
+    if raw.len() == 0 {
+        let nul: [u8] = [110, 117, 108, 108]
+        match emit_json_raw(nul, filter, mut r.out) {
+            .None => (),
+            .Some(msg) => r.fail(msg),
+        }
+        return
+    }
+    match emit_json_raw(raw, filter, mut r.out) {
+        .None => (),
+        .Some(msg) => r.fail(msg),
+    }
+}
+
+fn res2_emit_value(v: J, filter: str, mut r: CmdResult) {
+    match emit_json_value(v, filter, mut r.out) {
+        .None => (),
+        .Some(msg) => r.fail(msg),
+    }
+}
+
+fn res2_proj(cfg: Config, repo_flag: str, mut r: CmdResult) -> Option<(Target, str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let t = target_for(cfg, repo_flag, "")
+    let found = resolve_repo(cfg, repo_flag)
+    let .Some(repo) = found else {
+        r.fail("not a git repository. Run this command inside a Git repository, or use -R <group/project> to select a project.")
+        return .None
+    }
+    let full = repo.full.clone()
+    let path = project_path(repo)
+    .Some((t, path, full))
+}
+
+fn res2_group_target(cfg: Config, group: str) -> (Target, str) needs { std.sys.Env, std.sys.Fs } {
+    let t = target_for(cfg, "", "")
+    (t, group_path(group))
+}
+
+fn res2_group_of(p: Parsed) -> str needs { std.sys.Env } {
+    let repo = p.value("repo", "")
+    if repo != "" { return "" }
+    let group = p.value("group", "")
+    if group != "" { return group }
+    env_text("GITLAB_GROUP")
+}
+
+fn res2_mutex(p: Parsed, names: Vec<str>, mut r: CmdResult) -> bool {
+    let count: u64 = 0
+    let set_names: Vec<str> = []
+    for n in names {
+        if p.has(n.clone()) {
+            count += 1
+            set_names.push(n.clone())
+        }
+    }
+    if count > 1 {
+        let all = std.text.join(names.clone(), " ")
+        let some = std.text.join(set_names, " ")
+        r.fail("if any flags in the group [$all] are set none of the others can be; [$some] were all set")
+        return false
+    }
+    true
+}
+
+fn res2_need_args_exact(p: Parsed, n: u64, mut r: CmdResult) -> bool {
+    if p.rest.len() != n {
+        r.fail("accepts $n arg(s), received ${p.rest.len()}")
+        return false
+    }
+    true
+}
+
+fn res2_need_args_max(p: Parsed, n: u64, mut r: CmdResult) -> bool {
+    if p.rest.len() > n {
+        r.fail("accepts at most $n arg(s), received ${p.rest.len()}")
+        return false
+    }
+    true
+}
+
+fn res2_j_text(v: J, key: str) -> str {
+    match j_get(v, key) {
+        .Str(s) => s,
+        .Int(n) => "$n",
+        .Num(x) => {
+            let n = x.to_i64()
+            "$n"
+        },
+        .Bool(b) => res2_bool_text(b),
+        _ => "",
+    }
+}
+
+fn res2_j_num_text(v: J, key: str) -> str {
+    match j_get(v, key) {
+        .Int(n) => "$n",
+        .Num(x) => {
+            let n = x.to_i64()
+            "$n"
+        },
+        .Str(s) => s,
+        _ => "",
+    }
+}
+
+fn res2_j_bool(v: J, key: str) -> bool {
+    match j_get(v, key) {
+        .Bool(b) => b,
+        .Str(s) => s == "true",
+        .Num(x) => x.to_i64() != 0,
+        _ => false,
+    }
+}
+
+fn res2_j_present(v: J, key: str) -> bool {
+    match j_get(v, key) {
+        .Null => false,
+        _ => true,
+    }
+}
+
+fn res2_j_or(v: J, key: str, fallback: J) -> J {
+    match j_get(v, key) {
+        .Null => fallback,
+        x => x,
+    }
+}
+
+fn res2_json_array(v: J) -> Vec<J> {
+    match v {
+        .Arr(xs) => xs.clone(),
+        _ => [],
+    }
+}
+
+fn res2_obj(pairs: Vec<(str, J)>) -> J {
+    .Obj([Pair { key: k.clone(), val: v.clone() } for (k, v) in pairs])
+}
+
+fn res2_row(cells: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in cells { out.push(c.clone()) }
+    out
+}
+
+fn res2_table_ln(rows: Vec<Vec<str>>) -> str {
+    if rows.len() == 0 { return "" }
+    let b = std.bytes.Bytes.new()
+    for row in rows {
+        let line = std.text.join(row.clone(), "\t")
+        b.push_str(line)
+        b.push_byte('\n')
+    }
+    b.to_str() ?? ""
+}
+
+fn res2_print_loginfo(rows: Vec<Vec<str>>, mut r: CmdResult) {
+    if rows.len() == 0 {
+        r.writeln("")
+        return
+    }
+    r.write(res2_table_ln(rows))
+    r.writeln("")
+}
+
+fn res2_print_render(rows: Vec<Vec<str>>, mut r: CmdResult) {
+    if rows.len() == 0 { return }
+    r.write(res2_table_ln(rows))
+}
+
+fn res2_pad_right(s: str, width: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    let n = s.len()
+    if n < width {
+        for _ in n..width { b.push_byte(' ') }
+    }
+    b.to_str() ?? ""
+}
+
+fn res2_read_stdin() -> str needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    let done = false
+    while !done {
+        let n = try { std.sys.Stdio.read_in(mut b)? } catch { std.sys.IoError { .. } => { done = true; 0 } }
+        if n == 0 { done = true }
+    }
+    b.to_str() ?? ""
+}
+
+fn res2_read_file_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+fn res2_read_file_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    match res2_read_file_bytes(path) {
+        .Some(d) => .Some(std.text.from_utf8_lossy(d.view_of())),
+        .None => .None,
+    }
+}
+
+fn res2_parse_id_quoted(raw: str, label: str, mut r: CmdResult) -> Option<u64> {
+    match parse_u64(raw.clone()) {
+        .Some(n) => .Some(n),
+        .None => {
+            r.fail("invalid $label ID: \"$raw\"")
+            .None
+        },
+    }
+}
+
+fn res2_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let d: [u8] = s
+    for c in d {
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+fn res2_valid_date_part(s: str) -> bool {
+    if s.len() != 10 { return false }
+    if s.byte(4) != '-' || s.byte(7) != '-' { return false }
+    if !res2_digits(s[0..4].clone()) || !res2_digits(s[5..7].clone()) || !res2_digits(s[8..10].clone()) { return false }
+    let month = parse_u64(s[5..7].clone()) ?? 0
+    let day = parse_u64(s[8..10].clone()) ?? 0
+    month >= 1 && month <= 12 && day >= 1 && day <= 31
+}
+
+fn res2_go_time(raw: str) -> str {
+    let s = raw.trim().clone()
+    if s.len() < 19 { return s }
+    if s.byte(4) != '-' || s.byte(10) != 'T' { return s }
+    let datepart = s[0..10].clone()
+    let timepart = s[11..19].clone()
+    let fraction = ""
+    let rest = s[19..s.len()].clone()
+    if rest.starts_with(".") {
+        let i: u64 = 1
+        while i < rest.len() && rest.byte(i) != 'Z' && rest.byte(i) != '+' && rest.byte(i) != '-' { i += 1 }
+        fraction = rest[1..i].clone()
+        while fraction.len() > 0 && fraction.byte(fraction.len() - 1) == '0' {
+            fraction = fraction[0..fraction.len() - 1].clone()
+        }
+        rest = rest[i..rest.len()].clone()
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str(datepart)
+    b.push_byte(' ')
+    b.push_str(timepart)
+    if fraction.len() > 0 {
+        b.push_byte('.')
+        b.push_str(fraction)
+    }
+    if rest.starts_with("Z") || rest == "" {
+        b.push_str(" +0000 UTC")
+    } else {
+        let zone = rest.clone()
+        if zone.len() >= 6 && zone.byte(3) == ':' {
+            let z2 = zone[0..3].clone()
+            let z3 = zone[4..zone.len()].clone()
+            zone = "${z2}${z3}"
+        }
+        b.push_byte(' ')
+        b.push_str(zone)
+        b.push_str(" UTC")
+    }
+    b.to_str() ?? ""
+}
+
+fn res2_rfc3339(raw: str) -> str {
+    let s = raw.trim().clone()
+    if s.len() < 20 { return s }
+    if s.byte(19) == '.' {
+        let i: u64 = 20
+        while i < s.len() && s.byte(i) != 'Z' && s.byte(i) != '+' && s.byte(i) != '-' { i += 1 }
+        let head = s[0..19].clone()
+        let tail = s[i..s.len()].clone()
+        return "${head}${tail}"
+    }
+    s
+}
+
+fn res2_iso_date(raw: str) -> str {
+    let s = raw.trim().clone()
+    if s.len() == 0 { return "-" }
+    if s.len() >= 10 { return s[0..10].clone() }
+    s
+}
+
+fn res2_list_title(name: str, place: str, page: u64, count: u64, total: u64) -> str {
+    let plural = if count == 1 { name.clone() } else { "${name}s" }
+    let page_info = if page != 0 { "(Page $page)" } else { "" }
+    if total != 0 {
+        let tplural = if total == 1 { name.clone() } else { "${name}s" }
+        return "Showing $count of $total $tplural on $place. $page_info\n"
+    }
+    if count > 0 {
+        return "Showing $count $plural on $place. $page_info\n"
+    }
+    "No $plural available on $place."
+}
+
+fn res2_total_header(reply: Reply) -> u64 {
+    match reply.headers.get("X-Total") {
+        .Some(v) => parse_u64(v.trim().clone()) ?? 0,
+        .None => 0,
+    }
+}
+
+// ---------- deploy-token JSON shape ----------
+
+fn res2_deploy_token_obj(v: J, keep_token: bool) -> J {
+    let pairs: Vec<(str, J)> = []
+    pairs.push(("id", res2_j_or(v, "id", .Int(0))))
+    pairs.push(("name", res2_j_or(v, "name", .Str(""))))
+    pairs.push(("username", res2_j_or(v, "username", .Str(""))))
+    pairs.push(("expires_at", res2_j_or(v, "expires_at", .Null)))
+    pairs.push(("revoked", res2_j_or(v, "revoked", .Bool(false))))
+    pairs.push(("expired", res2_j_or(v, "expired", .Bool(false))))
+    if keep_token {
+        match res2_j_or(v, "token", .Null) {
+            .Str(t) => if t.len() > 0 { pairs.push(("token", .Str(t))) },
+            _ => (),
+        }
+    }
+    pairs.push(("scopes", res2_j_or(v, "scopes", .Null)))
+    res2_obj(pairs)
+}
+
+fn res2_deploy_token_arr(v: J, keep_token: bool) -> J {
+    let out: Vec<J> = []
+    match v {
+        .Arr(xs) => {
+            for item in xs { out.push(res2_deploy_token_obj(item, keep_token)) }
+        },
+        _ => (),
+    }
+    .Arr(out)
+}
+
+fn res2_deploy_scopes(v: J) -> str {
+    match j_get(v, "scopes") {
+        .Arr(xs) => {
+            let parts: Vec<str> = []
+            for x in xs {
+                match x {
+                    .Str(s) => parts.push(s.clone()),
+                    _ => (),
+                }
+            }
+            if parts.len() == 0 { return "-" }
+            std.text.join(parts, ", ")
+        },
+        _ => "-",
+    }
+}
+
+fn res2_deploy_expiry(v: J) -> str {
+    match j_get(v, "expires_at") {
+        .Str(s) => res2_rfc3339(s),
+        _ => "-",
+    }
+}
+
+fn res2_parse_deploy_time(raw: str) -> Option<str> {
+    let s = raw.trim().clone()
+    if s.len() == 10 {
+        if res2_valid_date_part(s.clone()) { return .Some("${s}T00:00:00Z") }
+        return .None
+    }
+    if s.len() >= 19 && res2_valid_date_part(s[0..10].clone()) && s.byte(10) == 'T' {
+        let time_part = s[11..19].clone()
+        if time_part.len() != 8 || time_part.byte(2) != ':' || time_part.byte(5) != ':' { return .None }
+        if !res2_digits(time_part[0..2].clone()) || !res2_digits(time_part[3..5].clone()) || !res2_digits(time_part[6..8].clone()) { return .None }
+        return .Some(res2_rfc3339(s))
+    }
+    .None
+}
+
+// ---------- deploy-key ----------
+
+const RES2_DEPLOY_KEY_HELP: str = "Add, list, get, and delete the deploy keys for a project.\n\nUSAGE\n  glab deploy-key <command> [flags]\n\nCOMMANDS\n  add [key-file] [--flags]   Add a deploy key to a GitLab project.\n  delete <key-id> [--flags]  Deletes a single deploy key specified by the ID.\n  get <key-id> [--flags]     Returns a single deploy key specified by the ID.\n  list [--flags]             Get a list of deploy keys for the current project.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+fn res2_dk_specs() -> Vec<FlagSpec> {
+    let s: Vec<FlagSpec> = []
+    s.push(val("output", 'F'))
+    s.push(val("jq", 0))
+    s.push(val("repo", 'R'))
+    s
+}
+
+fn res2_run_deploy_key(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 || words[0] == "--help" || words[0] == "-h" || words[0] == "help" {
+        r.write(RES2_DEPLOY_KEY_HELP)
+        return
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    if sub == "list" || sub == "ls" {
+        let specs = res2_dk_specs()
+        specs.push(sw("show-id", 0))
+        specs.push(val("page", 'p'))
+        specs.push(val("per-page", 'P'))
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab deploy-key list [--flags]\n\nFLAGS\n  -h --help        Show help for this command.\n  --jq             Filter JSON output with a jq expression.\n  -F --output      Format output as: text, json. (text)\n  -p --page        Page number. (1)\n  -P --per-page    Number of items to list per page. (30)\n  -R --repo        Select another repository.\n  --show-id        Shows IDs of deploy keys.\n")
+            return
+        }
+        let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+        let .Some((t, pp, _)) = res2_proj(cfg, p.value("repo", ""), mut r) else { return }
+        let q: Vec<(str, str)> = [("page", p.value("page", "1")), ("per_page", p.value("per-page", "30"))]
+        let path = res2_with_query("$pp/deploy_keys", q)
+        let .Some(reply) = res2_get(t, path, "failed to get deploy keys.", mut r) else { return }
+        if out == "json" {
+            res2_emit_raw(reply, jq, mut r)
+            return
+        }
+        let .Some(doc) = reply_json(reply) else { r.fail("failed to get deploy keys.: invalid JSON response"); return }
+        let items = res2_json_array(doc)
+        let rows: Vec<Vec<str>> = []
+        if items.len() > 0 {
+            let header: Vec<str> = []
+            if p.bool_of("show-id") { header.push("ID".clone()) }
+            header.push("Title".clone())
+            header.push("Key".clone())
+            header.push("Can Push".clone())
+            header.push("Created At".clone())
+            rows.push(header)
+            for item in items {
+                let row: Vec<str> = []
+                if p.bool_of("show-id") { row.push(res2_j_num_text(item, "id")) }
+                row.push(res2_j_text(item, "title"))
+                row.push(res2_j_text(item, "key"))
+                row.push(res2_bool_text(res2_j_bool(item, "can_push")))
+                row.push(res2_go_time(res2_j_text(item, "created_at")))
+                rows.push(row)
+            }
+        }
+        res2_print_loginfo(rows, mut r)
+        return
+    }
+    if sub == "get" || sub == "view" {
+        let specs = res2_dk_specs()
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab deploy-key get <key-id> [flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  -F --output  Format output as: text, json. (text)\n  -R --repo    Select another repository.\n")
+            return
+        }
+        let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+        if !res2_need_args_exact(p, 1, mut r) { return }
+        let key_id = parse_u64(p.rest[0].clone()) ?? 0
+        let .Some((t, pp, _)) = res2_proj(cfg, p.value("repo", ""), mut r) else { return }
+        let path = "$pp/deploy_keys/$key_id"
+        let .Some(reply) = res2_get(t, path, "getting deploy key.", mut r) else { return }
+        if out == "json" {
+            res2_emit_raw(reply, jq, mut r)
+            return
+        }
+        let .Some(doc) = reply_json(reply) else { r.fail("getting deploy key.: invalid JSON response"); return }
+        if j_int(doc, "id") == 0 {
+            r.writeln("Deploy key does not exist.")
+            return
+        }
+        let rows: Vec<Vec<str>> = []
+        rows.push(res2_row(["Title".clone(), "Key".clone(), "Can Push".clone(), "Created At".clone()]))
+        rows.push(res2_row([res2_j_text(doc, "title"), res2_j_text(doc, "key"), res2_bool_text(res2_j_bool(doc, "can_push")), res2_go_time(res2_j_text(doc, "created_at"))]))
+        res2_print_loginfo(rows, mut r)
+        return
+    }
+    if sub == "add" || sub == "create" || sub == "new" {
+        let specs = res2_dk_specs()
+        specs.push(val("title", 't'))
+        specs.push(sw("can-push", 'c'))
+        specs.push(val("expires-at", 'e'))
+        specs.push(val("key", 0))
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab deploy-key add [key-file] [flags]\n\nFLAGS\n  -c --can-push    If true, deploy keys can be used for pushing code to the repository.\n  -e --expires-at  The expiration date of the deploy key, using the ISO-8601 format: YYYY-MM-DDTHH:MM:SSZ.\n  -h --help        Show help for this command.\n  --key            The deploy key text.\n  -R --repo        Select another repository.\n  -t --title       New deploy key's title.\n")
+            return
+        }
+        if !res2_need_args_max(p, 1, mut r) { return }
+        if !p.has("title") {
+            r.fail("required flag(s) \"title\" not set")
+            return
+        }
+        let title = p.value("title", "")
+        let key = ""
+        if p.has("key") {
+            key = p.value("key", "")
+        } else {
+            let key_file = if p.rest.len() == 1 { p.rest[0].clone() } else { "-" }
+            if key_file == "-" {
+                key = res2_read_stdin()
+            } else {
+                match res2_read_file_text(key_file.clone()) {
+                    .Some(v) => key = v,
+                    .None => {
+                        r.fail("open $key_file: no such file or directory")
+                        return
+                    },
+                }
+            }
+        }
+        let expires_at = ""
+        let has_expires = p.has("expires-at")
+        if has_expires {
+            match res2_parse_deploy_time(p.value("expires-at", "")) {
+                .Some(v) => expires_at = v,
+                .None => {
+                    let ev = p.value("expires-at", "")
+                    r.fail("invalid argument \"$ev\" for \"-e, --expires-at\" flag: parsing time \"$ev\" as \"2006-01-02T15:04:05Z07:00\": cannot parse \"$ev\"")
+                    return
+                },
+            }
+        }
+        let pairs: Vec<(str, J)> = []
+        pairs.push(("title", .Str(title)))
+        pairs.push(("key", .Str(key)))
+        pairs.push(("can_push", .Bool(p.bool_of("can-push"))))
+        if has_expires { pairs.push(("expires_at", .Str(expires_at))) }
+        let .Some((t, pp, _)) = res2_proj(cfg, p.value("repo", ""), mut r) else { return }
+        let .Some(reply) = res2_post(t, "$pp/deploy_keys", pairs_json(pairs), "failed to add new deploy key.", mut r) else { return }
+        let _ = reply
+        r.write("New deploy key added.\n\n")
+        return
+    }
+    if sub == "delete" || sub == "rm" || sub == "remove" {
+        let specs = res2_dk_specs()
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab deploy-key delete <key-id> [flags]\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n")
+            return
+        }
+        if !res2_need_args_exact(p, 1, mut r) { return }
+        let raw_id = p.rest[0].clone()
+        let key_id = match parse_u64(raw_id.clone()) {
+            .Some(n) => n,
+            .None => {
+                r.fail("deploy key ID must be an integer: $raw_id")
+                return
+            },
+        }
+        let .Some((t, pp, _)) = res2_proj(cfg, p.value("repo", ""), mut r) else { return }
+        let path = "$pp/deploy_keys/$key_id"
+        let .Some(reply) = res2_delete(t, path, "deleting deploy key.", mut r) else { return }
+        let _ = reply
+        r.write("Deploy key deleted.\n\n")
+        return
+    }
+    r.fail("unknown command \"$sub\" for \"glab deploy-key\"")
+}
+
+pub fn run_deploy_key(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    res2_run_deploy_key(words, cfg, mut r)
+    r.clone()
+}
+
+// ---------- deploy-token ----------
+
+const RES2_DEPLOY_TOKEN_HELP: str = "Manage the deploy tokens of a project or a group.\n\nUSAGE\n  glab deploy-token <command> [flags]\n\nCOMMANDS\n  create <name> [--flags]      Create a deploy token.\n  delete <token-id> [--flags]  Delete a deploy token.\n  get <token-id> [--flags]     Get a deploy token.\n  list [--flags]               List deploy tokens.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+fn res2_dt_specs() -> Vec<FlagSpec> {
+    let s: Vec<FlagSpec> = []
+    s.push(val("output", 'F'))
+    s.push(val("jq", 0))
+    s.push(val("repo", 'R'))
+    s.push(val("group", 'g'))
+    s
+}
+
+fn res2_run_deploy_token(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 || words[0] == "--help" || words[0] == "-h" || words[0] == "help" {
+        r.write(RES2_DEPLOY_TOKEN_HELP)
+        return
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    if sub == "list" || sub == "ls" {
+        let specs = res2_dt_specs()
+        specs.push(sw("active", 'a'))
+        specs.push(sw("instance", 'i'))
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab deploy-token list [flags]\n\nFLAGS\n  -a --active      List only the tokens that are neither revoked nor expired.\n  -g --group       List the deploy tokens of a group instead of a project.\n  -h --help        Show help for this command.\n  -i --instance    List every deploy token on the instance instead of a project or group.\n  --jq             Filter JSON output with a jq expression.\n  -F --output      Format output as: text, json. (text)\n  -R --repo        Select another repository.\n")
+            return
+        }
+        let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+        if !res2_mutex(p, ["repo".clone(), "group".clone(), "instance".clone()], mut r) { return }
+        let repo_flag = p.value("repo", "")
+        let instance = p.bool_of("instance")
+        let group = if instance { "".clone() } else { res2_group_of(p) }
+        let t: Target = target_for(cfg, repo_flag.clone(), "")
+        let full = ""
+        let base = ""
+        if instance {
+            base = "/deploy_tokens"
+        } else if group != "" {
+            base = "${group_path(group)}/deploy_tokens"
+        } else {
+            let .Some((pt, pp, pfull)) = res2_proj(cfg, repo_flag, mut r) else { return }
+            t = pt
+            full = pfull
+            base = "$pp/deploy_tokens"
+        }
+        let _ = full
+        let .Some(reply) = res2_get(t, base, "failed to list deploy tokens", mut r) else { return }
+        let .Some(doc) = reply_json(reply) else { r.fail("failed to list deploy tokens: invalid JSON response"); return }
+        let items = res2_json_array(doc)
+        let active_only = p.bool_of("active")
+        let rows_json: Vec<J> = []
+        let rows: Vec<Vec<str>> = []
+        if out != "json" {
+            rows.push(res2_row(["ID".clone(), "Name".clone(), "Username".clone(), "Scopes".clone(), "Expires At".clone(), "Revoked".clone(), "Expired".clone()]))
+        }
+        for item in items {
+            let revoked = res2_j_bool(item, "revoked")
+            let expired = res2_j_bool(item, "expired")
+            if active_only && (revoked || expired) { continue }
+            if out == "json" {
+                rows_json.push(res2_deploy_token_obj(item, false))
+            } else {
+                rows.push(res2_row([
+                    res2_j_num_text(item, "id"),
+                    res2_j_text(item, "name"),
+                    res2_j_text(item, "username"),
+                    res2_deploy_scopes(item),
+                    res2_deploy_expiry(item),
+                    res2_bool_text(revoked),
+                    res2_bool_text(expired),
+                ]))
+            }
+        }
+        if out == "json" {
+            res2_emit_value(.Arr(rows_json), jq, mut r)
+            return
+        }
+        if rows.len() <= 1 {
+            r.writeln("No deploy tokens found.")
+            return
+        }
+        res2_print_render(rows, mut r)
+        return
+    }
+    if sub == "get" || sub == "view" {
+        let specs = res2_dt_specs()
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab deploy-token get <token-id> [flags]\n\nFLAGS\n  -g --group   Get a deploy token of a group instead of a project.\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  -F --output  Format output as: text, json. (text)\n  -R --repo    Select another repository.\n")
+            return
+        }
+        let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+        if !res2_need_args_exact(p, 1, mut r) { return }
+        if !res2_mutex(p, ["repo".clone(), "group".clone()], mut r) { return }
+        let .Some(id) = res2_parse_id_quoted(p.rest[0].clone(), "deploy token", mut r) else { return }
+        let repo_flag = p.value("repo", "")
+        let group = res2_group_of(p)
+        let t: Target = target_for(cfg, repo_flag.clone(), "")
+        let path = ""
+        if group != "" {
+            path = "${group_path(group)}/deploy_tokens/$id"
+        } else {
+            let .Some((pt, pp, _)) = res2_proj(cfg, repo_flag, mut r) else { return }
+            t = pt
+            path = "$pp/deploy_tokens/$id"
+        }
+        let .Some(reply) = res2_get(t, path, "failed to get deploy token", mut r) else { return }
+        let .Some(doc) = reply_json(reply) else { r.fail("failed to get deploy token: invalid JSON response"); return }
+        if out == "json" {
+            res2_emit_value(res2_deploy_token_obj(doc, false), jq, mut r)
+            return
+        }
+        let rows: Vec<Vec<str>> = []
+        rows.push(res2_row(["ID".clone(), res2_j_num_text(doc, "id")]))
+        rows.push(res2_row(["Name".clone(), res2_j_text(doc, "name")]))
+        rows.push(res2_row(["Username".clone(), res2_j_text(doc, "username")]))
+        rows.push(res2_row(["Scopes".clone(), res2_deploy_scopes(doc)]))
+        rows.push(res2_row(["Expires At".clone(), res2_deploy_expiry(doc)]))
+        rows.push(res2_row(["Revoked".clone(), res2_bool_text(res2_j_bool(doc, "revoked"))]))
+        rows.push(res2_row(["Expired".clone(), res2_bool_text(res2_j_bool(doc, "expired"))]))
+        res2_print_render(rows, mut r)
+        return
+    }
+    if sub == "create" || sub == "new" {
+        let specs = res2_dt_specs()
+        specs.push(val("scope", 'S'))
+        specs.push(val("username", 0))
+        specs.push(val("expires-at", 'E'))
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab deploy-token create <name> [flags]\n\nFLAGS\n  -E --expires-at  Expiry of the token, as YYYY-MM-DD (00:00 UTC) or an RFC 3339 timestamp.\n  -g --group       Create a deploy token for a group instead of a project.\n  -h --help        Show help for this command.\n  --jq             Filter JSON output with a jq expression.\n  -F --output      Format output as: text, json. (text)\n  -R --repo        Select another repository.\n  -S --scope       Scope to grant the token.\n  --username       Username for the token.\n")
+            return
+        }
+        let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+        if !res2_need_args_exact(p, 1, mut r) { return }
+        if !res2_mutex(p, ["repo".clone(), "group".clone()], mut r) { return }
+        if !p.has("scope") {
+            r.fail("required flag(s) \"scope\" not set")
+            return
+        }
+        let name = p.rest[0].clone()
+        let scopes = p.sliced("scope")
+        let scope_j: Vec<J> = []
+        for s in scopes { scope_j.push(.Str(s.clone())) }
+        let has_expires = p.has("expires-at")
+        let expires_at = ""
+        if has_expires {
+            let ev = p.value("expires-at", "")
+            match res2_parse_deploy_time(ev.clone()) {
+                .Some(v) => expires_at = v,
+                .None => {
+                    r.fail("invalid argument \"$ev\" for \"-E, --expires-at\" flag: parsing time \"$ev\" as \"2006-01-02\": cannot parse \"$ev\"")
+                    return
+                },
+            }
+        }
+        let pairs: Vec<(str, J)> = []
+        pairs.push(("name", .Str(name.clone())))
+        pairs.push(("scopes", .Arr(scope_j)))
+        if p.has("username") { pairs.push(("username", .Str(p.value("username", "")))) }
+        if has_expires { pairs.push(("expires_at", .Str(expires_at))) }
+        let repo_flag = p.value("repo", "")
+        let group = res2_group_of(p)
+        let t: Target = target_for(cfg, repo_flag.clone(), "")
+        let path = ""
+        let target = ""
+        if group != "" {
+            path = "${group_path(group)}/deploy_tokens"
+            target = "group $group"
+        } else {
+            let .Some((pt, pp, pfull)) = res2_proj(cfg, repo_flag, mut r) else { return }
+            t = pt
+            path = "$pp/deploy_tokens"
+            target = "project $pfull"
+        }
+        let .Some(reply) = res2_post(t, path, pairs_json(pairs), "failed to create deploy token", mut r) else { return }
+        if out == "json" {
+            res2_emit_raw(reply, jq, mut r)
+            return
+        }
+        let .Some(doc) = reply_json(reply) else { r.fail("failed to create deploy token: invalid JSON response"); return }
+        let rows: Vec<Vec<str>> = []
+        rows.push(res2_row(["ID".clone(), res2_j_num_text(doc, "id")]))
+        rows.push(res2_row(["Name".clone(), res2_j_text(doc, "name")]))
+        rows.push(res2_row(["Username".clone(), res2_j_text(doc, "username")]))
+        rows.push(res2_row(["Scopes".clone(), res2_deploy_scopes(doc)]))
+        rows.push(res2_row(["Expires At".clone(), res2_deploy_expiry(doc)]))
+        rows.push(res2_row(["Token".clone(), res2_j_text(doc, "token")]))
+        res2_print_render(rows, mut r)
+        r.errln("! Created a deploy token for $target. Store the token value now. It is not shown again.")
+        return
+    }
+    if sub == "delete" || sub == "del" || sub == "rm" || sub == "remove" {
+        let specs = res2_dt_specs()
+        specs.push(sw("yes", 'y'))
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab deploy-token delete <token-id> [flags]\n\nFLAGS\n  -g --group   Delete a deploy token of a group instead of a project.\n  -h --help    Show help for this command.\n  -R --repo    Select another repository.\n  -y --yes     Skip the confirmation prompt.\n")
+            return
+        }
+        if !res2_need_args_exact(p, 1, mut r) { return }
+        if !res2_mutex(p, ["repo".clone(), "group".clone()], mut r) { return }
+        let .Some(id) = res2_parse_id_quoted(p.rest[0].clone(), "deploy token", mut r) else { return }
+        if !p.bool_of("yes") {
+            r.fail("--yes required when not running interactively")
+            return
+        }
+        let repo_flag = p.value("repo", "")
+        let group = res2_group_of(p)
+        let t: Target = target_for(cfg, repo_flag.clone(), "")
+        let path = ""
+        let target = ""
+        if group != "" {
+            path = "${group_path(group)}/deploy_tokens/$id"
+            target = "group $group"
+        } else {
+            let .Some((pt, pp, pfull)) = res2_proj(cfg, repo_flag, mut r) else { return }
+            t = pt
+            path = "$pp/deploy_tokens/$id"
+            target = "project $pfull"
+        }
+        let .Some(reply) = res2_delete(t, path, "failed to delete deploy token", mut r) else { return }
+        let _ = reply
+        r.writeln("✓ Deleted deploy token $id of $target.")
+        return
+    }
+    r.fail("unknown command \"$sub\" for \"glab deploy-token\"")
+}
+
+pub fn run_deploy_token(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    res2_run_deploy_token(words, cfg, mut r)
+    r.clone()
+}
+
+// ---------- token ----------
+
+const RES2_TOKEN_HELP: str = "Manage personal, project, or group tokens.\n\nUSAGE\n  glab token [command] [flags]\n\nCOMMANDS\n  create <name> [--flags]                   Creates user, group, or project access tokens.\n  list [--flags]                            List user, group, or project access tokens.\n  revoke <token-name|token-id> [--flags]    Revoke user, group, or project access tokens.\n  rotate [<token-name|token-id>] [--flags]  Rotate user, group, or project access tokens.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+fn res2_token_specs() -> Vec<FlagSpec> {
+    let s: Vec<FlagSpec> = []
+    s.push(val("output", 'F'))
+    s.push(val("jq", 0))
+    s.push(val("repo", 'R'))
+    s.push(val("group", 'g'))
+    s.push(val("user", 'U'))
+    s
+}
+
+fn res2_user_id(t: Target, name: str, mut r: CmdResult) -> Option<str> needs { http.Client } {
+    if name == "@me" {
+        let .Some(reply) = res2_get(t, "/user", "failed to find user by name: $name", mut r) else { return .None }
+        let .Some(doc) = reply_json(reply) else { r.fail("failed to find user by name: $name"); return .None }
+        return .Some(res2_j_num_text(doc, "id"))
+    }
+    let q: Vec<(str, str)> = [("per_page", "30".clone()), ("username", name.clone())]
+    let path = res2_with_query("/users", q)
+    let .Some(reply) = res2_get(t, path, "failed to find user by name: $name", mut r) else { return .None }
+    let .Some(doc) = reply_json(reply) else { r.fail("failed to find user by name: $name"); return .None }
+    let items = res2_json_array(doc)
+    if items.len() != 1 {
+        r.fail("failed to find user by name: $name")
+        return .None
+    }
+    let item = items[0].clone()
+    .Some(res2_j_num_text(item, "id"))
+}
+
+fn res2_token_scopes_csv(v: J) -> str {
+    match j_get(v, "scopes") {
+        .Arr(xs) => {
+            let parts: Vec<str> = []
+            for x in xs {
+                match x {
+                    .Str(s) => parts.push(s.clone()),
+                    _ => (),
+                }
+            }
+            std.text.join(parts, ",")
+        },
+        _ => "",
+    }
+}
+
+fn res2_access_num_text(n: i64) -> str {
+    if n == 0 { return "-" }
+    if n == 5 { return "minimal" }
+    if n == 10 { return "guest" }
+    if n == 20 { return "reporter" }
+    if n == 30 { return "developer" }
+    if n == 40 { return "maintainer" }
+    if n == 50 { return "owner" }
+    if n == 60 { return "admin" }
+    "$n"
+}
+
+fn res2_access_level_text(v: J) -> str {
+    match j_get(v, "access_level") {
+        .Num(x) => res2_access_num_text(x.to_i64()),
+        .Int(n) => res2_access_num_text(n),
+        .Str(s) => {
+            let low = ascii_lower(s)
+            if low == "no" { "-" } else { low }
+        },
+        _ => "-",
+    }
+}
+
+fn res2_token_obj(v: J, user_mode: bool) -> J {
+    let desc = res2_j_text(v, "description")
+    let created = res2_j_text(v, "created_at")
+    let expires = res2_j_text(v, "expires_at")
+    let last_used = res2_j_text(v, "last_used_at")
+    let pairs: Vec<(str, J)> = []
+    pairs.push(("id", .Str(res2_j_num_text(v, "id"))))
+    pairs.push(("name", .Str(res2_j_text(v, "name"))))
+    pairs.push(("description", .Str(if desc == "" { "-".clone() } else { desc })))
+    pairs.push(("access_level", .Str(if user_mode { "-".clone() } else { res2_access_level_text(v) })))
+    pairs.push(("active", .Str(res2_bool_text(res2_j_bool(v, "active")))))
+    pairs.push(("revoked", .Str(res2_bool_text(res2_j_bool(v, "revoked")))))
+    pairs.push(("created_at", .Str(if created == "" { "-".clone() } else { res2_rfc3339(created) })))
+    pairs.push(("expires_at", .Str(res2_iso_date(expires))))
+    pairs.push(("last_used_at", .Str(if last_used == "" { "-".clone() } else { res2_rfc3339(last_used) })))
+    pairs.push(("scopes", .Str(res2_token_scopes_csv(v))))
+    res2_obj(pairs)
+}
+
+fn res2_token_print_text(entries: Vec<J>, mut r: CmdResult) {
+    let fields: Vec<str> = ["id".clone(), "name".clone(), "description".clone(), "access_level".clone(), "active".clone(), "revoked".clone(), "created_at".clone(), "expires_at".clone(), "last_used_at".clone(), "scopes".clone()]
+    let headers: Vec<str> = ["ID".clone(), "NAME".clone(), "DESCRIPTION".clone(), "ACCESS_LEVEL".clone(), "ACTIVE".clone(), "REVOKED".clone(), "CREATED_AT".clone(), "EXPIRES_AT".clone(), "LAST_USED_AT".clone(), "SCOPES".clone()]
+    let widths: Vec<u64> = [3, 5, 12, 12, 7, 8, 10, 10, 11, 7]
+    for tok in entries {
+        for i in 0..fields.len() {
+            let s = res2_j_text(tok.clone(), fields[i].clone())
+            if s.len() > widths[i] { widths[i] = s.len() }
+        }
+    }
+    let rows: Vec<Vec<str>> = []
+    let hline = std.bytes.Bytes.new()
+    for i in 0..headers.len() {
+        if i > 0 { hline.push_byte(' ') }
+        hline.push_str(res2_pad_right(headers[i].clone(), widths[i]))
+    }
+    let hcells: Vec<str> = [hline.to_str() ?? ""]
+    rows.push(hcells)
+    for tok in entries {
+        let line = std.bytes.Bytes.new()
+        for i in 0..fields.len() {
+            if i > 0 { line.push_byte(' ') }
+            let v = res2_j_text(tok.clone(), fields[i].clone())
+            line.push_str(res2_pad_right(v, widths[i]))
+        }
+        let cells: Vec<str> = [line.to_str() ?? ""]
+        rows.push(cells)
+    }
+    r.write(res2_table_ln(rows))
+}
+
+fn res2_active_list(items: Vec<J>, name: str) -> bool {
+    for it in items {
+        if res2_j_bool(it, "active") && res2_j_text(it, "name") == name { return true }
+    }
+    false
+}
+
+fn res2_access_body_pair(raw: str) -> Option<(str, J)> {
+    let low = ascii_lower(raw.clone())
+    if low == "no" { return .Some(("access_level", .Int(0))) }
+    if low == "minimal" { return .Some(("access_level", .Int(5))) }
+    if low == "guest" { return .Some(("access_level", .Int(10))) }
+    if low == "reporter" { return .Some(("access_level", .Int(20))) }
+    if low == "developer" { return .Some(("access_level", .Int(30))) }
+    if low == "maintainer" { return .Some(("access_level", .Int(40))) }
+    if low == "owner" { return .Some(("access_level", .Int(50))) }
+    if low == "admin" { return .Some(("access_level", .Int(60))) }
+    .None
+}
+
+fn res2_duration_ok(s: str) -> bool {
+    let t = s.trim().clone()
+    if t.len() < 2 { return false }
+    let unit = t.byte(t.len() - 1)
+    let num = t[0..t.len() - 1].clone()
+    let n = match parse_u64(num) {
+        .Some(x) => x,
+        .None => return false,
+    }
+    if n == 0 { return false }
+    if unit == 'd' { return n <= 365 }
+    if unit == 'w' { return n <= 52 }
+    if unit == 'h' { return n <= 8760 }
+    false
+}
+
+fn res2_expiry_date_ok(s: str) -> bool {
+    res2_valid_date_part(s.trim().clone())
+}
+
+fn res2_find_active_matches(items: Vec<J>, name: str, id_num: i64, by_id: bool) -> Vec<J> {
+    let out: Vec<J> = []
+    for it in items {
+        if !res2_j_bool(it, "active") { continue }
+        let matched = if by_id {
+            let sid = res2_j_num_text(it.clone(), "id")
+            match parse_i64(sid) {
+                .Some(n) => n == id_num,
+                .None => false,
+            }
+        } else {
+            res2_j_text(it.clone(), "name") == name
+        }
+        if matched { out.push(it.clone()) }
+    }
+    out
+}
+
+fn res2_pat_obj(v: J, revoked: bool, with_access: bool) -> J {
+    let pairs: Vec<(str, J)> = []
+    pairs.push(("id", res2_j_or(v, "id", .Int(0))))
+    pairs.push(("name", res2_j_or(v, "name", .Str(""))))
+    pairs.push(("revoked", .Bool(revoked)))
+    pairs.push(("created_at", res2_j_or(v, "created_at", .Null)))
+    pairs.push(("description", res2_j_or(v, "description", .Str(""))))
+    pairs.push(("scopes", res2_j_or(v, "scopes", .Arr([]))))
+    pairs.push(("user_id", res2_j_or(v, "user_id", .Int(0))))
+    match j_get(v.clone(), "last_used_at") {
+        .Null => (),
+        x => pairs.push(("last_used_at", x)),
+    }
+    pairs.push(("last_used_ips", res2_j_or(v.clone(), "last_used_ips", .Arr([]))))
+    pairs.push(("active", res2_j_or(v.clone(), "active", .Bool(false))))
+    pairs.push(("expires_at", res2_j_or(v.clone(), "expires_at", .Null)))
+    match j_get(v.clone(), "granular_scopes") {
+        .Null => (),
+        x => pairs.push(("granular_scopes", x)),
+    }
+    match j_get(v.clone(), "token") {
+        .Str(s) => if s.len() > 0 { pairs.push(("token", .Str(s))) },
+        _ => (),
+    }
+    if with_access {
+        pairs.push(("access_level", res2_j_or(v, "access_level", .Int(0))))
+    }
+    res2_obj(pairs)
+}
+
+fn res2_var_key_ok(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let d: [u8] = s
+    let i: u64 = 0
+    for c in d {
+        let alpha = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+        let digit = c >= '0' && c <= '9'
+        if i == 0 && !alpha { return false }
+        if i > 0 && !alpha && !digit { return false }
+        i += 1
+    }
+    true
+}
+
+fn res2_run_token(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 || words[0] == "--help" || words[0] == "-h" || words[0] == "help" {
+        r.write(RES2_TOKEN_HELP)
+        return
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    if sub == "list" || sub == "ls" {
+        let specs = res2_token_specs()
+        specs.push(sw("active", 'a'))
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab token list [flags]\n\nFLAGS\n  -a --active  List only the active tokens.\n  -g --group   List group access tokens.\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  -F --output  Format output as: text, json. (text)\n  -R --repo    Select another repository.\n  -U --user    List personal access tokens. Use @me for the current user.\n")
+            return
+        }
+        let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+        if !res2_mutex(p, ["group".clone(), "user".clone()], mut r) { return }
+        let user = p.value("user", "")
+        let group = if user == "" { res2_group_of(p) } else { "".clone() }
+        let repo_flag = p.value("repo", "")
+        let t: Target = target_for(cfg, repo_flag.clone(), "")
+        let raw_items: Vec<J> = []
+        let user_mode = user != ""
+        if user != "" {
+            let .Some(uid) = res2_user_id(t, user, mut r) else { return }
+            let q: Vec<(str, str)> = [("user_id", uid)]
+            let path = res2_with_query("/personal_access_tokens", q)
+            let .Some(reply) = res2_get(t, path, "", mut r) else { return }
+            let .Some(doc) = reply_json(reply) else { r.fail("invalid JSON response"); return }
+            raw_items = res2_json_array(doc)
+        } else if group != "" {
+            let path = "${group_path(group)}/access_tokens"
+            let .Some(reply) = res2_get(t, path, "", mut r) else { return }
+            let .Some(doc) = reply_json(reply) else { r.fail("invalid JSON response"); return }
+            raw_items = res2_json_array(doc)
+        } else {
+            let .Some((pt, pp, _)) = res2_proj(cfg, repo_flag, mut r) else { return }
+            let path = "$pp/access_tokens"
+            let .Some(reply) = res2_get(pt, path, "", mut r) else { return }
+            let .Some(doc) = reply_json(reply) else { r.fail("invalid JSON response"); return }
+            raw_items = res2_json_array(doc)
+        }
+        let entries: Vec<J> = []
+        for it in raw_items {
+            if p.bool_of("active") && !res2_j_bool(it, "active") { continue }
+            entries.push(res2_token_obj(it, user_mode))
+        }
+        if out == "json" {
+            res2_emit_value(.Arr(entries), jq, mut r)
+            return
+        }
+        res2_token_print_text(entries, mut r)
+        return
+    }
+    if sub == "create" || sub == "new" {
+        let specs = res2_token_specs()
+        specs.push(val("description", 0))
+        specs.push(val("duration", 'D'))
+        specs.push(val("expires-at", 'E'))
+        specs.push(val("scope", 'S'))
+        specs.push(val("access-level", 'A'))
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab token create <name> [flags]\n\nFLAGS\n  -A --access-level  Access level of the token.\n  --description      Sets the token's description.\n  -D --duration      Sets the token lifetime in days, weeks or hours.\n  -E --expires-at    Sets the token's expiration date (YYYY-MM-DD).\n  -g --group         Create a group access token.\n  -h --help          Show help for this command.\n  --jq               Filter JSON output with a jq expression.\n  -F --output        Format output as: text, json. (text)\n  -R --repo          Select another repository.\n  -S --scope         Scopes for the token.\n  -U --user          Create a personal access token. Use @me for the current user.\n")
+            return
+        }
+        let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+        if !res2_mutex(p, ["user".clone(), "group".clone()], mut r) { return }
+        if !res2_mutex(p, ["expires-at".clone(), "duration".clone()], mut r) { return }
+        if !res2_need_args_exact(p, 1, mut r) { return }
+        let name = p.rest[0].clone()
+        let user = p.value("user", "")
+        let group = if user == "" { res2_group_of(p) } else { "".clone() }
+        let access_num: i64 = 0
+        let has_access = p.has("access-level")
+        if has_access {
+            let araw = p.value("access-level", "")
+            match res2_access_body_pair(araw.clone()) {
+                .Some((_, jv)) => {
+                    let n = j_int(res2_obj([("x", jv)]), "x")
+                    access_num = n
+                },
+                .None => {
+                    r.fail("invalid argument \"$araw\" for \"-A, --access-level\" flag: invalid access level: $araw")
+                    return
+                },
+            }
+        }
+        if user == "" && !has_access {
+            r.fail("the required flag '--access-level' is not set")
+            return
+        }
+        if p.has("duration") {
+            let dv = p.value("duration", "")
+            if !res2_duration_ok(dv.clone()) {
+                r.fail("invalid argument \"$dv\" for \"-D, --duration\" flag: invalid duration")
+                return
+            }
+        }
+        let has_expiry = p.has("expires-at")
+        let expiry = ""
+        if has_expiry {
+            let ev = p.value("expires-at", "")
+            if !res2_expiry_date_ok(ev.clone()) {
+                r.fail("invalid argument \"$ev\" for \"-E, --expires-at\" flag: parsing time \"$ev\" as \"2006-01-02\": cannot parse \"$ev\"")
+                return
+            }
+            expiry = ev.trim().clone()
+        }
+        let scopes = p.sliced("scope")
+        let scope_list: Vec<str> = []
+        if p.has("scope") {
+            for s in scopes { scope_list.push(s.clone()) }
+        } else {
+            scope_list.push("read_repository".clone())
+        }
+        let scope_j: Vec<J> = []
+        for s in scope_list { scope_j.push(.Str(s.clone())) }
+        let description = p.value("description", "")
+        let repo_flag = p.value("repo", "")
+        let t: Target = target_for(cfg, repo_flag.clone(), "")
+        if user != "" {
+            let .Some(uid) = res2_user_id(t, user.clone(), mut r) else { return }
+            let q: Vec<(str, str)> = [("per_page", "100".clone()), ("user_id", uid.clone())]
+            let lpath = res2_with_query("/personal_access_tokens", q)
+            let .Some(lreply) = res2_get(t, lpath, "", mut r) else { return }
+            let .Some(ldoc) = reply_json(lreply) else { r.fail("invalid JSON response"); return }
+            if res2_active_list(res2_json_array(ldoc), name.clone()) {
+                r.fail("a personal access token with the name $name already exists")
+                return
+            }
+            let pairs: Vec<(str, J)> = []
+            pairs.push(("name", .Str(name.clone())))
+            if user != "@me" { pairs.push(("description", .Str(description.clone()))) }
+            if has_expiry { pairs.push(("expires_at", .Str(expiry.clone()))) }
+            pairs.push(("scopes", .Arr(scope_j)))
+            let path = if user == "@me" { "/user/personal_access_tokens".clone() } else { "/users/$uid/personal_access_tokens" }
+            let .Some(reply) = res2_post(t, path, pairs_json(pairs), "", mut r) else { return }
+            if out == "json" {
+                res2_emit_raw(reply, jq, mut r)
+                return
+            }
+            let .Some(jd) = reply_json(reply) else { r.fail("invalid JSON response"); return }
+            r.writeln(res2_j_text(jd, "token"))
+            return
+        }
+        if group != "" {
+            let lpath = "${group_path(group)}/access_tokens?per_page=100"
+            let .Some(lreply) = res2_get(t, lpath, "", mut r) else { return }
+            let .Some(ldoc) = reply_json(lreply) else { r.fail("invalid JSON response"); return }
+            if res2_active_list(res2_json_array(ldoc), name.clone()) {
+                r.fail("a group access token with the name $name already exists")
+                return
+            }
+            let pairs: Vec<(str, J)> = []
+            pairs.push(("name", .Str(name.clone())))
+            pairs.push(("description", .Str(description.clone())))
+            pairs.push(("scopes", .Arr(scope_j)))
+            pairs.push(("access_level", .Int(access_num)))
+            if has_expiry { pairs.push(("expires_at", .Str(expiry.clone()))) }
+            let path = "${group_path(group)}/access_tokens"
+            let .Some(reply) = res2_post(t, path, pairs_json(pairs), "", mut r) else { return }
+            if out == "json" {
+                res2_emit_raw(reply, jq, mut r)
+                return
+            }
+            let .Some(jd) = reply_json(reply) else { r.fail("invalid JSON response"); return }
+            r.writeln(res2_j_text(jd, "token"))
+            return
+        }
+        let .Some((pt, pp, _)) = res2_proj(cfg, repo_flag, mut r) else { return }
+        let lpath = "$pp/access_tokens?per_page=100"
+        let .Some(lreply) = res2_get(pt, lpath, "", mut r) else { return }
+        let .Some(ldoc) = reply_json(lreply) else { r.fail("invalid JSON response"); return }
+        if res2_active_list(res2_json_array(ldoc), name.clone()) {
+            r.fail("a project access token with name $name already exists")
+            return
+        }
+        let pairs: Vec<(str, J)> = []
+        pairs.push(("name", .Str(name.clone())))
+        pairs.push(("description", .Str(description.clone())))
+        pairs.push(("scopes", .Arr(scope_j)))
+        pairs.push(("access_level", .Int(access_num)))
+        if has_expiry { pairs.push(("expires_at", .Str(expiry.clone()))) }
+        let path = "$pp/access_tokens"
+        let .Some(reply) = res2_post(pt, path, pairs_json(pairs), "", mut r) else { return }
+        if out == "json" {
+            res2_emit_raw(reply, jq, mut r)
+            return
+        }
+        let .Some(jd) = reply_json(reply) else { r.fail("invalid JSON response"); return }
+        r.writeln(res2_j_text(jd, "token"))
+        return
+    }
+    if sub == "revoke" || sub == "rm" {
+        let specs = res2_token_specs()
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab token revoke <token-name|token-id> [flags]\n\nFLAGS\n  -g --group   Revoke group access token.\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  -F --output  Format output as: text, json. (text)\n  -R --repo    Select another repository.\n  -U --user    Revoke personal access token. Use @me for the current user.\n")
+            return
+        }
+        let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+        if !res2_mutex(p, ["group".clone(), "user".clone()], mut r) { return }
+        if !res2_need_args_exact(p, 1, mut r) { return }
+        let raw_arg = p.rest[0].clone()
+        let parsed_id = parse_i64(raw_arg.clone())
+        let by_id = parsed_id is .Some(_)
+        let id_num = parsed_id ?? 0
+        let name = if by_id { "".clone() } else { raw_arg.clone() }
+        let user = p.value("user", "")
+        let group = if user == "" { res2_group_of(p) } else { "".clone() }
+        let repo_flag = p.value("repo", "")
+        let t: Target = target_for(cfg, repo_flag.clone(), "")
+        let tokens: Vec<J> = []
+        if user != "" {
+            let .Some(uid) = res2_user_id(t, user.clone(), mut r) else { return }
+            let q: Vec<(str, str)> = [("per_page", "100".clone()), ("user_id", uid)]
+            let lpath = res2_with_query("/personal_access_tokens", q)
+            let .Some(lreply) = res2_get(t, lpath, "", mut r) else { return }
+            let .Some(ldoc) = reply_json(lreply) else { r.fail("invalid JSON response"); return }
+            tokens = res2_find_active_matches(res2_json_array(ldoc), name.clone(), id_num, by_id)
+        } else if group != "" {
+            let lpath = "${group_path(group)}/access_tokens?per_page=100"
+            let .Some(lreply) = res2_get(t, lpath, "", mut r) else { return }
+            let .Some(ldoc) = reply_json(lreply) else { r.fail("invalid JSON response"); return }
+            tokens = res2_find_active_matches(res2_json_array(ldoc), name.clone(), id_num, by_id)
+        } else {
+            let .Some((pt, pp, _)) = res2_proj(cfg, repo_flag, mut r) else { return }
+            let lpath = "$pp/access_tokens?per_page=100"
+            let .Some(lreply) = res2_get(pt, lpath, "", mut r) else { return }
+            let .Some(ldoc) = reply_json(lreply) else { r.fail("invalid JSON response"); return }
+            tokens = res2_find_active_matches(res2_json_array(ldoc), name.clone(), id_num, by_id)
+        }
+        if tokens.len() == 0 {
+            r.fail("no token found with the name \"$name\"")
+            return
+        }
+        if tokens.len() > 1 {
+            r.fail("multiple tokens found with the name \"$name\"; use the ID instead")
+            return
+        }
+        let tok = tokens[0].clone()
+        let tid = res2_j_num_text(tok.clone(), "id")
+        let tname = res2_j_text(tok.clone(), "name")
+        if user != "" {
+            let path = "/personal_access_tokens/$tid"
+            let .Some(reply) = res2_delete(t, path, "", mut r) else { return }
+            let _ = reply
+            if out == "json" {
+                res2_emit_value(res2_pat_obj(tok, true, false), jq, mut r)
+                return
+            }
+            r.writeln("revoked $user $tname $tid")
+            return
+        }
+        if group != "" {
+            let path = "${group_path(group)}/access_tokens/$tid"
+            let .Some(reply) = res2_delete(t, path, "", mut r) else { return }
+            let _ = reply
+            if out == "json" {
+                res2_emit_value(res2_pat_obj(tok, true, true), jq, mut r)
+                return
+            }
+            r.writeln("revoked $tname $tid")
+            return
+        }
+        let .Some((pt, pp, _)) = res2_proj(cfg, repo_flag, mut r) else { return }
+        let path = "$pp/access_tokens/$tid"
+        let .Some(reply) = res2_delete(pt, path, "", mut r) else { return }
+        let _ = reply
+        if out == "json" {
+            res2_emit_value(res2_pat_obj(tok, true, true), jq, mut r)
+            return
+        }
+        r.writeln("revoked $tname $tid")
+        return
+    }
+    if sub == "rotate" || sub == "rot" {
+        let specs = res2_token_specs()
+        specs.push(sw("self", 0))
+        specs.push(val("duration", 'D'))
+        specs.push(val("expires-at", 'E'))
+        specs.push(val("update-variable", 0))
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab token rotate [<token-name|token-id>] [flags]\n\nFLAGS\n  -D --duration         Sets the token lifetime in days, weeks or hours.\n  -E --expires-at       Sets the token's expiration date (YYYY-MM-DD).\n  -g --group            Rotate group access token.\n  -h --help             Show help for this command.\n  --jq                  Filter JSON output with a jq expression.\n  -F --output           Format output as: text, json. (text)\n  -R --repo             Select another repository.\n  --self                Rotate the access token currently used for authentication.\n  --update-variable     Write the new token value into this CI/CD variable.\n  -U --user             Rotate personal access token. Use @me for the current user.\n")
+            return
+        }
+        let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+        if !res2_mutex(p, ["duration".clone(), "expires-at".clone()], mut r) { return }
+        if !res2_mutex(p, ["self".clone(), "user".clone()], mut r) { return }
+        if !res2_mutex(p, ["self".clone(), "group".clone()], mut r) { return }
+        if !res2_mutex(p, ["update-variable".clone(), "user".clone()], mut r) { return }
+        if !res2_mutex(p, ["update-variable".clone(), "self".clone()], mut r) { return }
+        if !res2_need_args_max(p, 1, mut r) { return }
+        let self_rot = p.bool_of("self")
+        let user = p.value("user", "")
+        let group = if user == "" { res2_group_of(p) } else { res2_group_of(p) }
+        if user != "" && group != "" {
+            r.fail("'--group' and '--user' are mutually exclusive")
+            return
+        }
+        if self_rot && p.rest.len() > 0 {
+            r.fail("'--self' does not accept a positional argument")
+            return
+        }
+        if !self_rot && p.rest.len() == 0 {
+            r.fail("requires either '--self' or a token name/ID argument")
+            return
+        }
+        if p.has("update-variable") {
+            let uv = p.value("update-variable", "")
+            if !res2_var_key_ok(uv.clone()) {
+                r.fail("invalid '--update-variable' key \"$uv\": must start with a letter or underscore and contain only letters, digits, and underscores")
+                return
+            }
+        }
+        if p.has("duration") {
+            let dv = p.value("duration", "")
+            if !res2_duration_ok(dv.clone()) {
+                r.fail("invalid argument \"$dv\" for \"-D, --duration\" flag: invalid duration")
+                return
+            }
+        }
+        let has_expiry = p.has("expires-at")
+        let expiry = ""
+        if has_expiry {
+            let ev = p.value("expires-at", "")
+            if !res2_expiry_date_ok(ev.clone()) {
+                r.fail("invalid argument \"$ev\" for \"-E, --expires-at\" flag: parsing time \"$ev\" as \"2006-01-02\": cannot parse \"$ev\"")
+                return
+            }
+            expiry = ev.trim().clone()
+        }
+        let repo_flag = p.value("repo", "")
+        let t: Target = target_for(cfg, repo_flag.clone(), "")
+        let pp = ""
+        let gp = ""
+        let full = ""
+        if !self_rot && user == "" && group == "" {
+            let .Some((pt, ppp, pfull)) = res2_proj(cfg, repo_flag.clone(), mut r) else { return }
+            t = pt
+            pp = ppp
+            full = pfull
+        }
+        if group != "" { gp = group_path(group) }
+        let uv_key = p.value("update-variable", "")
+        let uv_set = p.has("update-variable")
+        if uv_set {
+            let vpath = if group != "" { "${gp}/variables/${pct_encode(uv_key.clone())}" } else { "$pp/variables/${pct_encode(uv_key.clone())}" }
+            let vq: Vec<(str, str)> = [("filter[environment_scope]", "*".clone())]
+            let vquery = res2_with_query(vpath, vq)
+            let owner = if group != "" { "group $group" } else { "project $full" }
+            let .Some(vreply) = res2_get(t, vquery, "", mut r) else {
+                r.fail("could not read variable $uv_key for $owner; the token was not rotated")
+                return
+            }
+            let .Some(vdoc) = reply_json(vreply) else { r.fail("could not read variable $uv_key for $owner; the token was not rotated"); return }
+            let scope = res2_j_text(vdoc, "environment_scope")
+            if scope != "*" {
+                r.fail("variable $uv_key for $owner does not exist in environment scope \"*\"; the token was not rotated")
+                return
+            }
+        }
+        let tok: J = .Null
+        if self_rot {
+            let pairs: Vec<(str, J)> = []
+            if has_expiry { pairs.push(("expires_at", .Str(expiry.clone()))) }
+            let body = if has_expiry { pairs_json(pairs) } else { "{}".clone() }
+            let .Some(reply) = res2_post(t, "/personal_access_tokens/self/rotate", body, "", mut r) else { return }
+            if out == "json" {
+                res2_emit_raw(reply, jq, mut r)
+                return
+            }
+            let .Some(jd) = reply_json(reply) else { r.fail("invalid JSON response"); return }
+            tok = jd
+        } else if user != "" {
+            let raw_arg = p.rest[0].clone()
+            let parsed_id = parse_i64(raw_arg.clone())
+            let by_id = parsed_id is .Some(_)
+            let id_num = parsed_id ?? 0
+            let kind = if by_id { "ID".clone() } else { "name".clone() }
+            let shown = if by_id { "$id_num" } else { raw_arg.clone() }
+            let .Some(uid) = res2_user_id(t, user.clone(), mut r) else { return }
+            let q: Vec<(str, str)> = [("per_page", "100".clone()), ("user_id", uid)]
+            let lpath = res2_with_query("/personal_access_tokens", q)
+            let .Some(lreply) = res2_get(t, lpath, "", mut r) else { return }
+            let .Some(ldoc) = reply_json(lreply) else { r.fail("invalid JSON response"); return }
+            let matches = res2_find_active_matches(res2_json_array(ldoc), raw_arg.clone(), id_num, by_id)
+            if matches.len() == 0 {
+                r.fail("no active token found with the $kind '$shown'")
+                return
+            }
+            if matches.len() > 1 {
+                r.fail("multiple tokens found with the name '$shown', use the ID instead")
+                return
+            }
+            let sel = matches[0].clone()
+            let tid = res2_j_num_text(sel, "id")
+            let pairs: Vec<(str, J)> = []
+            if has_expiry { pairs.push(("expires_at", .Str(expiry.clone()))) }
+            let body = if has_expiry { pairs_json(pairs) } else { "{}".clone() }
+            let path = "/personal_access_tokens/$tid/rotate"
+            let .Some(reply) = res2_post(t, path, body, "", mut r) else { return }
+            if out == "json" {
+                res2_emit_raw(reply, jq, mut r)
+                return
+            }
+            let .Some(jd) = reply_json(reply) else { r.fail("invalid JSON response"); return }
+            tok = jd
+        } else if group != "" {
+            let raw_arg = p.rest[0].clone()
+            let parsed_id = parse_i64(raw_arg.clone())
+            let by_id = parsed_id is .Some(_)
+            let id_num = parsed_id ?? 0
+            let kind = if by_id { "ID".clone() } else { "name".clone() }
+            let shown = if by_id { "$id_num" } else { raw_arg.clone() }
+            let lpath = "${gp}/access_tokens?per_page=100"
+            let .Some(lreply) = res2_get(t, lpath, "", mut r) else { return }
+            let .Some(ldoc) = reply_json(lreply) else { r.fail("invalid JSON response"); return }
+            let matches = res2_find_active_matches(res2_json_array(ldoc), raw_arg.clone(), id_num, by_id)
+            if matches.len() == 0 {
+                r.fail("no active token found with the $kind '$shown'")
+                return
+            }
+            if matches.len() > 1 {
+                r.fail("multiple tokens found with the name '$shown', use the ID instead")
+                return
+            }
+            let sel = matches[0].clone()
+            let tid = res2_j_num_text(sel, "id")
+            let pairs: Vec<(str, J)> = []
+            if has_expiry { pairs.push(("expires_at", .Str(expiry.clone()))) }
+            let body = if has_expiry { pairs_json(pairs) } else { "{}".clone() }
+            let path = "${gp}/access_tokens/$tid/rotate"
+            let .Some(reply) = res2_post(t, path, body, "", mut r) else { return }
+            if out == "json" {
+                res2_emit_raw(reply, jq, mut r)
+                return
+            }
+            let .Some(jd) = reply_json(reply) else { r.fail("invalid JSON response"); return }
+            tok = jd
+        } else {
+            let raw_arg = p.rest[0].clone()
+            let parsed_id = parse_i64(raw_arg.clone())
+            let by_id = parsed_id is .Some(_)
+            let id_num = parsed_id ?? 0
+            let kind = if by_id { "ID".clone() } else { "name".clone() }
+            let shown = if by_id { "$id_num" } else { raw_arg.clone() }
+            let lpath = "$pp/access_tokens?per_page=100"
+            let .Some(lreply) = res2_get(t, lpath, "", mut r) else { return }
+            let .Some(ldoc) = reply_json(lreply) else { r.fail("invalid JSON response"); return }
+            let matches = res2_find_active_matches(res2_json_array(ldoc), raw_arg.clone(), id_num, by_id)
+            if matches.len() == 0 {
+                r.fail("no active token found with the $kind '$shown'")
+                return
+            }
+            if matches.len() > 1 {
+                r.fail("multiple tokens found with the name '$shown', use the ID instead")
+                return
+            }
+            let sel = matches[0].clone()
+            let tid = res2_j_num_text(sel, "id")
+            let pairs: Vec<(str, J)> = []
+            if has_expiry { pairs.push(("expires_at", .Str(expiry.clone()))) }
+            let body = if has_expiry { pairs_json(pairs) } else { "{}".clone() }
+            let path = "$pp/access_tokens/$tid/rotate"
+            let .Some(reply) = res2_post(t, path, body, "", mut r) else { return }
+            if out == "json" {
+                res2_emit_raw(reply, jq, mut r)
+                return
+            }
+            let .Some(jd) = reply_json(reply) else { r.fail("invalid JSON response"); return }
+            tok = jd
+        }
+        let new_token = res2_j_text(tok, "token")
+        r.writeln(new_token.clone())
+        if uv_set {
+            let owner = if group != "" { "group $group" } else { "project $full" }
+            let vpath = if group != "" { "${gp}/variables/${pct_encode(uv_key.clone())}" } else { "$pp/variables/${pct_encode(uv_key.clone())}" }
+            let wpairs: Vec<(str, J)> = [("value", .Str(new_token.clone())), ("filter", res2_obj([("environment_scope", .Str("*".clone()))]))]
+            let .Some(vreply) = res2_put(t, vpath, pairs_json(wpairs), "", mut r) else { return }
+            let _ = vreply
+            r.errln("✓ Updated variable $uv_key for $owner.")
+        }
+        return
+    }
+    r.fail("unknown command \"$sub\" for \"glab token\"")
+}
+
+pub fn run_token(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    res2_run_token(words, cfg, mut r)
+    r.clone()
+}
+
+// ---------- runner ----------
+
+const RES2_RUNNER_HELP: str = "Manages GitLab CI/CD runners for projects, groups, or the entire instance.\n\nUSAGE\n  glab runner <command> [flags]\n\nCOMMANDS\n  assign <runner-id> [--flags]    Assign a runner to a project.\n  create [--flags]                Create a CI/CD runner.\n  delete <runner-id> [--flags]    Delete a runner.\n  jobs <runner-id> [--flags]      List jobs processed by a runner.\n  list [--flags]                  List runners.\n  managers <runner-id> [--flags]  List runner managers.\n  unassign <runner-id> [--flags]  Unassign a runner from a project.\n  update <runner-id> [--flags]    Update a runner.\n\nFLAGS\n  -h --help   Show help for this command.\n"
+
+fn res2_runner_specs() -> Vec<FlagSpec> {
+    let s: Vec<FlagSpec> = []
+    s.push(val("output", 'F'))
+    s.push(val("jq", 0))
+    s.push(val("repo", 'R'))
+    s
+}
+
+fn res2_runner_row(doc: J) -> Vec<str> {
+    let row: Vec<str> = []
+    row.push(res2_j_num_text(doc.clone(), "id"))
+    row.push(res2_j_text(doc.clone(), "description"))
+    row.push(res2_j_text(doc.clone(), "status"))
+    row.push(res2_bool_text(res2_j_bool(doc, "paused")))
+    row
+}
+
+fn res2_job_project_path(doc: J) -> str {
+    let proj = j_get(doc, "project")
+    if proj is .Null { return "".clone() }
+    res2_j_text(proj, "path_with_namespace")
+}
+
+fn res2_runner_assign_project(cfg: Config, repo_flag: str, mut r: CmdResult) -> Option<(Target, str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let found = resolve_repo(cfg, repo_flag)
+    let .Some(repo) = found else {
+        r.fail("-R is required to specify the project (e.g. owner/repo or full URL)")
+        return .None
+    }
+    let t = target_for(cfg, repo_flag, "")
+    let full = repo.full.clone()
+    let pp = project_path(repo)
+    .Some((t, pp, full))
+}
+
+fn res2_run_runner(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 || words[0] == "--help" || words[0] == "-h" || words[0] == "help" {
+        r.write(RES2_RUNNER_HELP)
+        return
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    if sub == "list" || sub == "ls" {
+        let specs = res2_runner_specs()
+        specs.push(val("group", 'g'))
+        specs.push(sw("instance", 'i'))
+        specs.push(val("page", 'p'))
+        specs.push(val("per-page", 'P'))
+        specs.push(val("status", 0))
+        specs.push(val("type", 0))
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab runner list [flags]\n\nFLAGS\n  -g --group       List runners for a group.\n  -h --help        Show help for this command.\n  -i --instance    List all runners available to the user (instance scope).\n  --jq             Filter JSON output with a jq expression.\n  -F --output      Format output as: text, json. (text)\n  -p --page        Page number. (1)\n  -P --per-page    Number of items to list per page. (30)\n  -R --repo        Select another repository.\n  --status         Filter runners by status.\n  --type           Filter runners by type.\n")
+            return
+        }
+        let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+        if !res2_mutex(p, ["instance".clone(), "group".clone(), "repo".clone()], mut r) { return }
+        if p.rest.len() != 0 {
+            r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+            return
+        }
+        let repo_flag = p.value("repo", "")
+        let instance = p.bool_of("instance")
+        let group = if instance { "".clone() } else { res2_group_of(p) }
+        let page = p.u64_of("page", 1)
+        let per_page = p.u64_of("per-page", 30)
+        let q: Vec<(str, str)> = [("page", "$page"), ("per_page", "$per_page")]
+        if p.has("status") { q.push(("status", ascii_lower(p.value("status", "")))) }
+        if p.has("type") { q.push(("type", p.value("type", ""))) }
+        let t: Target = target_for(cfg, repo_flag.clone(), "")
+        let path = ""
+        let label = ""
+        if instance {
+            path = res2_with_query("/runners", q)
+            label = "instance".clone()
+        } else if group != "" {
+            path = res2_with_query("${group_path(group)}/runners", q)
+            label = group.clone()
+        } else {
+            let .Some((pt, pp, full)) = res2_proj(cfg, repo_flag, mut r) else { return }
+            t = pt
+            path = res2_with_query("$pp/runners", q)
+            label = full
+        }
+        let .Some(reply) = res2_get(t, path, "failed to list runners", mut r) else { return }
+        if out == "json" {
+            res2_emit_raw(reply, jq, mut r)
+            return
+        }
+        let .Some(doc) = reply_json(reply) else { r.fail("failed to list runners: invalid JSON response"); return }
+        let items = res2_json_array(doc)
+        let total = res2_total_header(reply)
+        let title = res2_list_title("runner", label, page, items.len(), total)
+        let rows: Vec<Vec<str>> = []
+        rows.push(res2_row(["ID".clone(), "Description".clone(), "Status".clone(), "Paused".clone()]))
+        for item in items { rows.push(res2_runner_row(item)) }
+        r.write(title)
+        r.write("\n")
+        r.write(res2_table_ln(rows))
+        r.write("\n")
+        return
+    }
+    if sub == "jobs" {
+        let specs = res2_runner_specs()
+        specs.push(val("status", 0))
+        specs.push(val("order-by", 0))
+        specs.push(val("sort", 0))
+        specs.push(val("page", 'p'))
+        specs.push(val("per-page", 'P'))
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab runner jobs <runner-id> [flags]\n\nFLAGS\n  -h --help       Show help for this command.\n  --jq            Filter JSON output with a jq expression.\n  --order-by      Order jobs by: id. (id)\n  -F --output     Format output as: text, json. (text)\n  -p --page       Page number. (1)\n  -P --per-page   Number of items to list per page. (30)\n  -R --repo       Select another repository.\n  --sort          Sort order: asc or desc. (desc)\n  --status        Filter jobs by status: running, success, failed, canceled.\n")
+            return
+        }
+        let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+        if !res2_need_args_exact(p, 1, mut r) { return }
+        let .Some(rid) = res2_parse_id_quoted(p.rest[0].clone(), "runner", mut r) else { return }
+        let page = p.u64_of("page", 1)
+        let per_page = p.u64_of("per-page", 30)
+        let q: Vec<(str, str)> = [("order_by", p.value("order-by", "id")), ("page", "$page"), ("per_page", "$per_page"), ("sort", ascii_lower(p.value("sort", "desc")))]
+        if p.has("status") { q.push(("status", ascii_lower(p.value("status", "")))) }
+        let t = target_for(cfg, p.value("repo", ""), "")
+        let path = res2_with_query("/runners/$rid/jobs", q)
+        let .Some(reply) = res2_get(t, path, "failed to list runner jobs", mut r) else { return }
+        if out == "json" {
+            res2_emit_raw(reply, jq, mut r)
+            return
+        }
+        let .Some(doc) = reply_json(reply) else { r.fail("failed to list runner jobs: invalid JSON response"); return }
+        let items = res2_json_array(doc)
+        let total = res2_total_header(reply)
+        let title = res2_list_title("job", "", page, items.len(), total)
+        let rows: Vec<Vec<str>> = []
+        rows.push(res2_row(["ID".clone(), "Status".clone(), "Stage".clone(), "Name".clone(), "Ref".clone(), "Project".clone()]))
+        for item in items {
+            rows.push(res2_row([
+                res2_j_num_text(item.clone(), "id"),
+                res2_j_text(item.clone(), "status"),
+                res2_j_text(item.clone(), "stage"),
+                res2_j_text(item.clone(), "name"),
+                res2_j_text(item.clone(), "ref"),
+                res2_job_project_path(item),
+            ]))
+        }
+        r.write(title)
+        r.write("\n")
+        r.write(res2_table_ln(rows))
+        r.write("\n")
+        return
+    }
+    if sub == "managers" {
+        let specs = res2_runner_specs()
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab runner managers <runner-id> [flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  -F --output  Format output as: text, json. (text)\n  -R --repo    Select another repository.\n")
+            return
+        }
+        let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+        if !res2_need_args_exact(p, 1, mut r) { return }
+        let .Some(rid) = res2_parse_id_quoted(p.rest[0].clone(), "runner", mut r) else { return }
+        let t = target_for(cfg, p.value("repo", ""), "")
+        let path = "/runners/$rid/managers"
+        let .Some(reply) = res2_get(t, path, "failed to list runner managers", mut r) else { return }
+        if out == "json" {
+            res2_emit_raw(reply, jq, mut r)
+            return
+        }
+        let .Some(doc) = reply_json(reply) else { r.fail("failed to list runner managers: invalid JSON response"); return }
+        let items = res2_json_array(doc)
+        let title = res2_list_title("manager", "", 1, items.len(), 0)
+        let rows: Vec<Vec<str>> = []
+        rows.push(res2_row(["ID".clone(), "System ID".clone(), "Version".clone(), "Platform".clone(), "Architecture".clone(), "IP Address".clone(), "Status".clone()]))
+        for item in items {
+            rows.push(res2_row([
+                res2_j_num_text(item.clone(), "id"),
+                res2_j_text(item.clone(), "system_id"),
+                res2_j_text(item.clone(), "version"),
+                res2_j_text(item.clone(), "platform"),
+                res2_j_text(item.clone(), "architecture"),
+                res2_j_text(item.clone(), "ip_address"),
+                res2_j_text(item.clone(), "status"),
+            ]))
+        }
+        r.write(title)
+        r.write("\n")
+        r.write(res2_table_ln(rows))
+        r.write("\n")
+        return
+    }
+    if sub == "update" {
+        let specs: Vec<FlagSpec> = []
+        specs.push(sw("pause", 0))
+        specs.push(sw("unpause", 0))
+        specs.push(val("repo", 'R'))
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab runner update <runner-id> [flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  --pause      Pause the runner.\n  --unpause    Resume a paused runner.\n")
+            return
+        }
+        if !res2_need_args_exact(p, 1, mut r) { return }
+        let .Some(rid) = res2_parse_id_quoted(p.rest[0].clone(), "runner", mut r) else { return }
+        let has_pause = p.has("pause")
+        let has_unpause = p.has("unpause")
+        if has_pause && has_unpause {
+            r.fail("if any flags in the group [pause unpause] are set none of the others can be; [pause unpause] were all set")
+            return
+        }
+        if !has_pause && !has_unpause {
+            r.fail("at least one of the flags in the group [pause unpause] is required")
+            return
+        }
+        let paused = p.bool_of("pause")
+        let pairs: Vec<(str, J)> = [("paused", .Bool(paused))]
+        let t = target_for(cfg, p.value("repo", ""), "")
+        let .Some(reply) = res2_put(t, "/runners/$rid", pairs_json(pairs), "failed to update runner", mut r) else { return }
+        let doc = reply_json(reply) ?? .Null
+        let shown = if doc is .Null { paused } else { res2_j_bool(doc, "paused") }
+        if shown {
+            r.writeln("Runner $rid has been paused and will not accept new jobs.")
+        } else {
+            r.writeln("Runner $rid has been unpaused and is now accepting jobs.")
+        }
+        return
+    }
+    if sub == "delete" || sub == "rm" {
+        let specs: Vec<FlagSpec> = []
+        specs.push(sw("force", 'f'))
+        specs.push(val("repo", 'R'))
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab runner delete <runner-id> [flags]\n\nFLAGS\n  -f --force   Skip confirmation prompt.\n  -h --help    Show help for this command.\n")
+            return
+        }
+        if !res2_need_args_exact(p, 1, mut r) { return }
+        let .Some(rid) = res2_parse_id_quoted(p.rest[0].clone(), "runner", mut r) else { return }
+        if !p.bool_of("force") {
+            r.fail("--force required when not running interactively")
+            return
+        }
+        let t = target_for(cfg, p.value("repo", ""), "")
+        let .Some(reply) = res2_delete(t, "/runners/$rid", "failed to delete runner", mut r) else { return }
+        let _ = reply
+        r.writeln("Deleted runner $rid")
+        return
+    }
+    if sub == "assign" {
+        let specs: Vec<FlagSpec> = [val("repo", 'R')]
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab runner assign <runner-id> [flags]\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n")
+            return
+        }
+        if !res2_need_args_exact(p, 1, mut r) { return }
+        let .Some(rid) = res2_parse_id_quoted(p.rest[0].clone(), "runner", mut r) else { return }
+        let .Some((t, pp, full)) = res2_runner_assign_project(cfg, p.value("repo", ""), mut r) else { return }
+        let pairs: Vec<(str, J)> = [("runner_id", .Int(rid.to_i64()))]
+        let .Some(reply) = res2_post(t, "$pp/runners", pairs_json(pairs), "failed to assign runner to project", mut r) else { return }
+        let doc = reply_json(reply) ?? .Null
+        let got = if doc is .Null { rid } else { parse_u64(res2_j_num_text(doc, "id")) ?? rid }
+        r.writeln("Runner $got has been assigned to project $full.")
+        return
+    }
+    if sub == "unassign" {
+        let specs: Vec<FlagSpec> = [val("repo", 'R')]
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab runner unassign <runner-id> [flags]\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n")
+            return
+        }
+        if !res2_need_args_exact(p, 1, mut r) { return }
+        let .Some(rid) = res2_parse_id_quoted(p.rest[0].clone(), "runner", mut r) else { return }
+        let .Some((t, pp, full)) = res2_runner_assign_project(cfg, p.value("repo", ""), mut r) else { return }
+        let .Some(reply) = res2_delete(t, "$pp/runners/$rid", "failed to unassign runner from project", mut r) else { return }
+        let _ = reply
+        r.writeln("Runner $rid has been unassigned from project $full.")
+        return
+    }
+    if sub == "create" || sub == "new" {
+        let specs = res2_runner_specs()
+        specs.push(val("group", 'g'))
+        specs.push(sw("instance", 'i'))
+        specs.push(val("description", 0))
+        specs.push(sw("pause", 0))
+        specs.push(sw("locked", 0))
+        specs.push(sw("run-untagged", 0))
+        specs.push(val("tag", 0))
+        specs.push(val("access-level", 0))
+        specs.push(val("maintenance-note", 0))
+        specs.push(val("maximum-timeout", 0))
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab runner create [flags]\n\nFLAGS\n  --access-level      Access level: not_protected or ref_protected.\n  --description       Description of the runner.\n  -g --group          Create a runner for the specified group.\n  -h --help           Show help for this command.\n  -i --instance       Create an instance runner.\n  --locked            Lock the runner to its assigned projects.\n  --maintenance-note  Maintenance note (up to 1024 characters).\n  --maximum-timeout   Maximum job duration in seconds for this runner.\n  --jq                Filter JSON output with a jq expression.\n  -F --output         Format output as: text, json. (text)\n  --pause             Pause the runner so it ignores new jobs.\n  -R --repo           Select another repository.\n  --run-untagged      Allow the runner to process jobs without tags.\n  --tag               Runner tags. Multiple tags can be comma-separated or repeated.\n")
+            return
+        }
+        let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+        if !res2_mutex(p, ["repo".clone(), "group".clone(), "instance".clone()], mut r) { return }
+        if p.rest.len() != 0 {
+            r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+            return
+        }
+        let repo_flag = p.value("repo", "")
+        let instance = p.bool_of("instance")
+        let group = p.value("group", "")
+        let t: Target = target_for(cfg, repo_flag.clone(), "")
+        let pairs: Vec<(str, J)> = []
+        if instance {
+            pairs.push(("runner_type", .Str("instance_type".clone())))
+        } else if group != "" {
+            let gpath = "/groups/${pct_encode(group.clone())}"
+            let .Some(greply) = res2_get(t, gpath, "failed to look up group \"$group\"", mut r) else { return }
+            let .Some(gdoc) = reply_json(greply) else { r.fail("failed to look up group \"$group\": invalid JSON response"); return }
+            let gid = res2_j_num_text(gdoc, "id")
+            pairs.push(("runner_type", .Str("group_type".clone())))
+            pairs.push(("group_id", .Int(parse_i64(gid) ?? 0)))
+        } else {
+            let .Some((pt, pp, full)) = res2_proj(cfg, repo_flag, mut r) else { return }
+            t = pt
+            let .Some(preply) = res2_get(t, pp, "failed to look up project \"$full\"", mut r) else { return }
+            let .Some(pdoc) = reply_json(preply) else { r.fail("failed to look up project \"$full\": invalid JSON response"); return }
+            let pid = res2_j_num_text(pdoc, "id")
+            pairs.push(("runner_type", .Str("project_type".clone())))
+            pairs.push(("project_id", .Int(parse_i64(pid) ?? 0)))
+        }
+        if p.has("description") { pairs.push(("description", .Str(p.value("description", "")))) }
+        if p.has("pause") { pairs.push(("paused", .Bool(p.bool_of("pause")))) }
+        if p.has("locked") { pairs.push(("locked", .Bool(p.bool_of("locked")))) }
+        if p.has("run-untagged") { pairs.push(("run_untagged", .Bool(p.bool_of("run-untagged")))) }
+        if p.has("tag") {
+            let ts = p.sliced("tag")
+            let tj: Vec<J> = []
+            for s in ts { tj.push(.Str(s.clone())) }
+            pairs.push(("tag_list", .Arr(tj)))
+        }
+        if p.has("access-level") {
+            let av = p.value("access-level", "")
+            if av != "not_protected" && av != "ref_protected" && av != "" {
+                r.fail("invalid argument \"$av\" for \"--access-level\" flag: must be one of [not_protected ref_protected]")
+                return
+            }
+            pairs.push(("access_level", .Str(av)))
+        }
+        if p.has("maintenance-note") { pairs.push(("maintenance_note", .Str(p.value("maintenance-note", "")))) }
+        if p.has("maximum-timeout") {
+            let tv = p.value("maximum-timeout", "")
+            let n = match parse_i64(tv.clone()) {
+                .Some(x) => x,
+                .None => {
+                    r.fail("invalid argument \"$tv\" for \"--maximum-timeout\" flag: strconv.ParseInt: parsing \"$tv\": invalid syntax")
+                    return
+                },
+            }
+            pairs.push(("maximum_timeout", .Int(n)))
+        }
+        let .Some(reply) = res2_post(t, "/user/runners", pairs_json(pairs), "failed to create runner", mut r) else { return }
+        if out == "json" {
+            res2_emit_raw(reply, jq, mut r)
+            return
+        }
+        let .Some(doc) = reply_json(reply) else { r.fail("failed to create runner: invalid JSON response"); return }
+        let rid = res2_j_num_text(doc.clone(), "id")
+        let token = res2_j_text(doc.clone(), "token")
+        let exp = res2_j_text(doc.clone(), "token_expires_at")
+        r.writeln("Created runner $rid")
+        if token != "" { r.writeln("Authentication token: $token") }
+        if exp != "" { r.writeln("Token expires at: ${res2_rfc3339(exp)}") }
+        if token != "" { r.errln("Warning: Save the runner authentication token securely. You cannot retrieve it again.") }
+        return
+    }
+    r.fail("unknown command \"$sub\" for \"glab runner\"")
+}
+
+pub fn run_runner(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    res2_run_runner(words, cfg, mut r)
+    r.clone()
+}
+
+// ---------- ssh-key ----------
+
+const RES2_SSH_KEY_HELP: str = "Add, list, get, and delete the SSH keys associated with your account.\n\nUSAGE\n  glab ssh-key <command> [flags]\n\nCOMMANDS\n  add [key-file] [--flags]     Add an SSH key to your GitLab account.\n  delete [<key-id>] [--flags]  Deletes a single SSH key specified by the ID.\n  get [<key-id>] [--flags]     Returns a single SSH key specified by the ID.\n  list [--flags]               Get a list of SSH keys for the currently authenticated user.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+fn res2_key_words(s: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    let text = s.trim().clone()
+    let nl = text.find("\n") ?? text.len()
+    let line = text[0..nl].trim().clone()
+    for part in line.split(" ") {
+        let t = part.trim().clone()
+        if t.len() > 0 { fields.push(t) }
+    }
+    fields
+}
+
+fn res2_blob_ok(s: str) -> bool {
+    if s.len() == 0 || s.len() % 4 != 0 { return false }
+    let d: [u8] = s
+    for c in d {
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '='
+        if !ok { return false }
+    }
+    true
+}
+
+fn res2_ssh_key_valid(s: str) -> bool {
+    let f = res2_key_words(s)
+    if f.len() < 2 { return false }
+    res2_blob_ok(f[1].clone())
+}
+
+fn res2_ssh_same_key(a: str, b: str) -> bool {
+    let fa = res2_key_words(a)
+    let fb = res2_key_words(b)
+    if fa.len() < 2 || fb.len() < 2 { return false }
+    fa[0] == fb[0] && fa[1] == fb[1]
+}
+
+fn res2_parse_ssh_expiry(v: str) -> Option<str> {
+    let s = v.trim().clone()
+    if s.len() < 10 { return .None }
+    let d = s[0..10].clone()
+    if !res2_valid_date_part(d.clone()) { return .None }
+    if s.len() > 10 {
+        if s.byte(10) != 'T' { return .None }
+        let rest = s[11..s.len()].clone()
+        if rest.len() < 8 || rest.byte(2) != ':' || rest.byte(5) != ':' { return .None }
+    }
+    .Some(d)
+}
+
+fn res2_run_ssh_key(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 || words[0] == "--help" || words[0] == "-h" || words[0] == "help" {
+        r.write(RES2_SSH_KEY_HELP)
+        return
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    if sub == "list" || sub == "ls" {
+        let specs: Vec<FlagSpec> = [val("output", 'F'), val("jq", 0), val("repo", 'R'), sw("show-id", 0), val("page", 'p'), val("per-page", 'P')]
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab ssh-key list [flags]\n\nFLAGS\n  -h --help        Show help for this command.\n  --jq             Filter JSON output with a jq expression.\n  -F --output      Format output as: text, json. (text)\n  -p --page        Page number. (1)\n  -P --per-page    Number of items to list per page. (30)\n  -R --repo        Select another repository.\n  --show-id        Shows IDs of SSH keys.\n")
+            return
+        }
+        let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+        if p.rest.len() != 0 {
+            r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+            return
+        }
+        let q: Vec<(str, str)> = [("page", p.value("page", "1")), ("per_page", p.value("per-page", "30"))]
+        let path = res2_with_query("/user/keys", q)
+        let t = target_for(cfg, p.value("repo", ""), "")
+        let .Some(reply) = res2_get(t, path, "failed to get SSH keys.", mut r) else { return }
+        if out == "json" {
+            res2_emit_raw(reply, jq, mut r)
+            return
+        }
+        let .Some(doc) = reply_json(reply) else { r.fail("failed to get SSH keys.: invalid JSON response"); return }
+        let items = res2_json_array(doc)
+        let rows: Vec<Vec<str>> = []
+        if items.len() > 0 {
+            let header: Vec<str> = []
+            if p.bool_of("show-id") { header.push("ID".clone()) }
+            header.push("Title".clone())
+            header.push("Key".clone())
+            header.push("Usage type".clone())
+            header.push("Created At".clone())
+            rows.push(header)
+            for item in items {
+                let row: Vec<str> = []
+                if p.bool_of("show-id") { row.push(res2_j_num_text(item.clone(), "id")) }
+                row.push(res2_j_text(item.clone(), "title"))
+                row.push(res2_j_text(item.clone(), "key"))
+                row.push(res2_j_text(item.clone(), "usage_type"))
+                row.push(res2_go_time(res2_j_text(item, "created_at")))
+                rows.push(row)
+            }
+        }
+        res2_print_loginfo(rows, mut r)
+        return
+    }
+    if sub == "get" || sub == "view" {
+        let specs: Vec<FlagSpec> = [val("output", 'F'), val("jq", 0), val("repo", 'R'), val("page", 'p'), val("per-page", 'P')]
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab ssh-key get [<key-id>] [flags]\n\nFLAGS\n  -h --help      Show help for this command.\n  --jq           Filter JSON output with a jq expression.\n  -F --output    Format output as: text, json. (text)\n  -p --page      Page number. (1)\n  -P --per-page  Number of items to list per page. (20)\n  -R --repo      Select another repository.\n")
+            return
+        }
+        let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+        if !res2_need_args_max(p, 1, mut r) { return }
+        if p.rest.len() == 0 {
+            r.fail("the <key-id> argument is required when prompts are disabled")
+            return
+        }
+        let key_id = parse_u64(p.rest[0].clone()) ?? 0
+        let t = target_for(cfg, p.value("repo", ""), "")
+        let path = "/user/keys/$key_id"
+        let .Some(reply) = res2_get(t, path, "getting SSH key.", mut r) else { return }
+        if out == "json" {
+            res2_emit_raw(reply, jq, mut r)
+            return
+        }
+        let .Some(doc) = reply_json(reply) else { r.fail("getting SSH key.: invalid JSON response"); return }
+        r.writeln(res2_j_text(doc, "key"))
+        return
+    }
+    if sub == "add" || sub == "create" || sub == "new" {
+        let specs: Vec<FlagSpec> = [val("repo", 'R'), val("title", 't'), val("usage-type", 'u'), val("expires-at", 'e'), sw("replace", 0), val("key", 0)]
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab ssh-key add [key-file] [flags]\n\nFLAGS\n  -e --expires-at  The expiration date of the SSH key. Uses ISO 8601 format: YYYY-MM-DDTHH:MM:SSZ.\n  -h --help        Show help for this command.\n  --key            The SSH public key text.\n  --replace        Delete an existing key with the same fingerprint before adding this one.\n  -R --repo        Select another repository.\n  -t --title       New SSH key's title.\n  -u --usage-type  Usage scope for the key: auth, signing or auth_and_signing. (auth_and_signing)\n")
+            return
+        }
+        if !res2_need_args_max(p, 1, mut r) { return }
+        if !p.has("title") {
+            r.fail("required flag(s) \"title\" not set")
+            return
+        }
+        let title = p.value("title", "")
+        let usage = p.value("usage-type", "auth_and_signing")
+        if usage != "auth" && usage != "signing" && usage != "auth_and_signing" {
+            r.fail("invalid argument \"$usage\" for \"-u, --usage-type\" flag: must be one of [auth signing auth_and_signing]")
+            return
+        }
+        let has_expiry = p.has("expires-at")
+        let expiry_date = ""
+        if has_expiry {
+            let ev = p.value("expires-at", "")
+            match res2_parse_ssh_expiry(ev.clone()) {
+                .Some(d) => expiry_date = d,
+                .None => {
+                    r.fail("invalid --expires-at value \"$ev\": parsing time \"$ev\" as \"2006-01-02T15:04:05Z07:00\": cannot parse \"$ev\"")
+                    return
+                },
+            }
+        }
+        let key = ""
+        if p.has("key") {
+            key = p.value("key", "")
+        } else if p.rest.len() == 1 {
+            let kf = p.rest[0].clone()
+            match res2_read_file_text(kf.clone()) {
+                .Some(v) => key = v,
+                .None => {
+                    r.fail("open $kf: no such file or directory")
+                    return
+                },
+            }
+        } else {
+            key = res2_read_stdin()
+        }
+        let replaced_id: u64 = 0
+        if p.bool_of("replace") {
+            if !res2_ssh_key_valid(key.clone()) {
+                r.fail("failed to parse SSH public key.: ssh: no key found")
+                return
+            }
+            let t = target_for(cfg, p.value("repo", ""), "")
+            let .Some(lreply) = res2_get(t, "/user/keys", "failed to list existing SSH keys.", mut r) else { return }
+            let .Some(ldoc) = reply_json(lreply) else { r.fail("failed to list existing SSH keys.: invalid JSON response"); return }
+            let items = res2_json_array(ldoc)
+            let found_id: u64 = 0
+            let found_title = ""
+            for it in items {
+                if res2_ssh_same_key(res2_j_text(it.clone(), "key"), key.clone()) {
+                    found_id = parse_u64(res2_j_num_text(it.clone(), "id")) ?? 0
+                    found_title = res2_j_text(it, "title")
+                    break
+                }
+            }
+            if found_id != 0 {
+                let dpath = "/user/keys/$found_id"
+                let .Some(dreply) = res2_delete(t, dpath, "failed to delete existing SSH key with ID $found_id.", mut r) else { return }
+                let _ = dreply
+                replaced_id = found_id
+                r.writeln("Deleted existing SSH key \"$found_title\" (ID $found_id) with the same fingerprint.")
+            }
+        }
+        let t = target_for(cfg, p.value("repo", ""), "")
+        let pairs: Vec<(str, J)> = []
+        pairs.push(("title", .Str(title)))
+        pairs.push(("key", .Str(key)))
+        pairs.push(("usage_type", .Str(usage)))
+        if has_expiry { pairs.push(("expires_at", .Str(expiry_date))) }
+        let what = if replaced_id != 0 { "failed to add new SSH public key. The existing key with ID $replaced_id was already deleted." } else { "failed to add new SSH public key." }
+        let .Some(reply) = res2_post(t, "/user/keys", pairs_json(pairs), what.clone(), mut r) else { return }
+        let _ = reply
+        r.write("New SSH public key added to your account.\n\n")
+        return
+    }
+    if sub == "delete" || sub == "rm" || sub == "del" {
+        let specs: Vec<FlagSpec> = [val("repo", 'R'), val("page", 'p'), val("per-page", 'P')]
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab ssh-key delete [<key-id>] [flags]\n\nFLAGS\n  -h --help      Show help for this command.\n  -p --page      Page number. (1)\n  -P --per-page  Number of items to list per page. (30)\n  -R --repo      Select another repository.\n")
+            return
+        }
+        if !res2_need_args_max(p, 1, mut r) { return }
+        if p.rest.len() == 0 {
+            r.fail("the <key-id> argument is required when prompts are disabled")
+            return
+        }
+        let key_id = parse_u64(p.rest[0].clone()) ?? 0
+        let t = target_for(cfg, p.value("repo", ""), "")
+        let path = "/user/keys/$key_id"
+        let .Some(reply) = res2_delete(t, path, "deleting SSH key.", mut r) else { return }
+        let _ = reply
+        r.write("SSH key deleted.\n\n")
+        return
+    }
+    r.fail("unknown command \"$sub\" for \"glab ssh-key\"")
+}
+
+pub fn run_ssh_key(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    res2_run_ssh_key(words, cfg, mut r)
+    r.clone()
+}
+
+// ---------- gpg-key ----------
+
+const RES2_GPG_KEY_HELP: str = "Add, list, get, and delete the GPG keys associated with your account.\n\nUSAGE\n  glab gpg-key <command> [flags]\n\nCOMMANDS\n  add [key-file] [--flags]   Add a GPG key to your GitLab account.\n  delete <key-id> [--flags]  Deletes a single GPG key specified by the ID.\n  get <key-id> [--flags]     Returns a single GPG key specified by the ID.\n  list [--flags]             Get a list of GPG keys for the currently authenticated user.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+fn res2_run_gpg_key(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 || words[0] == "--help" || words[0] == "-h" || words[0] == "help" {
+        r.write(RES2_GPG_KEY_HELP)
+        return
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    if sub == "list" || sub == "ls" {
+        let specs: Vec<FlagSpec> = [val("output", 'F'), val("jq", 0), val("repo", 'R'), sw("show-id", 0)]
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab gpg-key list [flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  -F --output  Format output as: text, json. (text)\n  -R --repo    Select another repository.\n  --show-id    Shows IDs of GPG keys.\n")
+            return
+        }
+        let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+        if p.rest.len() != 0 {
+            r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+            return
+        }
+        let t = target_for(cfg, p.value("repo", ""), "")
+        let .Some(reply) = res2_get(t, "/user/gpg_keys", "failed to list GPG keys.", mut r) else { return }
+        if out == "json" {
+            res2_emit_raw(reply, jq, mut r)
+            return
+        }
+        let .Some(doc) = reply_json(reply) else { r.fail("failed to list GPG keys.: invalid JSON response"); return }
+        let items = res2_json_array(doc)
+        let rows: Vec<Vec<str>> = []
+        if items.len() > 0 {
+            let header: Vec<str> = []
+            if p.bool_of("show-id") { header.push("ID".clone()) }
+            header.push("Key".clone())
+            header.push("Created At".clone())
+            rows.push(header)
+            for item in items {
+                let row: Vec<str> = []
+                if p.bool_of("show-id") { row.push(res2_j_num_text(item.clone(), "id")) }
+                let k = replace_all(res2_j_text(item.clone(), "key"), "\n", " ")
+                row.push(k)
+                row.push(res2_go_time(res2_j_text(item, "created_at")))
+                rows.push(row)
+            }
+        }
+        res2_print_loginfo(rows, mut r)
+        return
+    }
+    if sub == "get" || sub == "view" {
+        let specs: Vec<FlagSpec> = [val("output", 'F'), val("jq", 0), val("repo", 'R')]
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab gpg-key get <key-id> [flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  -F --output  Format output as: text, json. (text)\n  -R --repo    Select another repository.\n")
+            return
+        }
+        let .Some((out, jq)) = res2_out_check(p, "text", mut r) else { return }
+        if !res2_need_args_exact(p, 1, mut r) { return }
+        let key_id = parse_u64(p.rest[0].clone()) ?? 0
+        let t = target_for(cfg, p.value("repo", ""), "")
+        let .Some(reply) = res2_get(t, "/user/gpg_keys/$key_id", "failed to get GPG key.", mut r) else { return }
+        if out == "json" {
+            res2_emit_raw(reply, jq, mut r)
+            return
+        }
+        let .Some(doc) = reply_json(reply) else { r.fail("failed to get GPG key.: invalid JSON response"); return }
+        let rid = res2_j_num_text(doc.clone(), "id")
+        r.writeln("Showing GPG key with ID $rid")
+        if j_int(doc.clone(), "id") != 0 {
+            let rows: Vec<Vec<str>> = []
+            rows.push(res2_row(["ID".clone(), rid]))
+            rows.push(res2_row(["Key".clone(), res2_j_text(doc.clone(), "key")]))
+            rows.push(res2_row(["Created At".clone(), res2_go_time(res2_j_text(doc, "created_at"))]))
+            res2_print_loginfo(rows, mut r)
+        } else {
+            r.writeln("GPG key does not exist.")
+        }
+        return
+    }
+    if sub == "add" || sub == "create" || sub == "new" {
+        let specs: Vec<FlagSpec> = [val("repo", 'R')]
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab gpg-key add [key-file] [flags]\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n")
+            return
+        }
+        if !res2_need_args_max(p, 1, mut r) { return }
+        let key = ""
+        if p.rest.len() == 1 {
+            let kf = p.rest[0].clone()
+            match res2_read_file_text(kf.clone()) {
+                .Some(v) => key = v,
+                .None => {
+                    r.fail("open $kf: no such file or directory")
+                    return
+                },
+            }
+        } else {
+            key = res2_read_stdin()
+        }
+        let t = target_for(cfg, p.value("repo", ""), "")
+        let pairs: Vec<(str, J)> = [("key", .Str(key))]
+        let .Some(reply) = res2_post(t, "/user/gpg_keys", pairs_json(pairs), "failed to add new GPG key.", mut r) else { return }
+        let _ = reply
+        r.write("✓ New GPG key added to your account.")
+        return
+    }
+    if sub == "delete" || sub == "rm" || sub == "del" {
+        let specs: Vec<FlagSpec> = [val("repo", 'R')]
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab gpg-key delete <key-id> [flags]\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n")
+            return
+        }
+        if !res2_need_args_exact(p, 1, mut r) { return }
+        let key_id = parse_u64(p.rest[0].clone()) ?? 0
+        let t = target_for(cfg, p.value("repo", ""), "")
+        let .Some(reply) = res2_delete(t, "/user/gpg_keys/$key_id", "failed to delete GPG key.", mut r) else { return }
+        let _ = reply
+        r.write("✓ GPG key deleted.")
+        return
+    }
+    r.fail("unknown command \"$sub\" for \"glab gpg-key\"")
+}
+
+pub fn run_gpg_key(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    res2_run_gpg_key(words, cfg, mut r)
+    r.clone()
+}
+
+// ---------- securefile ----------
+
+const RES2_SECUREFILE_HELP: str = "Manage secure files for a project.\n\nUSAGE\n  glab securefile <command> [flags]\n\nCOMMANDS\n  create <name> <path> [--flags]                         Upload a new secure file to a project.\n  download [<id> | --id <id> | --name <name>] [--flags]  Download one or more secure files from a project.\n  get <id> [--flags]                                     Get details of a secure file by ID.\n  list [--flags]                                         List secure files in a project.\n  remove [<id> | --id <id> | --name <name>] [--flags]    Remove a secure file from a project.\n  update <name> <path> [--flags]                         Update a secure file in a project.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+fn res2_hex_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+fn res2_hex(d: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    for c in d {
+        b.push_byte(res2_hex_digit(c >> 4))
+        b.push_byte(res2_hex_digit(c & 15))
+    }
+    b.to_str() ?? ""
+}
+
+fn res2_sha256_hex(d: [u8]) -> str {
+    let digest = std.crypto.sha256(d)
+    res2_hex(digest)
+}
+
+fn res2_basename(path: str) -> str {
+    let p = path.clone()
+    if p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    let cut = p.rfind("/") ?? p.len()
+    if cut < p.len() { return p[cut + 1..p.len()].clone() }
+    p
+}
+
+fn res2_sf_local(path: str) -> bool {
+    if path.len() == 0 { return false }
+    for comp in path.split("/") {
+        if comp == ".." { return false }
+    }
+    true
+}
+
+fn res2_multipart(name: str, content: [u8]) -> (Vec<u8>, str) {
+    let boundary = "----blabBoundary7MA4YWxkTrZu0gW".clone()
+    let b = std.bytes.Bytes.new()
+    b.push_str("--")
+    b.push_str(boundary.clone())
+    b.push_str("\r\nContent-Disposition: form-data; name=\"file\"; filename=\"")
+    b.push_str(name.clone())
+    b.push_str("\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+    b.push_bytes(content)
+    b.push_str("\r\n--")
+    b.push_str(boundary.clone())
+    b.push_str("\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n")
+    b.push_str(name)
+    b.push_str("\r\n--")
+    b.push_str(boundary.clone())
+    b.push_str("--\r\n")
+    (b.into_vec(), boundary)
+}
+
+fn res2_sf_by_name(t: Target, pp: str, name: str, mut r: CmdResult) -> Option<J> needs { http.Client } {
+    let path = "$pp/secure_files?page=1&per_page=100"
+    let .Some(reply) = res2_req(t, "GET", path, Body.None, [], mut r) else { return .None }
+    if !status_ok(reply) {
+        r.fail("error fetching secure files: GET ${api_url(t, path)}: ${reply.status}")
+        return .None
+    }
+    let .Some(doc) = reply_json(reply) else { r.fail("error fetching secure files: invalid JSON response"); return .None }
+    let items = res2_json_array(doc)
+    for it in items {
+        if res2_j_text(it.clone(), "name") == name {
+            return .Some(it.clone())
+        }
+    }
+    r.fail("couldn't locate secure file with name $name")
+    .None
+}
+
+fn res2_sf_do_download(t: Target, pp: str, id: u64, dest: str, verify: bool, force: bool, mut r: CmdResult) -> Option<str> needs { http.Client, std.sys.Fs } {
+    if !res2_sf_local(dest.clone()) {
+        return .Some("relative path \"$dest\" escapes the working directory")
+    }
+    let dpath = "$pp/secure_files/$id/download"
+    let .Some(reply) = res2_req(t, "GET", dpath.clone(), Body.None, [], mut r) else { return .Some("error downloading secure file") }
+    if !status_ok(reply) {
+        return .Some("error downloading secure file: GET ${api_url(t, dpath)}: ${reply.status}")
+    }
+    let data = reply.body.clone()
+    if verify {
+        let spath = "$pp/secure_files/$id"
+        let .Some(dreply) = res2_req(t, "GET", spath.clone(), Body.None, [], mut r) else { return .Some("error getting secure file details") }
+        if !status_ok(dreply) {
+            return .Some("error getting secure file details: GET ${api_url(t, spath)}: ${dreply.status}")
+        }
+        let .Some(sdoc) = reply_json(dreply) else { return .Some("error getting secure file details: invalid JSON response") }
+        let expected = res2_j_text(sdoc.clone(), "checksum")
+        let fname = res2_j_text(sdoc, "name")
+        let got = res2_sha256_hex(data.view_of())
+        if got != expected {
+            if force {
+                r.writeln("Checksum verification failed for $fname: expected $expected, got $got")
+                r.writeln("Force-download selected, continuing to download file.")
+            } else {
+                return .Some("checksum verification failed for $fname: expected $expected, got $got")
+            }
+        }
+    }
+    let slash = dest.rfind("/") ?? dest.len()
+    if slash < dest.len() && slash > 0 {
+        let dir = dest[0..slash].clone()
+        if dir != "." {
+            try {
+                std.sys.Fs.make_dir_all(dir)?
+            } catch { std.sys.IoError { .. } => return .Some("unable to create directory for downloaded file") }
+        }
+    }
+    try {
+        std.sys.Fs.write(dest.clone(), data)?
+    } catch { std.sys.IoError { .. } => return .Some("unable to persist downloaded file contents") }
+    .None
+}
+
+fn res2_sf_create_upload(t: Target, pp: str, name: str, content: [u8], mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    let (mp, boundary) = res2_multipart(name.clone(), content)
+    let path = "$pp/secure_files"
+    let extra: Vec<(str, str)> = [("Content-Type", "multipart/form-data; boundary=$boundary")]
+    let reply = match res2_req(t, "POST", path.clone(), Body.Bytes { data: mp }, extra, mut r) { .Some(x) => x, .None => return .None }
+    if !status_ok(reply) {
+        r.fail("error creating secure file: POST ${api_url(t, path)}: ${reply.status}")
+        return .None
+    }
+    .Some(reply)
+}
+
+fn res2_run_securefile(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 || words[0] == "--help" || words[0] == "-h" || words[0] == "help" {
+        r.write(RES2_SECUREFILE_HELP)
+        return
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    if sub == "list" || sub == "ls" {
+        let specs: Vec<FlagSpec> = [val("output", 'F'), val("jq", 0), val("repo", 'R'), val("page", 'p'), val("per-page", 'P')]
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab securefile list [flags]\n\nFLAGS\n  -h --help      Show help for this command.\n  --jq           Filter JSON output with a jq expression.\n  -F --output    Format output as: text, json. (json)\n  -p --page      Page number. (1)\n  -P --per-page  Number of items to list per page. (30)\n  -R --repo      Select another repository.\n")
+            return
+        }
+        let .Some((out, jq)) = res2_out_check(p, "json", mut r) else { return }
+        if p.rest.len() != 0 {
+            r.fail("accepts 0 arg(s), received ${p.rest.len()}")
+            return
+        }
+        let .Some((t, pp, _)) = res2_proj(cfg, p.value("repo", ""), mut r) else { return }
+        let q: Vec<(str, str)> = [("page", p.value("page", "1")), ("per_page", p.value("per-page", "30"))]
+        let path = res2_with_query("$pp/secure_files", q)
+        let .Some(reply) = res2_req(t, "GET", path, Body.None, [], mut r) else { return }
+        if !status_ok(reply) {
+            r.fail("error listing secure files: GET ${api_url(t, path)}: ${reply.status}")
+            return
+        }
+        if out == "json" {
+            res2_emit_raw(reply, jq, mut r)
+            return
+        }
+        let .Some(doc) = reply_json(reply) else { r.fail("error listing secure files: invalid JSON response"); return }
+        let items = res2_json_array(doc)
+        let rows: Vec<Vec<str>> = []
+        rows.push(res2_row(["ID".clone(), "Name".clone(), "Checksum".clone(), "Checksum Algorithm".clone(), "Created At".clone()]))
+        for it in items {
+            rows.push(res2_row([
+                res2_j_num_text(it.clone(), "id"),
+                res2_j_text(it.clone(), "name"),
+                res2_j_text(it.clone(), "checksum"),
+                res2_j_text(it.clone(), "checksum_algorithm"),
+                res2_j_text(it, "created_at"),
+            ]))
+        }
+        res2_print_render(rows, mut r)
+        return
+    }
+    if sub == "get" || sub == "show" {
+        let specs: Vec<FlagSpec> = [val("output", 'F'), val("jq", 0), val("repo", 'R')]
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab securefile get <id> [flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  -F --output  Format output as: text, json. (json)\n  -R --repo    Select another repository.\n")
+            return
+        }
+        let .Some((out, jq)) = res2_out_check(p, "json", mut r) else { return }
+        if !res2_need_args_exact(p, 1, mut r) { return }
+        let raw_id = p.rest[0].clone()
+        let fid = match parse_u64(raw_id.clone()) {
+            .Some(n) => n,
+            .None => {
+                r.fail("secure file ID must be an integer: $raw_id")
+                return
+            },
+        }
+        let .Some((t, pp, _)) = res2_proj(cfg, p.value("repo", ""), mut r) else { return }
+        let path = "$pp/secure_files/$fid"
+        let .Some(reply) = res2_req(t, "GET", path.clone(), Body.None, [], mut r) else { return }
+        if !status_ok(reply) {
+            r.fail("error getting secure file: GET ${api_url(t, path)}: ${reply.status}")
+            return
+        }
+        if out == "json" {
+            res2_emit_raw(reply, jq, mut r)
+            return
+        }
+        let .Some(doc) = reply_json(reply) else { r.fail("error getting secure file: invalid JSON response"); return }
+        let rows: Vec<Vec<str>> = []
+        rows.push(res2_row(["ID".clone(), res2_j_num_text(doc.clone(), "id")]))
+        rows.push(res2_row(["Name".clone(), res2_j_text(doc.clone(), "name")]))
+        rows.push(res2_row(["Checksum".clone(), res2_j_text(doc.clone(), "checksum")]))
+        rows.push(res2_row(["Checksum Algorithm".clone(), res2_j_text(doc.clone(), "checksum_algorithm")]))
+        rows.push(res2_row(["Created At".clone(), res2_j_text(doc.clone(), "created_at")]))
+        rows.push(res2_row(["Expires At".clone(), res2_j_text(doc.clone(), "expires_at")]))
+        rows.push(res2_row(["File Extension".clone(), res2_j_text(doc, "file_extension")]))
+        res2_print_render(rows, mut r)
+        return
+    }
+    if sub == "create" || sub == "upload" {
+        let specs: Vec<FlagSpec> = [val("repo", 'R')]
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab securefile create <name> <path> [flags]\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n")
+            return
+        }
+        if !res2_need_args_exact(p, 2, mut r) { return }
+        let name = p.rest[0].clone()
+        let fpath = p.rest[1].clone()
+        let .Some((t, pp, full)) = res2_proj(cfg, p.value("repo", ""), mut r) else { return }
+        r.writeln("• Creating secure file repo=$full fileName=$name")
+        let content = match res2_read_file_bytes(fpath.clone()) {
+            .Some(d) => d,
+            .None => {
+                r.fail("unable to read file at $fpath: open $fpath: no such file or directory")
+                return
+            },
+        }
+        let .Some(reply) = res2_sf_create_upload(t, pp, name.clone(), content, mut r) else { return }
+        let _ = reply
+        r.writeln("✓ Secure file $name created.")
+        return
+    }
+    if sub == "remove" || sub == "rm" || sub == "delete" {
+        let specs: Vec<FlagSpec> = [val("repo", 'R'), sw("yes", 'y'), val("id", 0), val("name", 0)]
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab securefile remove [<id> | --id <id> | --name <name>] [flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  --id         ID of the secure file to remove.\n  --name       Name of the secure file to remove.\n  -R --repo    Select another repository.\n  -y --yes     Skip the confirmation prompt.\n")
+            return
+        }
+        if !res2_need_args_max(p, 1, mut r) { return }
+        if p.rest.len() > 0 && (p.has("id") || p.has("name")) {
+            let arg0 = p.rest[0].clone()
+            r.fail("the secure file ID argument \"$arg0\" cannot be combined with --id or --name")
+            return
+        }
+        let by_name = p.value("name", "")
+        let fid: u64 = 0
+        if by_name == "" {
+            if p.has("id") {
+                let raw = p.value("id", "0")
+                fid = match parse_u64(raw.clone()) {
+                    .Some(n) => n,
+                    .None => {
+                        r.fail("secure file ID must be an integer: $raw")
+                        return
+                    },
+                }
+            } else if p.rest.len() == 0 {
+                r.fail("provide a secure file ID argument, or the --id or --name flag")
+                return
+            } else {
+                let raw = p.rest[0].clone()
+                fid = match parse_u64(raw.clone()) {
+                    .Some(n) => n,
+                    .None => {
+                        r.fail("secure file ID must be an integer: $raw")
+                        return
+                    },
+                }
+            }
+        }
+        if !p.bool_of("yes") {
+            r.fail("--yes or -y flag is required when not running interactively")
+            return
+        }
+        let .Some((t, pp, full)) = res2_proj(cfg, p.value("repo", ""), mut r) else { return }
+        let use_id = fid
+        if by_name != "" {
+            let .Some(item) = res2_sf_by_name(t, pp.clone(), by_name.clone(), mut r) else { return }
+            use_id = parse_u64(res2_j_num_text(item, "id")) ?? 0
+        }
+        r.writeln("• Deleting secure file repo=$full fileID=$use_id")
+        let path = "$pp/secure_files/$use_id"
+        let .Some(reply) = res2_req(t, "DELETE", path.clone(), Body.None, [], mut r) else { return }
+        if !status_ok(reply) {
+            r.fail("error removing secure file: DELETE ${api_url(t, path)}: ${reply.status}")
+            return
+        }
+        r.writeln("✓ Secure file $use_id deleted.")
+        return
+    }
+    if sub == "download" {
+        let specs: Vec<FlagSpec> = [val("repo", 'R'), val("path", 'p'), val("output-dir", 0), val("id", 0), val("name", 0), sw("no-verify", 0), sw("force-download", 0), sw("all", 0)]
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab securefile download [<id> | --id <id> | --name <name>] [flags]\n\nFLAGS\n  --all            Download all of a project's secure files.\n  --force-download Force download file(s) even if checksum verification fails.\n  -h --help        Show help for this command.\n  --id             ID of the secure file to download.\n  --name           Name of the secure file to download.\n  --no-verify      Do not verify the checksum of the downloaded file(s).\n  --output-dir     Output directory for files downloaded with --all. (.)\n  -F --output      Unused.\n  -p --path        Path to download the secure file to, including filename and extension. (./downloaded.tmp)\n  -R --repo        Select another repository.\n")
+            return
+        }
+        if !res2_mutex(p, ["no-verify".clone(), "force-download".clone()], mut r) { return }
+        if !res2_mutex(p, ["path".clone(), "output-dir".clone()], mut r) { return }
+        if !res2_mutex(p, ["path".clone(), "all".clone()], mut r) { return }
+        if !res2_mutex(p, ["id".clone(), "name".clone(), "all".clone()], mut r) { return }
+        if !res2_need_args_max(p, 1, mut r) { return }
+        let verify = !p.bool_of("no-verify")
+        let force = p.bool_of("force-download")
+        if p.bool_of("all") {
+            if p.rest.len() > 0 && p.rest[0] != "" {
+                r.fail("all flag is not compatible with arguments")
+                return
+            }
+            let outdir = p.value("output-dir", ".")
+            let .Some((t, pp, _)) = res2_proj(cfg, p.value("repo", ""), mut r) else { return }
+            let path = "$pp/secure_files"
+            let .Some(reply) = res2_req(t, "GET", path.clone(), Body.None, [], mut r) else { return }
+            if !status_ok(reply) {
+                r.fail("error fetching secure files: GET ${api_url(t, path)}: ${reply.status}")
+                return
+            }
+            let .Some(doc) = reply_json(reply) else { r.fail("error fetching secure files: invalid JSON response"); return }
+            let items = res2_json_array(doc)
+            for it in items {
+                let fname = res2_j_text(it.clone(), "name")
+                let fid = parse_u64(res2_j_num_text(it.clone(), "id")) ?? 0
+                if !res2_sf_local(fname.clone()) || fname.starts_with("/") || fname == "" {
+                    r.fail("error downloading secure file '$fname' (ID: $fid): name would write outside the output directory")
+                    return
+                }
+                let dest = if outdir == "." { fname.clone() } else { "$outdir/$fname" }
+                match res2_sf_do_download(t, pp.clone(), fid, dest, verify, force, mut r) {
+                    .Some(msg) => {
+                        r.fail("error downloading secure file '$fname' (ID: $fid): $msg")
+                        return
+                    },
+                    .None => (),
+                }
+                r.writeln("Downloaded secure file '$fname' (ID: $fid)")
+            }
+            return
+        }
+        if p.has("output-dir") {
+            r.fail("output-dir flag is only compatible with all flag")
+            return
+        }
+        let .Some((t, pp, full)) = res2_proj(cfg, p.value("repo", ""), mut r) else { return }
+        let _ = full
+        let nm = p.value("name", "")
+        if nm != "" {
+            if p.rest.len() > 0 && p.rest[0] != "" {
+                r.fail("name flag is not compatible with arguments")
+                return
+            }
+            let dest = if !p.has("path") { "./$nm" } else { p.value("path", "./downloaded.tmp") }
+            let .Some(item) = res2_sf_by_name(t, pp.clone(), nm.clone(), mut r) else { return }
+            let fid = parse_u64(res2_j_num_text(item, "id")) ?? 0
+            match res2_sf_do_download(t, pp, fid, dest.clone(), verify, force, mut r) {
+                .Some(msg) => { r.fail(msg); return },
+                .None => (),
+            }
+            let shown = res2_basename(dest)
+            r.writeln("Downloaded secure file '$shown' (Name: $nm)")
+            return
+        }
+        let fid: u64 = 0
+        if p.has("id") {
+            let raw = p.value("id", "0")
+            fid = match parse_u64(raw.clone()) {
+                .Some(n) => n,
+                .None => {
+                    r.fail("secure file ID must be an integer: $raw")
+                    return
+                },
+            }
+        } else {
+            if p.rest.len() == 0 {
+                r.fail("must provide fileID argument, --id or --name flag")
+                return
+            }
+            let raw = p.rest[0].clone()
+            fid = match parse_u64(raw.clone()) {
+                .Some(n) => n,
+                .None => {
+                    r.fail("secure file ID must be an integer: $raw")
+                    return
+                },
+            }
+        }
+        let dest = p.value("path", "./downloaded.tmp")
+        match res2_sf_do_download(t, pp, fid, dest.clone(), verify, force, mut r) {
+            .Some(msg) => { r.fail(msg); return },
+            .None => (),
+        }
+        let shown = res2_basename(dest)
+        r.writeln("Downloaded secure file '$shown' (ID: $fid)")
+        return
+    }
+    if sub == "update" || sub == "overwrite" {
+        let specs: Vec<FlagSpec> = [val("repo", 'R'), sw("yes", 'y')]
+        let p = match res2_parse(args, specs, mut r) { .Some(x) => x, .None => return }
+        if p.help() {
+            r.write("USAGE\n  glab securefile update <name> <path> [flags]\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n  -y --yes    Skip the confirmation prompt.\n")
+            return
+        }
+        if !res2_need_args_exact(p, 2, mut r) { return }
+        let name = p.rest[0].clone()
+        let fpath = p.rest[1].clone()
+        if !p.bool_of("yes") {
+            r.fail("--yes or -y flag is required when not running interactively")
+            return
+        }
+        let content = match res2_read_file_bytes(fpath.clone()) {
+            .Some(d) => d,
+            .None => {
+                r.fail("unable to read file at $fpath: open $fpath: no such file or directory")
+                return
+            },
+        }
+        let .Some((t, pp, full)) = res2_proj(cfg, p.value("repo", ""), mut r) else { return }
+        let .Some(item) = res2_sf_by_name(t, pp.clone(), name.clone(), mut r) else { return }
+        let old_id = parse_u64(res2_j_num_text(item.clone(), "id")) ?? 0
+        let alg = res2_j_text(item.clone(), "checksum_algorithm")
+        if alg == "sha256" {
+            let expected = res2_j_text(item, "checksum")
+            let got = res2_sha256_hex(content.view_of())
+            if got == expected {
+                r.writeln("✓ Secure file $name is already up to date.")
+                return
+            }
+        }
+        r.writeln("• Updating secure file repo=$full fileName=$name")
+        let dpath = "$pp/secure_files/$old_id"
+        let .Some(dreply) = res2_req(t, "DELETE", dpath.clone(), Body.None, [], mut r) else { return }
+        if !status_ok(dreply) {
+            r.fail("error removing secure file: DELETE ${api_url(t, dpath)}: ${dreply.status}")
+            return
+        }
+        let (mp, boundary) = res2_multipart(name.clone(), content.view_of())
+        let upath = "$pp/secure_files"
+        let extra: Vec<(str, str)> = [("Content-Type", "multipart/form-data; boundary=$boundary")]
+        let upreply = match res2_req(t, "POST", upath.clone(), Body.Bytes { data: mp }, extra, mut r) { .Some(x) => x, .None => return }
+        if !status_ok(upreply) {
+            r.fail("the existing secure file \"$name\" was removed but the new version could not be uploaded, so it must be re-created manually: POST ${api_url(t, upath)}: ${upreply.status}")
+            return
+        }
+        let reply = upreply
+        let .Some(ndoc) = reply_json(reply) else { r.fail("the existing secure file \"$name\" was removed but the new version could not be uploaded, so it must be re-created manually"); return }
+        let new_id = res2_j_num_text(ndoc, "id")
+        r.writeln("✓ Secure file $name updated.")
+        r.writeln("! The secure file ID changed to $new_id. Any scripts using `securefile download --id` must be updated, or switch to `securefile download --name $name`.")
+        return
+    }
+    r.fail("unknown command \"$sub\" for \"glab securefile\"")
+}
+
+pub fn run_securefile(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    res2_run_securefile(words, cfg, mut r)
+    r.clone()
+}

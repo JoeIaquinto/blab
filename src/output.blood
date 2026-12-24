@@ -1,4 +1,4 @@
-/// Buffered command output, JSON emission and jq filtering.
+﻿/// Buffered command output, JSON emission and jq filtering.
 namespace blab
 
 pub struct CmdResult {
@@ -17,8 +17,88 @@ fn CmdResult.errln(mut r: CmdResult, s: str) {
     r.err.push(s)
     r.err.push("\n")
 }
+fn fang_ends_punct(s: str) -> bool {
+    let t = s.trim().clone()
+    if t.len() == 0 { return true }
+    let c = t.byte(t.len() - 1)
+    c == '.' || c == '!' || c == '?' || c == ':' || c == ';'
+}
+
+fn fang_pad(mut b: std.bytes.Bytes, line: str) {
+    b.push_str("  ")
+    b.push_str(line)
+    let have = 2 + line.len()
+    let total = 118
+    if have < total {
+        for _ in have..total { b.push_byte(' ') }
+    }
+    b.push_byte('\n')
+}
+
+/// Wraps one line to `width` columns, preferring spaces then hyphens.
+fn fang_wrap(line: str, width: u64, mut out: Vec<str>) {
+    if line.len() <= width {
+        out.push(line.clone())
+        return
+    }
+    let rest = line.trim().clone()
+    while rest.len() > width {
+        let d: [u8] = rest
+        let cut: u64 = 0
+        let i: u64 = 0
+        while i < d.len() && i < width {
+            if d[i] == ' ' { cut = i }
+            i += 1
+        }
+        let hy: u64 = 0
+        let j: u64 = 0
+        while j < d.len() && j < width {
+            if d[j] == '-' { hy = j + 1 }
+            j += 1
+        }
+        if cut == 0 && hy > 0 && hy <= width { cut = hy }
+        if cut == 0 {
+            // No break opportunity: hard split at the width.
+            cut = width
+        }
+        let piece = rest[0..cut].trim().clone()
+        out.push(piece)
+        rest = rest[cut..rest.len()].trim().clone()
+    }
+    if rest.len() > 0 { out.push(rest) }
+}
+
+fn fang_box(message: str, usage: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("          \n   ERROR  \n          \n")
+    let lines_v: Vec<str> = []
+    let raw_lines = message.split("\n")
+    let first = true
+    for raw in raw_lines {
+        let line = if first { raw.trim().clone() } else { raw.clone() }
+        if line.trim().len() == 0 { continue }
+        fang_wrap(line, 116, mut lines_v)
+        first = false
+    }
+    if lines_v.len() > 0 {
+        let last_line = lines_v.pop() ?? "".clone()
+        if !fang_ends_punct(last_line) { last_line.push(".") }
+        lines_v.push(last_line)
+    }
+    for l in lines_v { fang_pad(mut b, l) }
+    b.push_byte('\n')
+    if usage {
+        b.push_str("  Try --help for usage.\n\n")
+    }
+    b.to_str() ?? ""
+}
+
 fn CmdResult.fail(mut r: CmdResult, message: str) {
-    r.err.push("Error: $message\n")
+    r.err.push(fang_box(message, false))
+    r.code = 1
+}
+fn CmdResult.fail_usage(mut r: CmdResult, message: str) {
+    r.err.push(fang_box(message, true))
     r.code = 1
 }
 fn CmdResult.fail_glab(mut r: CmdResult, message: str) {

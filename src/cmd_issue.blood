@@ -1,0 +1,2313 @@
+﻿/// Issue commands: list, view, create, note, close, reopen, update, delete,
+/// subscribe, unsubscribe and board.
+namespace blab
+
+const ISSUE_HELP: str = "USAGE\n  glab issue <command> [flags]\n\nCOMMANDS\n  board        Work with GitLab issue boards.\n  close        Close an issue.\n  create       Create an issue.\n  delete       Delete an issue.\n  list         List project issues.\n  note         Comment on an issue.\n  reopen       Reopen a closed issue.\n  subscribe    Subscribe to an issue.\n  unsubscribe  Unsubscribe from an issue.\n  update       Update an issue.\n  view         Display an issue.\n\nFLAGS\n  -h --help    Show help for this command.\n  -R --repo    Select another repository.\n"
+
+const ISSUE_LIST_HELP: str = "USAGE\n  glab issue list [flags]\n\nFLAGS\n  -A --all            Get all issues.\n  -a --assignee       Filter by assignee <username>, @me, @none or @any.\n  --author            Filter by author <username>.\n  -c --closed         Get only closed issues.\n  -C --confidential   Filter by confidential issues.\n  --created-after     Filter issues created after a date.\n  --created-before    Filter issues created before a date.\n  --closed-after      Filter issues closed after a date.\n  --closed-before     Filter issues closed before a date.\n  --due-after         Filter issues due after a date.\n  --due-before        Filter issues due before a date.\n  -g --group          Select a group or subgroup.\n  --issue-type        Filter by issue type.\n  --jq                Filter JSON output with a jq expression.\n  -l --label          Filter by label <name>.\n  -m --milestone      Filter by milestone <title>.\n  --my-reaction       Filter by my reaction emoji.\n  --not-label         Filter by lack of label <name>.\n  -o --order          Order issues by <field>.\n  -O --opened         Get only open issues.\n  -F --output         Format output as: text, json. (text)\n  -p --page           Page number. (1)\n  -P --per-page       Number of items to list per page. (30)\n  -R --repo           Select another repository.\n  --search            Search <string> in the fields defined by --in.\n  -S --sort           Sort direction for --order field: asc or desc. (desc)\n\n"
+
+const ISSUE_VIEW_HELP: str = "USAGE\n  glab issue view <id> [flags]\n\nFLAGS\n  -c --comments     Show issue comments and activities.\n  -F --output       Format output as: text, json. (text)\n  --jq              Filter JSON output with a jq expression.\n  -p --page         Page number. (1)\n  -P --per-page     Number of items to list per page. (100)\n  -R --repo         Select another repository.\n  -s --system-logs  Show system activities and logs.\n  -w --web          Print the issue URL.\n\n"
+
+const ISSUE_CREATE_HELP: str = "USAGE\n  glab issue create [flags]\n\nFLAGS\n  -a --assignee     Assign issue to people by username.\n  -c --confidential Set an issue to be confidential.\n  -d --description  Issue description.\n  --due-date        A date in YYYY-MM-DD format.\n  --epic            ID of the epic to add the issue to.\n  -F --output       Format output as: text, json. (text)\n  --issue-type      Issue type.\n  --jq              Filter JSON output with a jq expression.\n  -l --label        Add label by name.\n  -m --milestone    The global ID or title of a milestone.\n  -R --repo         Select another repository.\n  -t --title        Issue title.\n  -w --web          Print the web URL instead of creating the issue.\n  -y --yes          Don't prompt for confirmation.\n\n"
+
+const ISSUE_NOTE_HELP: str = "USAGE\n  glab issue note <id> [flags]\n\nFLAGS\n  --file         Read the message from a file.\n  --internal     Create the note as an internal note.\n  --jq           Filter JSON output with a jq expression.\n  -m --message   Message text.\n  -F --output    Format output as: text, json. (text)\n  -R --repo      Select another repository.\n  --unique       Do not post a duplicate note.\n\n"
+
+const ISSUE_CLOSE_HELP: str = "USAGE\n  glab issue close <id> [flags]\n\nFLAGS\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n  -R --repo    Select another repository.\n\n"
+
+const ISSUE_REOPEN_HELP: str = "USAGE\n  glab issue reopen <id> [flags]\n\nFLAGS\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n  -R --repo    Select another repository.\n\n"
+
+const ISSUE_UPDATE_HELP: str = "USAGE\n  glab issue update <id> [flags]\n\nFLAGS\n  -a --assignee      Assign users by username.\n  -c --confidential  Make issue confidential.\n  -d --description   Issue description.\n  --due-date         A date in YYYY-MM-DD format.\n  -l --label         Add labels.\n  -m --milestone     Title of the milestone to assign.\n  -F --output        Format output as: text, json. (text)\n  --jq               Filter JSON output with a jq expression.\n  -p --public        Make issue public.\n  -R --repo          Select another repository.\n  -t --title         Title of issue.\n  -u --unlabel       Remove labels.\n  --unassign         Unassign all users.\n  -y --yes           Don't prompt for confirmation.\n\n"
+
+const ISSUE_DELETE_HELP: str = "USAGE\n  glab issue delete <id> [flags]\n\nFLAGS\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n  -R --repo    Select another repository.\n\n"
+
+const ISSUE_SUBSCRIBE_HELP: str = "USAGE\n  glab issue subscribe <id> [flags]\n\nFLAGS\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n  -R --repo    Select another repository.\n\n"
+
+const ISSUE_UNSUBSCRIBE_HELP: str = "USAGE\n  glab issue unsubscribe <id> [flags]\n\nFLAGS\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n  -R --repo    Select another repository.\n\n"
+
+const ISSUE_BOARD_HELP: str = "USAGE\n  glab issue board [command] [flags]\n\nCOMMANDS\n  create  Create a project issue board.\n  list    List project issue boards.\n\nFLAGS\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n  -R --repo    Select another repository.\n\n"
+
+struct issue_ref {
+    target: Target
+    full: str
+    iid: i64
+}
+
+fn issue_tail(words: [str], start: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = start
+    while i < words.len() {
+        out.push(words[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn issue_pairs_json(pairs: Vec<Pair>) -> str {
+    let b = std.bytes.Bytes.new()
+    let copy: Vec<Pair> = []
+    for p in pairs {
+        copy.push(Pair { key: p.key.clone(), val: p.val.clone() })
+    }
+    write_json(J.Obj(copy), .Html, mut b)
+    b.to_str() ?? "{}"
+}
+
+fn issue_common_specs() -> Vec<FlagSpec> {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("repo", 'R'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs
+}
+
+fn issue_parse(words: [str], specs: [FlagSpec], mut r: CmdResult) -> Option<Parsed> {
+    let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return .None } }
+    .Some(p)
+}
+
+fn issue_output_flags(p: Parsed, mut r: CmdResult) -> Option<(str, str)> {
+    let out = p.value("output", "text").clone()
+    let jq = p.value("jq", "").clone()
+    if out != "text" && out != "json" {
+        r.fail("invalid argument \"$out\" for \"-F, --output\" flag: must be one of [text json]")
+        return .None
+    }
+    if p.has("jq") && out != "json" {
+        r.fail("using --jq requires --output=json (got \"$out\")")
+        return .None
+    }
+    .Some((out, jq))
+}
+
+fn issue_show_help(p: Parsed, text: str, mut r: CmdResult) -> bool {
+    if p.help() {
+        r.write(text)
+        return true
+    }
+    false
+}
+
+// ---------- generic helpers ----------
+
+fn issue_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+fn issue_sub_uint(s: str, start: u64, count: u64) -> Option<i64> {
+    if start + count > s.len() { return .None }
+    let n: i64 = 0
+    let i = start
+    while i < start + count {
+        let c = s.byte(i)
+        if !issue_digit(c) { return .None }
+        n = n * 10 + (c - '0').to_i64()
+        i += 1
+    }
+    .Some(n)
+}
+
+fn issue_floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0 && ((r < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+fn issue_days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y_in - 1 } else { y_in }
+    let era = if y >= 0 { y } else { y - 399 } / 400
+    let yoe = y - era * 400
+    let mp = m + (if m > 2 { -3 } else { 9 })
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+fn issue_civil_from_days(z_in: i64) -> (i64, i64, i64) {
+    let z = z_in + 719468
+    let era = if z >= 0 { z } else { z - 146096 } / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yy = if m <= 2 { y + 1 } else { y }
+    (yy, m, d)
+}
+
+fn issue_is_leap(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+fn issue_days_in_month(y: i64, m: i64) -> i64 {
+    if m == 2 {
+        if issue_is_leap(y) { 29 } else { 28 }
+    } else if m == 4 || m == 6 || m == 9 || m == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+fn issue_parse_rfc3339_parts(s: str) -> Option<(i64, i64)> {
+    let t = s.trim().clone()
+    if t.len() < 10 { return .None }
+    if t.byte(4) != '-' || t.byte(7) != '-' { return .None }
+    let .Some(y) = issue_sub_uint(t, 0, 4) else { return .None }
+    let .Some(mo) = issue_sub_uint(t, 5, 2) else { return .None }
+    let .Some(da) = issue_sub_uint(t, 8, 2) else { return .None }
+    if mo < 1 || mo > 12 || da < 1 || da > issue_days_in_month(y, mo) { return .None }
+    let h: i64 = 0
+    let mi: i64 = 0
+    let sec: i64 = 0
+    let tz_off: i64 = 0
+    if t.len() >= 19 && (t.byte(10) == 'T' || t.byte(10) == 't' || t.byte(10) == ' ') {
+        if t.byte(13) != ':' || t.byte(16) != ':' { return .None }
+        let .Some(hh) = issue_sub_uint(t, 11, 2) else { return .None }
+        let .Some(mm) = issue_sub_uint(t, 14, 2) else { return .None }
+        let .Some(ss) = issue_sub_uint(t, 17, 2) else { return .None }
+        if hh > 23 || mm > 59 || ss > 60 { return .None }
+        h = hh
+        mi = mm
+        sec = ss
+        let pos = 19
+        if pos < t.len() {
+            let c = t.byte(pos)
+            if c == '+' || c == '-' {
+                if pos + 5 < t.len() {
+                    let .Some(oh) = issue_sub_uint(t, pos + 1, 2) else { return .None }
+                    let .Some(om) = issue_sub_uint(t, pos + 4, 2) else { return .None }
+                    let off = oh * 3600 + om * 60
+                    if c == '+' { tz_off = off } else { tz_off = 0 - off }
+                }
+            }
+        }
+    }
+    let days = issue_days_from_civil(y, mo, da)
+    let epoch = days * 86400 + h * 3600 + mi * 60 + sec - tz_off
+    .Some((epoch, tz_off))
+}
+
+fn issue_parse_rfc3339(s: str) -> Option<i64> {
+    match issue_parse_rfc3339_parts(s) {
+        .Some((epoch, _)) => .Some(epoch),
+        .None => .None,
+    }
+}
+
+fn issue_zone_byte(d: [u8], at: u64) -> u8 {
+    if at < d.len() { d[at] } else { 0 }
+}
+
+fn issue_zone_u32(d: [u8], at: u64) -> i64 {
+    let v: i64 = 0
+    let i: u64 = 0
+    while i < 4 {
+        v = v * 256 + issue_zone_byte(d, at + i).to_i64()
+        i += 1
+    }
+    v
+}
+
+@overflow(wrap) fn issue_zone_i64(d: [u8], at: u64) -> i64 {
+    let v: i64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        v = v * 256 + issue_zone_byte(d, at + i).to_i64()
+        i += 1
+    }
+    v
+}
+
+/// Local UTC offset in seconds for `epoch`, read from the system TZif file.
+fn issue_local_offset(epoch: i64) -> i64 needs { std.sys.Fs, std.sys.Env } {
+    let tz = env_text("TZ")
+    let path = if tz == "" {
+        "/etc/localtime".clone()
+    } else if tz == "UTC" || tz == "GMT" || tz == "Z" || tz == "Etc/UTC" {
+        return 0
+    } else {
+        let z = if tz.starts_with(":") { tz[1..tz.len()].clone() } else { tz.clone() }
+        if z.starts_with("/") {
+            z
+        } else {
+            "/usr/share/zoneinfo/${z}"
+        }
+    }
+    let bytes = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return 0,
+    }
+    let d: [u8] = bytes.view_of()
+    if d.len() < 44 { return 0 }
+    if issue_zone_byte(d, 0) != 84 || issue_zone_byte(d, 1) != 90 || issue_zone_byte(d, 2) != 105 || issue_zone_byte(d, 3) != 102 { return 0 }
+    let ver = issue_zone_byte(d, 4)
+    let timecnt: i64 = 0
+    let typecnt: i64 = 0
+    let cnt_isut = issue_zone_u32(d, 20)
+    let cnt_isstd = issue_zone_u32(d, 24)
+    let cnt_leap = issue_zone_u32(d, 28)
+    let cnt_time = issue_zone_u32(d, 32)
+    let cnt_type = issue_zone_u32(d, 36)
+    let cnt_char = issue_zone_u32(d, 40)
+    let data_off: u64 = 0
+    let tsize: u64 = 4
+    if ver == '2' || ver == '3' || ver == '4' {
+        let v1len = cnt_time * 4 + cnt_time + cnt_type * 6 + cnt_char + cnt_leap * 8 + cnt_isstd + cnt_isut
+        let h2 = 44 + v1len.to_u64()
+        if h2 + 44 > d.len() { return 0 }
+        if issue_zone_byte(d, h2) != 84 || issue_zone_byte(d, h2 + 1) != 90 || issue_zone_byte(d, h2 + 2) != 105 || issue_zone_byte(d, h2 + 3) != 102 { return 0 }
+        timecnt = issue_zone_u32(d, h2 + 32)
+        typecnt = issue_zone_u32(d, h2 + 36)
+        data_off = h2 + 44
+        tsize = 8
+    } else {
+        timecnt = cnt_time
+        typecnt = cnt_type
+        data_off = 44
+        tsize = 4
+    }
+    if typecnt <= 0 { return 0 }
+    if data_off > d.len() { return 0 }
+    if timecnt < 0 { timecnt = 0 }
+    let trans_off = data_off
+    let idx_off = trans_off + timecnt.to_u64() * tsize
+    let info_off = idx_off + timecnt.to_u64()
+    if info_off + typecnt.to_u64() * 6 > d.len() { return 0 }
+    let type_idx: i64 = 0
+    let i: i64 = 0
+    while i < timecnt {
+        let at = trans_off + i.to_u64() * tsize
+        let tv = if tsize == 8 { issue_zone_i64(d, at) } else { issue_zone_u32(d, at) }
+        if tv <= epoch {
+            type_idx = issue_zone_byte(d, idx_off + i.to_u64()).to_i64()
+        } else {
+            break
+        }
+        i += 1
+    }
+    let ti = if type_idx >= 0 && type_idx < typecnt { type_idx } else { 0 }
+    let tinfo = info_off + ti.to_u64() * 6
+    let mut_off = issue_zone_u32(d, tinfo)
+    let off = if mut_off >= 2147483648 { mut_off - 4294967296 } else { mut_off }
+    off
+}
+
+fn issue_pad2(n: i64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+fn issue_pad4(n: i64) -> str {
+    if n < 10 {
+        "000${n}"
+    } else if n < 100 {
+        "00${n}"
+    } else if n < 1000 {
+        "0${n}"
+    } else {
+        "${n}"
+    }
+}
+
+fn issue_format_utc(epoch: i64) -> str {
+    let days = issue_floor_div(epoch, 86400)
+    let rem = epoch - days * 86400
+    let (y, m, d) = issue_civil_from_days(days)
+    let h = rem / 3600
+    let mi = (rem % 3600) / 60
+    let sec = rem % 60
+    "${issue_pad4(y)}-${issue_pad2(m)}-${issue_pad2(d)}T${issue_pad2(h)}:${issue_pad2(mi)}:${issue_pad2(sec)}Z"
+}
+
+fn issue_format_with_offset(epoch: i64, off: i64) -> str {
+    let local = epoch + off
+    let days = issue_floor_div(local, 86400)
+    let rem = local - days * 86400
+    let (y, m, d) = issue_civil_from_days(days)
+    let h = rem / 3600
+    let mi = (rem % 3600) / 60
+    let sec = rem % 60
+    let suffix = if off == 0 {
+        "Z".clone()
+    } else {
+        let a = if off < 0 { 0 - off } else { off }
+        let oh = a / 3600
+        let om = (a % 3600) / 60
+        let sign = if off < 0 { "-".clone() } else { "+".clone() }
+        "${sign}${issue_pad2(oh)}:${issue_pad2(om)}"
+    }
+    "${issue_pad4(y)}-${issue_pad2(m)}-${issue_pad2(d)}T${issue_pad2(h)}:${issue_pad2(mi)}:${issue_pad2(sec)}${suffix}"
+}
+
+fn issue_now_epoch() -> i64 needs { std.sys.Fs } {
+    let btime: i64 = 0
+    let stat = read_file_text("/proc/stat") ?? ""
+    for raw in stat.lines() {
+        let line = raw.trim().clone()
+        if line.starts_with("btime ") {
+            let rest = line[6..line.len()].trim().clone()
+            match parse_i64(rest) {
+                .Some(n) => btime = n,
+                .None => (),
+            }
+        }
+    }
+    let up: i64 = 0
+    let uptime = read_file_text("/proc/uptime") ?? ""
+    let t = uptime.trim().clone()
+    if t.len() > 0 {
+        let dot = t.find(".") ?? t.len()
+        let sp = t.find(" ") ?? t.len()
+        let cut = if dot < sp { dot } else { sp }
+        let ip = t[0..cut].clone()
+        match parse_i64(ip) {
+            .Some(n) => up = n,
+            .None => (),
+        }
+    }
+    if btime > 0 { return btime + up }
+    0
+}
+
+fn issue_add_months(y: i64, m: i64, d: i64, add: i64) -> (i64, i64, i64) {
+    let total = y * 12 + (m - 1) + add
+    let ny = issue_floor_div(total, 12)
+    let nm = total - ny * 12 + 1
+    let maxd = issue_days_in_month(ny, nm)
+    let nd = if d > maxd { maxd } else { d }
+    (ny, nm, nd)
+}
+
+fn issue_parse_date_value(raw: str, now: i64) -> Option<(i64, i64)> needs { std.sys.Fs, std.sys.Env } {
+    let s = raw.trim().clone()
+    if s.len() == 0 { return .None }
+    // Relative date: [sign]digits unit.
+    let last = s.byte(s.len() - 1)
+    if last == 'd' || last == 'w' || last == 'm' || last == 'y' {
+        let body = s[0..s.len() - 1].clone()
+        if body.len() > 0 {
+            let neg = body.byte(0) == '-'
+            let pos = body.byte(0) == '+'
+            let digits = if neg || pos { body[1..body.len()].clone() } else { body.clone() }
+            if digits.len() > 0 {
+                let ok = true
+                for c in std.bytes.of_str(digits.clone()) {
+                    if !issue_digit(c) { ok = false }
+                }
+                if ok {
+                    let .Some(amt) = parse_i64(digits) else { return .None }
+                    let amount = if neg { 0 - amt } else { amt }
+                    if amount < -9999 || amount > 9999 { return .None }
+                    let off_now = issue_local_offset(now)
+                    let now_local = now + off_now
+                    let now_day = issue_floor_div(now_local, 86400)
+                    let (y, m, d) = issue_civil_from_days(now_day)
+                    let target: (i64, i64, i64) = if last == 'd' {
+                        let (ty, tm, td) = issue_civil_from_days(now_day + amount)
+                        (ty, tm, td)
+                    } else if last == 'w' {
+                        let (ty, tm, td) = issue_civil_from_days(now_day + 7 * amount)
+                        (ty, tm, td)
+                    } else if last == 'm' {
+                        issue_add_months(y, m, d, amount)
+                    } else {
+                        issue_add_months(y, m, d, 12 * amount)
+                    }
+                    let (ty, tm, td) = target
+                    let days = issue_days_from_civil(ty, tm, td)
+                    let approx = days * 86400
+                    let off = issue_local_offset(approx)
+                    return .Some((approx - off, off))
+                }
+            }
+        }
+        return .None
+    }
+    // Absolute date YYYY-MM-DD.
+    if s.len() == 10 && s.byte(4) == '-' && s.byte(7) == '-' {
+        let .Some(y) = issue_sub_uint(s, 0, 4) else { return .None }
+        let .Some(mo) = issue_sub_uint(s, 5, 2) else { return .None }
+        let .Some(da) = issue_sub_uint(s, 8, 2) else { return .None }
+        if mo < 1 || mo > 12 || da < 1 || da > issue_days_in_month(y, mo) { return .None }
+        let days = issue_days_from_civil(y, mo, da)
+        let approx = days * 86400
+        let off = issue_local_offset(approx)
+        return .Some((approx - off, off))
+    }
+    issue_parse_rfc3339_parts(s)
+}
+
+fn issue_date_flag(p: Parsed, flag: str, mut r: CmdResult) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if !p.has(flag) { return .Some("".clone()) }
+    let raw = p.value(flag, "").clone()
+    let now = issue_now_epoch()
+    match issue_parse_date_value(raw, now) {
+        .Some((ep, off)) => .Some(issue_format_with_offset(ep, off)),
+        .None => {
+            r.fail("invalid argument \"$raw\" for \"--${flag}\" flag: must be a date (YYYY-MM-DD), an RFC 3339 timestamp, or a relative date such as -7d, 2w, -1m, or 1y")
+            .None
+        },
+    }
+}
+
+fn issue_time_ago(created: i64, now: i64) -> str {
+    let ago = now - created
+    if ago < 60 { return "less than a minute ago" }
+    if ago < 3600 { return issue_ago_text(ago / 60, "minute") }
+    if ago < 86400 { return issue_ago_text(ago / 3600, "hour") }
+    let days = (ago / 3600) / 24
+    if ago < 30 * 86400 { return issue_ago_text(days, "day") }
+    if ago < 365 * 86400 { return issue_ago_text(days / 30, "month") }
+    issue_ago_text(days / 365, "year")
+}
+
+fn issue_ago_text(n: i64, unit: str) -> str {
+    if n == 1 {
+        "about 1 ${unit} ago"
+    } else {
+        "about ${n} ${unit}s ago"
+    }
+}
+
+fn issue_plural_name(name: str, n: i64) -> str {
+    let t = name.trim().clone()
+    if n == 1 { t } else { "${t}s" }
+}
+
+// ---------- HTTP ----------
+
+fn issue_call(t: Target, method: str, path: str, move body: Body, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    let reply = try { api_call(t, method, path, move body, [])? } catch { NetErr { message } => { r.fail(message); return .None } }
+    if !status_ok(reply) {
+        r.fail(reply_cause(reply))
+        return .None
+    }
+    .Some(reply)
+}
+
+fn issue_get(t: Target, path: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    issue_call(t, "GET", path, Body.None, mut r)
+}
+
+fn issue_post_json(t: Target, path: str, json: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    issue_call(t, "POST", path, Body.Json { data: json.clone() }, mut r)
+}
+
+fn issue_put_json(t: Target, path: str, json: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    issue_call(t, "PUT", path, Body.Json { data: json.clone() }, mut r)
+}
+
+fn issue_delete_call(t: Target, path: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    issue_call(t, "DELETE", path, Body.None, mut r)
+}
+
+fn issue_trim_ts(s: str) -> str {
+    if !s.ends_with("Z") { return s.clone() }
+    let dot = s.find(".") ?? s.len()
+    if dot >= s.len() - 1 || dot < 10 { return s.clone() }
+    if s.byte(dot + 1) < '0' || s.byte(dot + 1) > '9' { return s.clone() }
+    let head = s[0..dot].clone()
+    let frac = s[dot + 1..s.len() - 1].clone()
+    let done = false
+    while !done && frac.len() > 0 {
+        if frac.byte(frac.len() - 1) == '0' {
+            frac = frac[0..frac.len() - 1].clone()
+        } else {
+            done = true
+        }
+    }
+    if frac.len() == 0 { "${head}Z" } else { "$head.${frac}Z" }
+}
+
+fn issue_time_key(k: str) -> bool {
+    k.ends_with("_at") || k == "authored_date" || k == "committed_date" || k == "last_activity_on"
+}
+
+fn issue_norm_generic(v: J) -> J {
+    match v {
+        .Arr(xs) => {
+            let out: Vec<J> = []
+            for x in xs { out.push(issue_norm_generic(x)) }
+            .Arr(out)
+        },
+        .Obj(ps) => {
+            let out: Vec<Pair> = []
+            for p in ps {
+                let k = p.key.clone()
+                let nv = issue_norm_generic(p.val)
+                let skip = false
+                if k == "locked" {
+                    if nv is .Bool(false) { skip = true }
+                } else if k == "commands_changes" {
+                    if nv is .Obj(zs) {
+                        if zs.len() == 0 { skip = true }
+                    }
+                }
+                if !skip {
+                    match nv {
+                        .Str(s) => {
+                            if issue_time_key(k.clone()) {
+                                out.push(Pair { key: k, val: J.Str(issue_trim_ts(s)) })
+                            } else {
+                                out.push(Pair { key: k, val: J.Str(s) })
+                            }
+                        },
+                        other => out.push(Pair { key: k, val: other }),
+                    }
+                }
+            }
+            .Obj(out)
+        },
+        other => other.clone(),
+    }
+}
+
+fn issue_field(ps: [Pair], key: str) -> J {
+    for p in ps { if p.key == key { return p.val.clone() } }
+    .Null
+}
+
+fn issue_val_or(ps: [Pair], key: str, fallback: J) -> J {
+    let v = issue_field(ps, key)
+    match v {
+        .Null => fallback,
+        other => other,
+    }
+}
+
+fn issue_resolved_by(v: J) -> J {
+    let empty = J.Str("".clone())
+    match v {
+        .Obj(ps) => {
+            J.Obj([
+                Pair { key: "id".clone(), val: issue_val_or(ps, "id", .Int(0)) },
+                Pair { key: "username".clone(), val: issue_val_or(ps, "username", J.Str("".clone())) },
+                Pair { key: "email".clone(), val: issue_val_or(ps, "email", J.Str("".clone())) },
+                Pair { key: "name".clone(), val: issue_val_or(ps, "name", J.Str("".clone())) },
+                Pair { key: "state".clone(), val: issue_val_or(ps, "state", J.Str("".clone())) },
+                Pair { key: "avatar_url".clone(), val: issue_val_or(ps, "avatar_url", J.Str("".clone())) },
+                Pair { key: "web_url".clone(), val: issue_val_or(ps, "web_url", J.Str("".clone())) },
+            ])
+        },
+        _ => {
+            J.Obj([
+                Pair { key: "id".clone(), val: .Int(0) },
+                Pair { key: "username".clone(), val: J.Str("".clone()) },
+                Pair { key: "email".clone(), val: J.Str("".clone()) },
+                Pair { key: "name".clone(), val: J.Str("".clone()) },
+                Pair { key: "state".clone(), val: J.Str("".clone()) },
+                Pair { key: "avatar_url".clone(), val: J.Str("".clone()) },
+                Pair { key: "web_url".clone(), val: J.Str("".clone()) },
+            ])
+        },
+    }
+}
+
+fn issue_norm_note(v: J) -> J {
+    match v {
+        .Obj(ps) => {
+            let out: Vec<Pair> = []
+            let has_rb = false
+            for p in ps {
+                let k = p.key.clone()
+                let nv = issue_norm_generic(p.val)
+                let skip = false
+                if k == "commands_changes" {
+                    if nv is .Obj(zs) {
+                        if zs.len() == 0 { skip = true }
+                    }
+                }
+                if k == "resolved_by" {
+                    has_rb = true
+                    out.push(Pair { key: k, val: issue_resolved_by(nv) })
+                    continue
+                }
+                if !skip {
+                    match nv {
+                        .Str(s) => {
+                            if issue_time_key(k.clone()) {
+                                out.push(Pair { key: k, val: J.Str(issue_trim_ts(s)) })
+                            } else {
+                                out.push(Pair { key: k, val: J.Str(s) })
+                            }
+                        },
+                        other => out.push(Pair { key: k, val: other }),
+                    }
+                }
+            }
+            if !has_rb {
+                out.push(Pair { key: "resolved_by".clone(), val: issue_resolved_by(J.Null) })
+            }
+            .Obj(out)
+        },
+        other => issue_norm_generic(other),
+    }
+}
+
+fn issue_norm_issue(v: J) -> J {
+    match v {
+        .Arr(xs) => {
+            let out: Vec<J> = []
+            for x in xs { out.push(issue_norm_issue(x)) }
+            .Arr(out)
+        },
+        .Obj(ps) => {
+            let out: Vec<Pair> = []
+            for p in ps {
+                let k = p.key.clone()
+                if k == "type" { continue }
+                if k == "Notes" {
+                    match p.val {
+                        .Arr(xs) => {
+                            let ns: Vec<J> = []
+                            for x in xs { ns.push(issue_norm_note(x)) }
+                            out.push(Pair { key: k, val: .Arr(ns) })
+                        },
+                        other => out.push(Pair { key: k, val: issue_norm_generic(other) }),
+                    }
+                    continue
+                }
+                let nv = issue_norm_generic(p.val)
+                match nv {
+                    .Str(s) => {
+                        if issue_time_key(k.clone()) {
+                            out.push(Pair { key: k, val: J.Str(issue_trim_ts(s)) })
+                        } else {
+                            out.push(Pair { key: k, val: J.Str(s) })
+                        }
+                    },
+                    other => out.push(Pair { key: k, val: other }),
+                }
+            }
+            .Obj(out)
+        },
+        other => issue_norm_generic(other),
+    }
+}
+
+fn issue_emit_raw(reply: Reply, jq: str, mut r: CmdResult) {
+    let raw = reply.body.view_of()
+    if raw.len() == 0 {
+        let nul: [u8] = [110, 117, 108, 108]
+        match emit_json_raw(nul, jq, mut r.out) {
+            .None => (),
+            .Some(msg) => r.fail(msg),
+        }
+        return
+    }
+    let parsed: Option<J> = try { .Some(parse_json(raw, false)?) } catch { BadJson { .. } => .None }
+    match parsed {
+        .Some(j) => {
+            match emit_json_value(issue_norm_issue(j), jq, mut r.out) {
+                .None => (),
+                .Some(msg) => r.fail(msg),
+            }
+        },
+        .None => {
+            match emit_json_raw(raw, jq, mut r.out) {
+                .None => (),
+                .Some(msg) => r.fail(msg),
+            }
+        },
+    }
+}
+
+fn issue_lookup_user(t: Target, name: str, mut r: CmdResult) -> Option<i64> needs { http.Client } {
+    if name == "@me" {
+        let .Some(reply) = issue_get(t, "user", mut r) else { return .None }
+        let .Some(j) = reply_json(reply) else { r.fail("invalid JSON response"); return .None }
+        let id = j_int(j, "id")
+        if id <= 0 { r.fail("failed to find user by name: $name"); return .None }
+        return .Some(id)
+    }
+    let q = query_from_pairs([("per_page".clone(), "30".clone()), ("username".clone(), name.clone())])
+    let path = "users?$q"
+    let .Some(reply) = issue_get(t, path, mut r) else { return .None }
+    let .Some(j) = reply_json(reply) else { r.fail("invalid JSON response"); return .None }
+    let users: Vec<J> = match j { .Arr(xs) => xs, _ => [] }
+    if users.len() != 1 { r.fail("failed to find user by name: $name"); return .None }
+    let id = j_int(users[0], "id")
+    if id <= 0 { r.fail("failed to find user by name: $name"); return .None }
+    .Some(id)
+}
+
+fn issue_milestone_id(t: Target, proj: str, m: str, mut r: CmdResult) -> Option<i64> needs { http.Client } {
+    match parse_i64(m) {
+        .Some(n) => return .Some(n),
+        .None => (),
+    }
+    let q = query_from_pairs([("include_parent_milestones".clone(), "true".clone()), ("per_page".clone(), "30".clone()), ("title".clone(), m.clone())])
+    let path = "${proj}/milestones?$q"
+    let .Some(reply) = issue_get(t, path, mut r) else { return .None }
+    let .Some(j) = reply_json(reply) else { r.fail("invalid JSON response"); return .None }
+    let arr: Vec<J> = match j { .Arr(xs) => xs, _ => [] }
+    if arr.len() != 1 { r.fail("failed to find milestone by title: $m"); return .None }
+    let id = j_int(arr[0], "id")
+    if id == 0 { r.fail("failed to find milestone by title: $m"); return .None }
+    .Some(id)
+}
+
+// ---------- issue argument resolution ----------
+
+fn issue_url_parts(arg: str) -> Option<(str, str, i64)> {
+    let lower = ascii_lower(arg)
+    let scheme_end: u64 = 0
+    if lower.starts_with("https://") {
+        scheme_end = 8
+    } else if lower.starts_with("http://") {
+        scheme_end = 7
+    } else {
+        return .None
+    }
+    let rest = arg[scheme_end..arg.len()].clone()
+    let slash = rest.find("/") ?? return .None
+    let authority = rest[0..slash].clone()
+    let at = authority.rfind("@") ?? authority.len()
+    let host_raw = if at < authority.len() { authority[at + 1..authority.len()].clone() } else { authority.clone() }
+    let host = ascii_lower(host_raw)
+    let tail = rest[slash..rest.len()].clone()
+    let q = tail.find("?") ?? tail.len()
+    let f = tail.find("#") ?? tail.len()
+    let cut = if q < f { q } else { f }
+    let path = tail[0..cut].clone()
+    let p = path.clone()
+    while p.ends_with("/") { p = p[0..p.len() - 1].clone() }
+    let segs = p.split("/")
+    let issues_at: i64 = -1
+    for i in 0..segs.len() {
+        if segs[i] == "issues" || segs[i] == "work_items" {
+            issues_at = i.to_i64()
+            break
+        }
+    }
+    if issues_at < 0 { return .None }
+    let idx = issues_at.to_u64()
+    let iid: i64 = 0
+    let i = idx + 1
+    while i < segs.len() {
+        let seg = segs[i].clone()
+        if seg.len() > 0 && seg != "incident" {
+            match parse_i64(seg) {
+                .Some(n) => {
+                    iid = n
+                    break
+                },
+                .None => (),
+            }
+        }
+        i += 1
+    }
+    if iid <= 0 { return .None }
+    let parts: Vec<str> = []
+    for j in 0..idx {
+        let seg = segs[j].clone()
+        if seg.len() > 0 && seg != "-" { parts.push(seg) }
+    }
+    if parts.len() < 2 { return .None }
+    let full = std.text.join(parts, "/")
+    .Some((host, full, iid))
+}
+
+fn issue_resolve_arg(cfg: Config, repo_flag: str, arg: str, mut r: CmdResult) -> Option<issue_ref> needs { std.sys.Env, std.sys.Fs } {
+    let raw = arg.trim().clone()
+    let lower = ascii_lower(raw)
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let pars = issue_url_parts(raw)
+        let (host, full, iid) = match pars {
+            .Some(x) => x,
+            .None => {
+                r.fail("invalid issue format: \"$raw\"")
+                return .None
+            },
+        }
+        let t = target_for(cfg, full, host)
+        return .Some(issue_ref { target: t, full, iid })
+    }
+    let numtxt = if raw.starts_with("#") { raw[1..raw.len()].clone() } else { raw.clone() }
+    let iid = match parse_i64(numtxt) {
+        .Some(n) => n,
+        .None => 0,
+    }
+    if iid <= 0 {
+        r.fail("invalid issue format: \"$raw\"")
+        return .None
+    }
+    let repoo = resolve_repo(cfg, repo_flag)
+    let repo = match repoo {
+        .Some(x) => x,
+        .None => {
+            r.fail("could not determine base repository")
+            return .None
+        },
+    }
+    let t = target_for(cfg, repo_flag, "")
+    .Some(issue_ref { target: t, full: repo.full.clone(), iid })
+}
+
+fn issue_resolve_arg_list(cfg: Config, repo_flag: str, rest: [str], mut r: CmdResult) -> Option<Vec<issue_ref>> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let out: Vec<issue_ref> = []
+    for w in rest {
+        for part in w.split(",") {
+            let a = part.trim().clone()
+            if a.len() > 0 {
+                let refo = issue_resolve_arg(cfg, repo_flag, a, mut r)
+                match refo {
+                    .Some(x) => out.push(x),
+                    .None => return .None,
+                }
+            }
+        }
+    }
+    if out.len() == 0 {
+        r.fail("requires at least 1 arg(s), only received 0")
+        return .None
+    }
+    .Some(out)
+}
+
+// ---------- issue JSON field helpers ----------
+
+fn issue_labels_text(v: J) -> str {
+    let names: Vec<str> = []
+    for x in j_arr(v, "labels") {
+        match x {
+            .Str(s) => {
+                if s.len() > 0 { names.push(s.clone()) }
+            },
+            .Obj(_) => {
+                let n = j_str(x, "name")
+                if n.len() > 0 { names.push(n) }
+            },
+            _ => (),
+        }
+    }
+    std.text.join(names, ", ")
+}
+
+fn issue_assignees_text(v: J) -> str {
+    let names: Vec<str> = []
+    for x in j_arr(v, "assignees") {
+        let u = j_str(x, "username")
+        if u.len() > 0 { names.push(u) }
+    }
+    std.text.join(names, ", ")
+}
+
+fn issue_assignees_ids(v: J) -> Vec<i64> {
+    let ids: Vec<i64> = []
+    for x in j_arr(v, "assignees") {
+        let id = j_int(x, "id")
+        if id > 0 { ids.push(id) }
+    }
+    ids
+}
+
+fn issue_note_author(n: J) -> str {
+    let a = j_get(n, "author")
+    j_str(a, "username")
+}
+
+fn issue_note_time(n: J) -> str {
+    let t = j_str(n, "created_at")
+    if t.len() < 19 { return t.clone() }
+    let date_part = t[0..10].clone()
+    let time_part = t[11..19].clone()
+    let frac = ""
+    let dot = t.find(".") ?? t.len()
+    if dot >= 19 && dot < t.len() - 1 {
+        let end_at = t.find("Z") ?? t.len()
+        let plus = t.find("+") ?? end_at
+        let minus = t.find("-") ?? end_at
+        let mut_end = end_at
+        if plus > dot && plus < mut_end { mut_end = plus }
+        if minus > dot && minus < mut_end { mut_end = minus }
+        let f = t[dot + 1..mut_end].clone()
+        let done = false
+        while !done && f.len() > 0 {
+            if f.byte(f.len() - 1) == '0' {
+                f = f[0..f.len() - 1].clone()
+            } else {
+                done = true
+            }
+        }
+        frac = f
+    }
+    let suffix = if frac.len() > 0 { ".${frac}" } else { "".clone() }
+    "${date_part} ${time_part}${suffix} +0000 UTC"
+}
+
+fn issue_raw_time_ago(s: str, now: i64) -> str {
+    if s.len() == 0 { return "".clone() }
+    match issue_parse_rfc3339(s) {
+        .Some(ep) => issue_time_ago(ep, now),
+        .None => "".clone(),
+    }
+}
+
+fn issue_issue_url(v: J) -> str {
+    j_str(v, "web_url")
+}
+
+// ---------- table ----------
+
+fn issue_disp_width(s: str) -> u64 {
+    let d: [u8] = s
+    let i: u64 = 0
+    let w: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if c < 0x80 { i += 1; w += 1 }
+        else if c & 0xE0 == 0xC0 { i += 2; w += 1 }
+        else if c & 0xF0 == 0xE0 { i += 3; w += 1 }
+        else if c & 0xF8 == 0xF0 { i += 4; w += 2 }
+        else { i += 1; w += 1 }
+    }
+    w
+}
+
+fn issue_write_table_row(mut r: CmdResult, row: Vec<str>, widths: Vec<u64>) {
+    let split: Vec<Vec<str>> = []
+    let lc: u64 = 1
+    for cell in row {
+        let lines: Vec<str> = []
+        for p in cell.split("\n") { lines.push(p.clone()) }
+        if lines.len() > lc { lc = lines.len() }
+        split.push(lines)
+    }
+    for li in 0..lc {
+        let line_out = std.bytes.Bytes.new()
+        for ci in 0..split.len() {
+            if ci > 0 { line_out.push_byte(9) }
+            let lns = split[ci].clone()
+            if li < lns.len() {
+                line_out.push_str(lns[li].clone())
+            } else {
+                for _ in 0..widths[ci] { line_out.push_byte(' ') }
+            }
+        }
+        line_out.push_byte(10)
+        r.out.push_bytes(line_out.view_of())
+    }
+}
+
+fn issue_write_table(mut r: CmdResult, header: Vec<str>, rows: Vec<Vec<str>>) {
+    let widths: Vec<u64> = []
+    for _ in 0..header.len() { widths.push(0) }
+    for c in 0..header.len() {
+        for ln in header[c].split("\n") {
+            let w = issue_disp_width(ln)
+            if w > widths[c] { widths[c] = w }
+        }
+    }
+    for row in rows {
+        for c in 0..row.len() {
+            for ln in row[c].split("\n") {
+                let w = issue_disp_width(ln)
+                if w > widths[c] { widths[c] = w }
+            }
+        }
+    }
+    // tableprinter caps columns 1.. to fit the 80-column terminal when the table is wider.
+    let num_cols = widths.len()
+    if num_cols > 1 {
+        let sep: u64 = num_cols - 1
+        let total: u64 = sep
+        for w in widths { total += w }
+        if total > 80 && widths[0] + sep < 80 {
+            let avail = 80 - widths[0] - sep
+            for col in 1..num_cols {
+                let ac = avail / (num_cols - 1)
+                if ac > widths[col] { avail += ac - widths[col] }
+            }
+            for col in 1..num_cols {
+                let ac = avail / (num_cols - 1)
+                if widths[col] > ac { widths[col] = ac }
+            }
+        }
+    }
+    issue_write_table_row(mut r, header.clone(), widths.clone())
+    for row in rows {
+        issue_write_table_row(mut r, row.clone(), widths.clone())
+    }
+}
+
+// ---------- list ----------
+
+fn issue_run_list(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("repo", 'R'))
+    specs.push(val("output", 'O'))
+    specs.push(val("output-format", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(val("group", 'g'))
+    specs.push(sw("all", 'A'))
+    specs.push(sw("closed", 'c'))
+    specs.push(sw("opened", 0))
+    specs.push(val("label", 'l'))
+    specs.push(val("not-label", 0))
+    specs.push(val("assignee", 'a'))
+    specs.push(val("not-assignee", 0))
+    specs.push(val("author", 0))
+    specs.push(val("not-author", 0))
+    specs.push(val("milestone", 'm'))
+    specs.push(val("search", 0))
+    specs.push(val("in", 0))
+    specs.push(val("order", 'o'))
+    specs.push(val("sort", 'S'))
+    specs.push(val("sort", 's'))
+    specs.push(val("page", 'p'))
+    specs.push(val("per-page", 'P'))
+    specs.push(sw("confidential", 'C'))
+    specs.push(val("created-after", 0))
+    specs.push(val("created-before", 0))
+    specs.push(val("updated-after", 0))
+    specs.push(val("updated-before", 0))
+    specs.push(val("closed-after", 0))
+    specs.push(val("closed-before", 0))
+    specs.push(val("due-after", 0))
+    specs.push(val("due-before", 0))
+    specs.push(val("issue-type", 't'))
+    specs.push(val("my-reaction", 0))
+    specs.push(val("epic", 'e'))
+    specs.push(val("iteration", 'i'))
+    specs.push(sw("mine", 'M'))
+    let .Some(p) = issue_parse(words, specs, mut r) else { return r.clone() }
+    if issue_show_help(p, ISSUE_LIST_HELP, mut r) { return r.clone() }
+    let .Some((out, jq)) = issue_output_flags(p, mut r) else { return r.clone() }
+
+    let repo_flag = p.value("repo", "").clone()
+    let group_flag = p.value("group", "").clone()
+    let group_name = ""
+    if repo_flag == "" {
+        if group_flag != "" {
+            group_name = group_flag.clone()
+        } else {
+            group_name = env_text("GITLAB_GROUP")
+        }
+    }
+    let use_group = group_name != ""
+    let repo_full = "".clone()
+    if !use_group {
+        let repo_opt = resolve_repo(cfg, repo_flag)
+        match repo_opt {
+            .Some(repo) => repo_full = repo.full.clone(),
+            .None => {
+                r.fail("could not determine base repository")
+                return r.clone()
+            },
+        }
+    }
+    let t = target_for(cfg, repo_flag, "")
+    let repo_title = if use_group { group_name.clone() } else { repo_full.clone() }
+
+    let all = p.bool_of("all")
+    let closed = p.bool_of("closed")
+    let state = if all { "all".clone() } else if closed { "closed".clone() } else { "opened".clone() }
+    let qualifier = if all { "".clone() } else if closed { "closed".clone() } else { "open".clone() }
+
+    let assignee = p.value("assignee", "").clone()
+    let not_assignee = p.value("not-assignee", "").clone()
+    if assignee != "" && not_assignee != "" {
+        r.fail("flags --assignee and --not-assignee are mutually exclusive")
+        return r.clone()
+    }
+    let author = p.value("author", "").clone()
+    let not_author = p.value("not-author", "").clone()
+    if author != "" && not_author != "" {
+        r.fail("flags --author and --not-author are mutually exclusive")
+        return r.clone()
+    }
+    let asg = if assignee == "" && p.bool_of("mine") { "@me".clone() } else { assignee.clone() }
+
+    let page = p.u64_of("page", 1)
+    let page_eff = if page == 0 { 1 } else { page }
+    let per_page = p.u64_of("per-page", 30)
+    let per_eff = if per_page == 0 { 30 } else { per_page }
+
+    let qpairs: Vec<(str, str)> = []
+    qpairs.push(("state".clone(), state.clone()))
+    qpairs.push(("in".clone(), p.value("in", "title,description").clone()))
+    qpairs.push(("order_by".clone(), p.value("order", "created_at").clone()))
+    qpairs.push(("sort".clone(), p.value("sort", "desc").clone()))
+    qpairs.push(("page".clone(), "${page_eff}"))
+    qpairs.push(("per_page".clone(), "${per_eff}"))
+
+    let labels = p.sliced("label")
+    if labels.len() > 0 {
+        qpairs.push(("labels".clone(), std.text.join(labels, ",")))
+    }
+    let not_labels = p.sliced("not-label")
+    if not_labels.len() > 0 {
+        qpairs.push(("not[labels]".clone(), std.text.join(not_labels, ",")))
+    }
+    if asg != "" {
+        if asg == "@none" {
+            qpairs.push(("assignee_id".clone(), "None".clone()))
+        } else if asg == "@any" {
+            qpairs.push(("assignee_id".clone(), "Any".clone()))
+        } else {
+            let .Some(uid) = issue_lookup_user(t, asg, mut r) else { return r.clone() }
+            qpairs.push(("assignee_id".clone(), "${uid}"))
+        }
+    }
+    if not_assignee != "" {
+        let .Some(uid) = issue_lookup_user(t, not_assignee, mut r) else { return r.clone() }
+        qpairs.push(("not[assignee_id]".clone(), "${uid}"))
+    }
+    if author != "" {
+        let .Some(uid) = issue_lookup_user(t, author, mut r) else { return r.clone() }
+        qpairs.push(("author_id".clone(), "${uid}"))
+    }
+    if not_author != "" {
+        let .Some(uid) = issue_lookup_user(t, not_author, mut r) else { return r.clone() }
+        qpairs.push(("not[author_id]".clone(), "${uid}"))
+    }
+    let milestone = p.value("milestone", "").clone()
+    if milestone != "" { qpairs.push(("milestone".clone(), milestone)) }
+    let search = p.value("search", "").clone()
+    if search != "" { qpairs.push(("search".clone(), search)) }
+    let issue_type = p.value("issue-type", "").clone()
+    if issue_type != "" { qpairs.push(("issue_type".clone(), issue_type.clone())) }
+    let my_reaction = p.value("my-reaction", "").clone()
+    if my_reaction != "" { qpairs.push(("my_reaction_emoji".clone(), my_reaction)) }
+    if p.bool_of("confidential") {
+        qpairs.push(("confidential".clone(), "true".clone()))
+    }
+    let iteration = p.u64_of("iteration", 0)
+    if iteration != 0 { qpairs.push(("iteration_id".clone(), "${iteration}")) }
+
+    let v = issue_date_flag(p, "created-after", mut r)
+    let .Some(v) = v else { return r.clone() }
+    if v != "" { qpairs.push(("created_after".clone(), v)) }
+    let v = issue_date_flag(p, "created-before", mut r)
+    let .Some(v) = v else { return r.clone() }
+    if v != "" { qpairs.push(("created_before".clone(), v)) }
+    let v = issue_date_flag(p, "updated-after", mut r)
+    let .Some(v) = v else { return r.clone() }
+    if v != "" { qpairs.push(("updated_after".clone(), v)) }
+    let v = issue_date_flag(p, "updated-before", mut r)
+    let .Some(v) = v else { return r.clone() }
+    if v != "" { qpairs.push(("updated_before".clone(), v)) }
+    let v = issue_date_flag(p, "closed-after", mut r)
+    let .Some(v) = v else { return r.clone() }
+    if v != "" { qpairs.push(("closed_after".clone(), v)) }
+    let v = issue_date_flag(p, "closed-before", mut r)
+    let .Some(v) = v else { return r.clone() }
+    if v != "" { qpairs.push(("closed_before".clone(), v)) }
+    let v = issue_date_flag(p, "due-after", mut r)
+    let .Some(v) = v else { return r.clone() }
+    if v != "" { qpairs.push(("due_after".clone(), v)) }
+    let v = issue_date_flag(p, "due-before", mut r)
+    let .Some(v) = v else { return r.clone() }
+    if v != "" { qpairs.push(("due_before".clone(), v)) }
+
+    let base = if use_group {
+        "${group_path(group_name)}/issues"
+    } else {
+        "projects/${pct_encode(repo_full)}/issues"
+    }
+    let path = "${base}?${query_from_pairs(qpairs)}"
+    let .Some(reply) = issue_get(t, path, mut r) else { return r.clone() }
+
+    if out == "json" {
+        issue_emit_raw(reply, jq, mut r)
+        return r.clone()
+    }
+
+    let .Some(j) = reply_json(reply) else {
+        r.fail("invalid JSON response")
+        return r.clone()
+    }
+    let issues: Vec<J> = match j { .Arr(xs) => xs, _ => [] }
+
+    let fmt = p.value("output-format", "details").clone()
+    if fmt == "ids" {
+        for it in issues { r.writeln("${j_int(it, "iid")}") }
+        return r.clone()
+    }
+    if fmt == "urls" {
+        for it in issues { r.writeln(issue_issue_url(it)) }
+        return r.clone()
+    }
+
+    let total_i: i64 = 0
+    let xt1 = reply.headers.get("X-Total")
+    let xt2 = reply.headers.get("x-total")
+    let xt = match xt1 {
+        .Some(s) => s.clone(),
+        .None => match xt2 {
+            .Some(s) => s.clone(),
+            .None => "".clone(),
+        },
+    }
+    if xt != "" {
+        match parse_u64(xt) {
+            .Some(n) => total_i = n.to_i64(),
+            .None => (),
+        }
+    }
+    let count = issues.len()
+    let itype = if issue_type == "" { "issue".clone() } else { issue_type.clone() }
+    let name_base = if qualifier == "" { itype.clone() } else { "${qualifier} ${itype}" }
+    let name_num = if total_i != 0 { total_i } else { count.to_i64() }
+    let name_pl = issue_plural_name(name_base, name_num)
+    let page_info = if total_i != 0 { "${count} of ${total_i}" } else { "${count}" }
+    let title = if count > 0 {
+        "Showing ${page_info} ${name_pl} in ${repo_title} that match your search. (Page ${page_eff})\n"
+    } else {
+        "No ${name_pl} match your search in ${repo_title}.\n"
+    }
+    r.write(title)
+    r.write("\n")
+
+    let now = issue_now_epoch()
+    if count > 0 {
+        let rows: Vec<Vec<str>> = []
+        for it in issues {
+            let iid = j_int(it, "iid")
+            let ititle = j_str(it, "title")
+            let labels_text = issue_labels_text(it)
+            let labels_cell = if labels_text != "" { "(${labels_text})" } else { "".clone() }
+            let created = issue_raw_time_ago(j_str(it, "created_at"), now)
+            rows.push(["#${iid}".clone(), ititle.clone(), labels_cell.clone(), created.clone()])
+        }
+        issue_write_table(mut r, ["ID".clone(), "Title".clone(), "Labels".clone(), "Created at".clone()], rows)
+    }
+    r.write("\n")
+    r.clone()
+}
+
+// ---------- view ----------
+
+fn issue_raw_view(v: J, notes: Vec<J>, show_comments: bool, show_system: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("title:\t${j_str(v, "title")}\n")
+    let st = j_str(v, "state")
+    let st_text = if st == "opened" {
+        "open".clone()
+    } else if st == "locked" {
+        "locked".clone()
+    } else {
+        st.clone()
+    }
+    out.push_str("state:\t${st_text}\n")
+    let author = j_get(v, "author")
+    out.push_str("author:\t${j_str(author, "username")}\n")
+    out.push_str("labels:\t${issue_labels_text(v)}\n")
+    out.push_str("comments:\t${j_int(v, "user_notes_count")}\n")
+    out.push_str("assignees:\t${issue_assignees_text(v)}\n")
+    let ms = j_get(v, "milestone")
+    if ms is .Null {
+    } else {
+        out.push_str("milestone:\t${j_str(ms, "title")}\n")
+    }
+    let ts = j_get(v, "time_stats")
+    if ts is .Null {
+    } else {
+        let est = j_str(ts, "human_time_estimate")
+        if est != "" { out.push_str("time_estimate:\t${est}\n") }
+        let spent = j_str(ts, "human_total_time_spent")
+        if spent != "" { out.push_str("time_spent:\t${spent}\n") }
+    }
+    out.push_str("--\n")
+    out.push_str(j_str(v, "description"))
+    out.push_str("\n")
+    if show_comments {
+        out.push_str("\n--\ncomments/notes:\n\n")
+        if notes.len() > 0 {
+            for n in notes {
+                if j_bool(n, "system") {
+                    if !show_system { continue }
+                    out.push_str("${issue_note_author(n)} ${j_str(n, "body")} ${issue_note_time(n)}\n\n")
+                } else {
+                    out.push_str("${issue_note_author(n)} commented ${issue_note_time(n)}\n${j_str(n, "body")}\n\n")
+                }
+            }
+        } else {
+            let rawtype = j_str(v, "issue_type")
+            let itype = if rawtype == "" { "issue".clone() } else { rawtype.clone() }
+            out.push_str("There are no comments on this ${itype}.\n")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn issue_notes_path(proj: str, iid: i64, page: u64, per_page: u64) -> str {
+    let q = query_from_pairs([("page".clone(), "${page}"), ("per_page".clone(), "${per_page}"), ("sort".clone(), "asc".clone())])
+    "${proj}/issues/${iid}/notes?$q"
+}
+
+fn issue_fetch_notes(t: Target, proj: str, iid: i64, page: u64, per_page: u64, mut r: CmdResult) -> Option<Vec<J>> needs { http.Client } {
+    let path = issue_notes_path(proj, iid, page, per_page)
+    let .Some(reply) = issue_get(t, path, mut r) else { return .None }
+    let .Some(j) = reply_json(reply) else { r.fail("invalid JSON response"); return .None }
+    let arr: Vec<J> = match j { .Arr(xs) => xs, _ => [] }
+    .Some(arr)
+}
+
+fn issue_run_view(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = issue_common_specs()
+    specs.push(sw("comments", 'c'))
+    specs.push(sw("system-logs", 's'))
+    specs.push(val("page", 'p'))
+    specs.push(val("per-page", 'P'))
+    specs.push(sw("web", 'w'))
+    let .Some(p) = issue_parse(words, specs, mut r) else { return r.clone() }
+    if issue_show_help(p, ISSUE_VIEW_HELP, mut r) { return r.clone() }
+    let .Some((out, jq)) = issue_output_flags(p, mut r) else { return r.clone() }
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return r.clone()
+    }
+    let arg = p.rest[0].clone()
+    let repo_flag = p.value("repo", "").clone()
+    let .Some(iref) = issue_resolve_arg(cfg, repo_flag, arg, mut r) else { return r.clone() }
+    let proj = "projects/${pct_encode(iref.full)}"
+    let path = "${proj}/issues/${iref.iid}"
+    let .Some(reply) = issue_get(iref.target, path, mut r) else { return r.clone() }
+
+    if p.bool_of("web") {
+        let .Some(j) = reply_json(reply) else {
+            r.fail("invalid JSON response")
+            return r.clone()
+        }
+        r.writeln(j_str(j, "web_url"))
+        return r.clone()
+    }
+    let show_comments = p.bool_of("comments")
+    let show_system = p.bool_of("system-logs")
+    let notes: Vec<J> = []
+    if show_comments {
+        let npage = p.u64_of("page", 1)
+        let npage_eff = if npage == 0 { 1 } else { npage }
+        let nper = p.u64_of("per-page", 100)
+        let nper_eff = if nper == 0 { 100 } else { nper }
+        let .Some(ns) = issue_fetch_notes(iref.target, proj, iref.iid, npage_eff, nper_eff, mut r) else { return r.clone() }
+        notes = ns
+    }
+    if out == "json" {
+        if show_comments {
+            let .Some(issue_j) = reply_json(reply) else {
+                r.fail("invalid JSON response")
+                return r.clone()
+            }
+            let issue_copy = issue_j.clone()
+            let combined = match issue_copy {
+                .Obj(ps) => {
+                    let outps = ps.clone()
+                    outps.push(Pair { key: "Notes".clone(), val: .Arr(notes.clone()) })
+                    J.Obj(outps)
+                },
+                _ => issue_j.clone(),
+            }
+            match emit_json_value(issue_norm_issue(combined), jq, mut r.out) {
+                .None => (),
+                .Some(msg) => r.fail(msg),
+            }
+        } else {
+            issue_emit_raw(reply, jq, mut r)
+        }
+        return r.clone()
+    }
+    let .Some(v) = reply_json(reply) else {
+        r.fail("invalid JSON response")
+        return r.clone()
+    }
+    let text = issue_raw_view(v, notes, show_comments, show_system)
+    r.write(text)
+    r.clone()
+}
+
+// ---------- stdin / files ----------
+
+fn issue_stdin_text() -> str needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    let done = false
+    while !done {
+        let n = try { std.sys.Stdio.read_in(mut b)? } catch { std.sys.IoError { .. } => { done = true; 0 } }
+        if n == 0 { done = true }
+    }
+    b.to_str() ?? ""
+}
+
+fn issue_read_file_or_stdin(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    if path == "-" {
+        return .Some(issue_stdin_text())
+    }
+    read_file_text(path)
+}
+
+// ---------- create ----------
+
+fn issue_run_create(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = issue_common_specs()
+    specs.push(val("title", 't'))
+    specs.push(val("description", 'd'))
+    specs.push(val("description-file", 0))
+    specs.push(val("label", 'l'))
+    specs.push(val("assignee", 'a'))
+    specs.push(val("milestone", 'm'))
+    specs.push(sw("confidential", 'c'))
+    specs.push(val("due-date", 0))
+    specs.push(sw("web", 'w'))
+    specs.push(sw("yes", 'y'))
+    specs.push(sw("no-editor", 0))
+    specs.push(val("epic", 0))
+    specs.push(val("issue-type", 0))
+    specs.push(val("linked-mr", 0))
+    specs.push(val("related-issue", 0))
+    specs.push(val("linked-issues", 0))
+    specs.push(val("link-type", 0))
+    specs.push(val("weight", 0))
+    specs.push(val("template", 0))
+    specs.push(val("time-estimate", 'e'))
+    specs.push(val("time-spent", 's'))
+    specs.push(sw("recover", 0))
+    specs.push(val("attach", 0))
+    let .Some(p) = issue_parse(words, specs, mut r) else { return r.clone() }
+    if issue_show_help(p, ISSUE_CREATE_HELP, mut r) { return r.clone() }
+    let .Some((out, jq)) = issue_output_flags(p, mut r) else { return r.clone() }
+
+    let repo_flag = p.value("repo", "").clone()
+    let repo_opt = resolve_repo(cfg, repo_flag)
+    let repo = match repo_opt {
+        .Some(x) => x,
+        .None => {
+            r.fail("could not determine base repository")
+            return r.clone()
+        },
+    }
+    let t = target_for(cfg, repo_flag, "")
+    let proj = "projects/${pct_encode(repo.full)}"
+
+    let title = p.value("title", "").clone()
+    let has_title = p.has("title")
+    let desc = p.value("description", "").clone()
+    let has_desc = p.has("description")
+    let has_template = p.has("template")
+    let has_desc_file = p.has("description-file")
+    if !(has_title && (has_desc || has_template || has_desc_file)) {
+        r.fail("'--title' and '--description' (or '--template' or '--attach') required for non-interactive mode")
+        return r.clone()
+    }
+    let body_desc = desc.clone()
+    if has_desc_file {
+        let fpath = p.value("description-file", "").clone()
+        match issue_read_file_or_stdin(fpath) {
+            .Some(txt) => body_desc = txt.trim().clone(),
+            .None => {
+                r.fail("failed to read description file: $fpath")
+                return r.clone()
+            },
+        }
+    } else if has_template {
+        let tname = p.value("template", "").clone()
+        let pwd = env_text("PWD")
+        let cand1 = if tname.starts_with("/") { tname.clone() } else { "${pwd}/.gitlab/issue_templates/${tname}" }
+        let cand2 = if tname.ends_with(".md") { cand1.clone() } else { "${cand1}.md" }
+        let txt = "".clone()
+        if file_exists(tname) {
+            txt = read_file_text(tname) ?? ""
+        } else if file_exists(cand2) {
+            txt = read_file_text(cand2) ?? ""
+        } else if file_exists(cand1) {
+            txt = read_file_text(cand1) ?? ""
+        }
+        if txt == "" {
+            r.fail("template \"${tname}\" not found in .gitlab/issue_templates/")
+            return r.clone()
+        }
+        body_desc = txt.trim().clone()
+    }
+
+    if p.bool_of("web") {
+        let q = query_from_pairs([("issue[title]".clone(), title.clone()), ("issue[description]".clone(), body_desc.clone())])
+        r.writeln("${t.scheme}://${t.host}/${repo.full}/-/issues/new?${q}")
+        return r.clone()
+    }
+
+    let labels = p.sliced("label")
+    let assignees = p.sliced("assignee")
+    let ids: Vec<i64> = []
+    for a in assignees {
+        let .Some(uid) = issue_lookup_user(t, a, mut r) else { return r.clone() }
+        ids.push(uid)
+    }
+    let milestone_val = p.value("milestone", "").clone()
+    let milestone_id: i64 = 0
+    if milestone_val != "" {
+        let .Some(mid) = issue_milestone_id(t, proj, milestone_val, mut r) else { return r.clone() }
+        milestone_id = mid
+    }
+
+    let pairs: Vec<Pair> = []
+    pairs.push(Pair { key: "title".clone(), val: .Str(title.clone()) })
+    pairs.push(Pair { key: "description".clone(), val: .Str(body_desc.clone()) })
+    if p.bool_of("confidential") {
+        pairs.push(Pair { key: "confidential".clone(), val: .Bool(true) })
+    }
+    if ids.len() > 0 {
+        let ids_j: Vec<J> = []
+        for id in ids { ids_j.push(.Int(id)) }
+        pairs.push(Pair { key: "assignee_ids".clone(), val: .Arr(ids_j) })
+    }
+    if milestone_id != 0 {
+        pairs.push(Pair { key: "milestone_id".clone(), val: .Int(milestone_id) })
+    }
+    pairs.push(Pair { key: "labels".clone(), val: .Str(std.text.join(labels, ",")) })
+    let due = p.value("due-date", "").clone()
+    if due != "" {
+        pairs.push(Pair { key: "due_date".clone(), val: .Str(due.clone()) })
+    }
+    let itype = p.value("issue-type", "").clone()
+    if itype != "" {
+        pairs.push(Pair { key: "issue_type".clone(), val: .Str(itype.clone()) })
+    }
+    let linked_mr = p.u64_of("linked-mr", 0)
+    if linked_mr != 0 {
+        pairs.push(Pair { key: "merge_request_to_resolve_discussions_of".clone(), val: .Int(linked_mr.to_i64()) })
+    }
+    let epic = p.u64_of("epic", 0)
+    if epic != 0 {
+        pairs.push(Pair { key: "epic_id".clone(), val: .Int(epic.to_i64()) })
+    }
+    let weight = p.u64_of("weight", 0)
+    if weight != 0 {
+        pairs.push(Pair { key: "weight".clone(), val: .Int(weight.to_i64()) })
+    }
+    let body = issue_pairs_json(pairs)
+    let .Some(reply) = issue_post_json(t, "${proj}/issues", body, mut r) else { return r.clone() }
+    let .Some(issue_j) = reply_json(reply) else {
+        r.fail("invalid JSON response")
+        return r.clone()
+    }
+    let links: Vec<str> = []
+    for x in p.sliced("linked-issues") { links.push(x.clone()) }
+    for x in p.sliced("related-issue") { links.push(x.clone()) }
+    if links.len() > 0 {
+        let new_iid = j_int(issue_j, "iid")
+        let link_type = p.value("link-type", "relates_to").clone()
+        for li in links {
+            let lpairs: Vec<Pair> = []
+            lpairs.push(Pair { key: "target_project_id".clone(), val: .Null })
+            lpairs.push(Pair { key: "target_issue_iid".clone(), val: .Str(li.clone()) })
+            lpairs.push(Pair { key: "link_type".clone(), val: .Str(link_type.clone()) })
+            let lbody = issue_pairs_json(lpairs)
+            let lpath = "${proj}/issues/${new_iid}/links"
+            match issue_post_json(t, lpath, lbody, mut r) {
+                .Some(_) => (),
+                .None => return r.clone(),
+            }
+        }
+    }
+    if out == "json" {
+        issue_emit_raw(reply, jq, mut r)
+        return r.clone()
+    }
+    r.writeln(issue_issue_url(issue_j))
+    r.clone()
+}
+
+// ---------- note ----------
+
+fn issue_run_note_create(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = issue_common_specs()
+    specs.push(val("message", 'm'))
+    specs.push(sw("internal", 0))
+    specs.push(sw("unique", 0))
+    specs.push(val("file", 0))
+    specs.push(val("attach", 0))
+    let .Some(p) = issue_parse(words, specs, mut r) else { return r.clone() }
+    if issue_show_help(p, ISSUE_NOTE_HELP, mut r) { return r.clone() }
+    let .Some((out, jq)) = issue_output_flags(p, mut r) else { return r.clone() }
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return r.clone()
+    }
+    let body = p.value("message", "").clone()
+    if body.trim().len() == 0 && p.has("file") {
+        let fp = p.value("file", "").clone()
+        match issue_read_file_or_stdin(fp) {
+            .Some(txt) => body = txt.trim().clone(),
+            .None => {
+                r.fail("failed to read file: $fp")
+                return r.clone()
+            },
+        }
+    }
+    if body.trim().len() == 0 {
+        r.fail("aborted: note is empty")
+        return r.clone()
+    }
+    let repo_flag = p.value("repo", "").clone()
+    let .Some(iref) = issue_resolve_arg(cfg, repo_flag, p.rest[0], mut r) else { return r.clone() }
+    let proj = "projects/${pct_encode(iref.full)}"
+    let .Some(ireply) = issue_get(iref.target, "${proj}/issues/${iref.iid}", mut r) else { return r.clone() }
+    let .Some(issue_j) = reply_json(ireply) else {
+        r.fail("invalid JSON response")
+        return r.clone()
+    }
+    let issue_url = issue_issue_url(issue_j)
+    if p.bool_of("unique") {
+        let .Some(notes) = issue_fetch_notes(iref.target, proj, iref.iid, 1, 100, mut r) else { return r.clone() }
+        let found_id: i64 = 0
+        for n in notes {
+            if !j_bool(n, "system") && j_str(n, "body") == body {
+                found_id = j_int(n, "id")
+            }
+        }
+        if found_id > 0 {
+            if out == "json" {
+                let npairs: Vec<Pair> = []
+                npairs.push(Pair { key: "id".clone(), val: .Int(found_id) })
+                npairs.push(Pair { key: "body".clone(), val: .Str(body.clone()) })
+                let obj = J.Obj(npairs)
+                match emit_json_value(obj, jq, mut r.out) {
+                    .None => (),
+                    .Some(msg) => r.fail(msg),
+                }
+            } else {
+                r.writeln("${issue_url}#note_${found_id}")
+            }
+            return r.clone()
+        }
+    }
+    let npairs: Vec<Pair> = []
+    npairs.push(Pair { key: "body".clone(), val: .Str(body.clone()) })
+    if p.bool_of("internal") {
+        npairs.push(Pair { key: "internal".clone(), val: .Bool(true) })
+    }
+    let njson = issue_pairs_json(npairs)
+    let .Some(reply) = issue_post_json(iref.target, "${proj}/issues/${iref.iid}/notes", njson, mut r) else { return r.clone() }
+    if out == "json" {
+        issue_emit_raw(reply, jq, mut r)
+        return r.clone()
+    }
+    let .Some(note_j) = reply_json(reply) else {
+        r.fail("invalid JSON response")
+        return r.clone()
+    }
+    let nid = j_int(note_j, "id")
+    r.writeln("${issue_url}#note_${nid}")
+    r.clone()
+}
+
+fn issue_run_note_update(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = issue_common_specs()
+    specs.push(val("message", 'm'))
+    let .Some(p) = issue_parse(words, specs, mut r) else { return r.clone() }
+    if issue_show_help(p, ISSUE_NOTE_HELP, mut r) { return r.clone() }
+    let .Some((out, jq)) = issue_output_flags(p, mut r) else { return r.clone() }
+    if p.rest.len() < 1 || p.rest.len() > 2 {
+        r.fail("accepts between 1 and 2 arg(s), received ${p.rest.len()}")
+        return r.clone()
+    }
+    let issue_arg = p.rest[0].clone()
+    let note_id: i64 = 0
+    if p.rest.len() == 2 {
+        let nv = p.rest[1].clone()
+        let n = parse_i64(nv) ?? 0
+        if n <= 0 {
+            r.fail("invalid note ID: \"$nv\"")
+            return r.clone()
+        }
+        note_id = n
+    } else {
+        let a = issue_arg.clone()
+        let at = a.find("#note_") ?? a.len()
+        if at >= a.len() {
+            r.fail("missing note ID: pass <issue-id> <note-id>, or the comment's URL")
+            return r.clone()
+        }
+        let nv = a[at + 6..a.len()].clone()
+        let n = parse_i64(nv) ?? 0
+        if n <= 0 {
+            r.fail("invalid note ID: \"$nv\"")
+            return r.clone()
+        }
+        note_id = n
+    }
+    let msg = p.value("message", "").clone()
+    if msg.trim().len() == 0 {
+        r.fail("aborted: note is empty")
+        return r.clone()
+    }
+    let repo_flag = p.value("repo", "").clone()
+    let .Some(iref) = issue_resolve_arg(cfg, repo_flag, issue_arg, mut r) else { return r.clone() }
+    let proj = "projects/${pct_encode(iref.full)}"
+    let .Some(ireply) = issue_get(iref.target, "${proj}/issues/${iref.iid}", mut r) else { return r.clone() }
+    let .Some(issue_j) = reply_json(ireply) else {
+        r.fail("invalid JSON response")
+        return r.clone()
+    }
+    let issue_url = issue_issue_url(issue_j)
+    let npairs: Vec<Pair> = []
+    npairs.push(Pair { key: "body".clone(), val: .Str(msg.clone()) })
+    let njson = issue_pairs_json(npairs)
+    let upath = "${proj}/issues/${iref.iid}/notes/${note_id}"
+    let .Some(reply) = issue_put_json(iref.target, upath, njson, mut r) else { return r.clone() }
+    if out == "json" {
+        issue_emit_raw(reply, jq, mut r)
+        return r.clone()
+    }
+    r.writeln("${issue_url}#note_${note_id}")
+    r.clone()
+}
+
+fn issue_run_note_list(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = issue_common_specs()
+    specs.push(val("page", 'p'))
+    specs.push(val("per-page", 'P'))
+    let .Some(p) = issue_parse(words, specs, mut r) else { return r.clone() }
+    if issue_show_help(p, ISSUE_NOTE_HELP, mut r) { return r.clone() }
+    let .Some((out, jq)) = issue_output_flags(p, mut r) else { return r.clone() }
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return r.clone()
+    }
+    let repo_flag = p.value("repo", "").clone()
+    let .Some(iref) = issue_resolve_arg(cfg, repo_flag, p.rest[0], mut r) else { return r.clone() }
+    let proj = "projects/${pct_encode(iref.full)}"
+    let page = p.u64_of("page", 1)
+    let page_eff = if page == 0 { 1 } else { page }
+    let per = p.u64_of("per-page", 100)
+    let per_eff = if per == 0 { 100 } else { per }
+    let path = issue_notes_path(proj, iref.iid, page_eff, per_eff)
+    let .Some(reply) = issue_get(iref.target, path, mut r) else { return r.clone() }
+    if out == "json" {
+        issue_emit_raw(reply, jq, mut r)
+        return r.clone()
+    }
+    let .Some(j) = reply_json(reply) else {
+        r.fail("invalid JSON response")
+        return r.clone()
+    }
+    let notes: Vec<J> = match j { .Arr(xs) => xs, _ => [] }
+    for n in notes {
+        if j_bool(n, "system") {
+            r.write("${issue_note_author(n)} ${j_str(n, "body")} ${issue_note_time(n)}\n\n")
+        } else {
+            r.write("${issue_note_author(n)} commented ${issue_note_time(n)}\n${j_str(n, "body")}\n\n")
+        }
+    }
+    r.clone()
+}
+
+// ---------- state changes: close / reopen ----------
+
+fn issue_simple_parse(words: [str], help: str, cfg: Config, mut r: CmdResult) -> Option<(str, str, Vec<issue_ref>)> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = issue_common_specs()
+    let .Some(p) = issue_parse(words, specs, mut r) else { return .None }
+    if issue_show_help(p, help, mut r) { return .None }
+    let .Some((out, jq)) = issue_output_flags(p, mut r) else { return .None }
+    let repo_flag = p.value("repo", "").clone()
+    let .Some(refs) = issue_resolve_arg_list(cfg, repo_flag, p.rest, mut r) else { return .None }
+    .Some((out, jq, refs))
+}
+
+fn issue_run_state(words: [str], cfg: Config, reopen: bool, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let help = if reopen { ISSUE_REOPEN_HELP } else { ISSUE_CLOSE_HELP }
+    let .Some((out, jq, refs)) = issue_simple_parse(words, help, cfg, mut r) else { return r.clone() }
+    let event = if reopen { "reopen".clone() } else { "close".clone() }
+    let bpairs: Vec<Pair> = []
+    bpairs.push(Pair { key: "state_event".clone(), val: .Str(event.clone()) })
+    let bjson = issue_pairs_json(bpairs)
+    for iref in refs {
+        let proj = "projects/${pct_encode(iref.full)}"
+        let ipath = "${proj}/issues/${iref.iid}"
+        let .Some(ireply) = issue_get(iref.target, ipath, mut r) else { return r.clone() }
+        let .Some(ij) = reply_json(ireply) else {
+            r.fail("invalid JSON response")
+            return r.clone()
+        }
+        let cur_iid = j_int(ij, "iid")
+        let .Some(reply) = issue_put_json(iref.target, ipath, bjson, mut r) else { return r.clone() }
+        if out == "json" {
+            issue_emit_raw(reply, jq, mut r)
+            continue
+        }
+        let out_j = match reply_json(reply) {
+            .Some(x) => x,
+            .None => ij.clone(),
+        }
+        let riid = j_int(out_j, "iid")
+        let rid = if riid > 0 { riid } else { cur_iid }
+        let url = issue_issue_url(out_j)
+        if reopen {
+            r.write("- Reopening issue...\n")
+            r.write("✔ Reopened issue #${rid}.\n")
+            r.write("${url}\n")
+        } else {
+            r.write("- Closing issue...\n")
+            r.write("✔ Closed issue #${rid}\n")
+            r.write("${url}\n")
+        }
+    }
+    r.clone()
+}
+
+fn issue_run_close(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    issue_run_state(words, cfg, false, mut r)
+}
+
+fn issue_run_reopen(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    issue_run_state(words, cfg, true, mut r)
+}
+
+// ---------- delete ----------
+
+fn issue_run_delete(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some((out, jq, refs)) = issue_simple_parse(words, ISSUE_DELETE_HELP, cfg, mut r) else { return r.clone() }
+    for iref in refs {
+        let proj = "projects/${pct_encode(iref.full)}"
+        let ipath = "${proj}/issues/${iref.iid}"
+        let .Some(_) = issue_get(iref.target, ipath, mut r) else { return r.clone() }
+        let .Some(reply) = issue_delete_call(iref.target, ipath, mut r) else { return r.clone() }
+        if out == "json" {
+            issue_emit_raw(reply, jq, mut r)
+        } else {
+            r.write("✔ Issue deleted.\n")
+        }
+    }
+    r.clone()
+}
+
+// ---------- subscribe / unsubscribe ----------
+
+fn issue_run_subscribe(words: [str], cfg: Config, subscribe: bool, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let help = if subscribe { ISSUE_SUBSCRIBE_HELP } else { ISSUE_UNSUBSCRIBE_HELP }
+    let .Some((out, jq, refs)) = issue_simple_parse(words, help, cfg, mut r) else { return r.clone() }
+    for iref in refs {
+        let proj = "projects/${pct_encode(iref.full)}"
+        let ipath = "${proj}/issues/${iref.iid}"
+        let .Some(ireply) = issue_get(iref.target, ipath, mut r) else { return r.clone() }
+        let .Some(ij) = reply_json(ireply) else {
+            r.fail("invalid JSON response")
+            return r.clone()
+        }
+        let initial_url = issue_issue_url(ij)
+        let action = if subscribe { "subscribe".clone() } else { "unsubscribe".clone() }
+        let sport = "${ipath}/${action}"
+        let reply = try {
+            api_call(iref.target, "POST", sport, Body.None, [])?
+        } catch {
+            NetErr { message } => {
+                r.fail(message)
+                return r.clone()
+            },
+        }
+        if reply.status == 304 {
+            if subscribe {
+                r.write("x You are already subscribed to this issue.\n\n")
+            } else {
+                r.write("x You are not subscribed to this issue.\n\n")
+            }
+            return r.clone()
+        }
+        if !status_ok(reply) {
+            r.fail(reply_error(reply))
+            return r.clone()
+        }
+        if out == "json" {
+            issue_emit_raw(reply, jq, mut r)
+            continue
+        }
+        let url = match reply_json(reply) {
+            .Some(x) => {
+                let u = issue_issue_url(x)
+                if u != "" { u } else { initial_url.clone() }
+            },
+            .None => initial_url.clone(),
+        }
+        if subscribe {
+            r.write("✔ Subscribed\n")
+        } else {
+            r.write("✔ Unsubscribed\n")
+        }
+        r.write("${url}\n")
+    }
+    r.clone()
+}
+
+fn issue_run_sub(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    issue_run_subscribe(words, cfg, true, mut r)
+}
+
+fn issue_run_unsub(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    issue_run_subscribe(words, cfg, false, mut r)
+}
+
+// ---------- update ----------
+
+fn issue_run_update(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = issue_common_specs()
+    specs.push(val("title", 't'))
+    specs.push(val("description", 'd'))
+    specs.push(val("description-file", 0))
+    specs.push(val("label", 'l'))
+    specs.push(val("unlabel", 'u'))
+    specs.push(val("assignee", 'a'))
+    specs.push(sw("unassign", 0))
+    specs.push(val("milestone", 'm'))
+    specs.push(sw("public", 'p'))
+    specs.push(sw("confidential", 'c'))
+    specs.push(sw("yes", 'y'))
+    specs.push(sw("lock-discussion", 0))
+    specs.push(sw("unlock-discussion", 0))
+    specs.push(val("weight", 'w'))
+    specs.push(val("due-date", 0))
+    let .Some(p) = issue_parse(words, specs, mut r) else { return r.clone() }
+    if issue_show_help(p, ISSUE_UPDATE_HELP, mut r) { return r.clone() }
+    let .Some((out, jq)) = issue_output_flags(p, mut r) else { return r.clone() }
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return r.clone()
+    }
+    if p.has("public") && p.has("confidential") {
+        r.fail("--public and --confidential can't be used together")
+        return r.clone()
+    }
+    if p.has("lock-discussion") && p.has("unlock-discussion") {
+        r.fail("--lock-discussion and --unlock-discussion can't be used together")
+        return r.clone()
+    }
+    if p.has("assignee") && p.has("unassign") {
+        r.fail("--assignee and --unassign are mutually exclusive")
+        return r.clone()
+    }
+    let repo_flag = p.value("repo", "").clone()
+    let .Some(iref) = issue_resolve_arg(cfg, repo_flag, p.rest[0], mut r) else { return r.clone() }
+    let proj = "projects/${pct_encode(iref.full)}"
+    let ipath = "${proj}/issues/${iref.iid}"
+    let .Some(ireply) = issue_get(iref.target, ipath, mut r) else { return r.clone() }
+    let .Some(issue_j) = reply_json(ireply) else {
+        r.fail("invalid JSON response")
+        return r.clone()
+    }
+    let initial_url = issue_issue_url(issue_j)
+
+    let actions: Vec<str> = []
+    let pairs: Vec<Pair> = []
+
+    let title = p.value("title", "").clone()
+    if title != "" {
+        actions.push("updated title to \"${title}\"")
+        pairs.push(Pair { key: "title".clone(), val: .Str(title.clone()) })
+    }
+    if p.bool_of("lock-discussion") {
+        actions.push("locked discussion".clone())
+        pairs.push(Pair { key: "discussion_locked".clone(), val: .Bool(true) })
+    }
+    if p.bool_of("unlock-discussion") {
+        actions.push("unlocked discussion".clone())
+        pairs.push(Pair { key: "discussion_locked".clone(), val: .Bool(false) })
+    }
+    if p.has("weight") {
+        let wraw = p.value("weight", "0").clone()
+        let w = parse_i64(wraw) ?? 0
+        if w < 0 {
+            r.fail("weight must be a positive integer or zero")
+            return r.clone()
+        }
+        actions.push("set weight to ${w}")
+        pairs.push(Pair { key: "weight".clone(), val: .Int(w) })
+    }
+    let desc = p.value("description", "").clone()
+    if p.has("description-file") {
+        let fpath = p.value("description-file", "").clone()
+        match issue_read_file_or_stdin(fpath) {
+            .Some(txt) => desc = txt.trim().clone(),
+            .None => {
+                r.fail("failed to read description file: $fpath")
+                return r.clone()
+            },
+        }
+    }
+    if desc != "" {
+        actions.push("updated description".clone())
+        pairs.push(Pair { key: "description".clone(), val: .Str(desc.clone()) })
+    }
+    let labels = p.sliced("label")
+    if labels.len() > 0 {
+        actions.push("added labels ${std.text.join(labels.clone(), " ")}")
+        pairs.push(Pair { key: "add_labels".clone(), val: .Str(std.text.join(labels, ",")) })
+    }
+    let unlabels = p.sliced("unlabel")
+    if unlabels.len() > 0 {
+        actions.push("removed labels ${std.text.join(unlabels.clone(), " ")}")
+        pairs.push(Pair { key: "remove_labels".clone(), val: .Str(std.text.join(unlabels, ",")) })
+    }
+    if p.bool_of("public") {
+        actions.push("made public".clone())
+        pairs.push(Pair { key: "confidential".clone(), val: .Bool(false) })
+    }
+    if p.bool_of("confidential") {
+        actions.push("made confidential".clone())
+        pairs.push(Pair { key: "confidential".clone(), val: .Bool(true) })
+    }
+    if p.has("milestone") {
+        let mval = p.value("milestone", "").clone()
+        if mval != "" {
+            let .Some(mid) = issue_milestone_id(iref.target, proj, mval.clone(), mut r) else { return r.clone() }
+            actions.push("added milestone \"${mval}\"")
+            pairs.push(Pair { key: "milestone_id".clone(), val: .Int(mid) })
+        } else {
+            actions.push("unassigned milestone".clone())
+            pairs.push(Pair { key: "milestone_id".clone(), val: .Int(0) })
+        }
+    }
+    if p.has("unassign") {
+        actions.push("unassigned all users".clone())
+        let zero: Vec<J> = [.Int(0)]
+        pairs.push(Pair { key: "assignee_ids".clone(), val: .Arr(zero) })
+    }
+    if p.has("assignee") {
+        let tokens = p.sliced("assignee")
+        let to_add: Vec<str> = []
+        let to_remove: Vec<str> = []
+        let to_replace: Vec<str> = []
+        for tok in tokens {
+            let t0 = tok.clone()
+            if t0.len() == 0 { continue }
+            if t0.starts_with("+") {
+                to_add.push(t0[1..t0.len()].clone())
+            } else if t0.starts_with("!") || t0.starts_with("-") {
+                to_remove.push(t0[1..t0.len()].clone())
+            } else {
+                to_replace.push(t0.clone())
+            }
+        }
+        if to_replace.len() > 0 && (to_add.len() > 0 || to_remove.len() > 0) {
+            r.fail("mixing relative (+,!,-) and absolute assignments is forbidden")
+            return r.clone()
+        }
+        for a in to_add {
+            if to_remove.contains(a.clone()) {
+                r.fail("element \"${a}\" present in both add and remove, which is forbidden")
+                return r.clone()
+            }
+        }
+        let out_ids: Vec<i64> = []
+        if to_replace.len() > 0 {
+            let quoted: Vec<str> = []
+            for nm in to_replace {
+                let .Some(uid) = issue_lookup_user(iref.target, nm.clone(), mut r) else { return r.clone() }
+                out_ids.push(uid)
+                quoted.push("\"@${nm}\"")
+            }
+            actions.push("assigned to ${std.text.join(quoted, ", ")}")
+        } else if to_add.len() > 0 || to_remove.len() > 0 {
+            let cur = issue_assignees_ids(issue_j)
+            for id in cur { out_ids.push(id) }
+            for nm in to_add {
+                let .Some(uid) = issue_lookup_user(iref.target, nm.clone(), mut r) else { return r.clone() }
+                out_ids.push(uid)
+                actions.push("assigned \"@${nm}\"")
+            }
+            for nm in to_remove {
+                let .Some(uid) = issue_lookup_user(iref.target, nm.clone(), mut r) else { return r.clone() }
+                let kept: Vec<i64> = []
+                let removed = false
+                for id in out_ids {
+                    if id == uid && !removed {
+                        removed = true
+                    } else {
+                        kept.push(id)
+                    }
+                }
+                out_ids = kept
+                actions.push("unassigned \"@${nm}\"")
+            }
+            if out_ids.len() == 0 { out_ids.push(0) }
+        }
+        let ids_j: Vec<J> = []
+        for id in out_ids { ids_j.push(.Int(id)) }
+        pairs.push(Pair { key: "assignee_ids".clone(), val: .Arr(ids_j) })
+    }
+    let due = p.value("due-date", "").clone()
+    if due != "" {
+        actions.push("added due date".clone())
+        pairs.push(Pair { key: "due_date".clone(), val: .Str(due.clone()) })
+    }
+
+    let bjson = issue_pairs_json(pairs)
+    let .Some(reply) = issue_put_json(iref.target, ipath, bjson, mut r) else { return r.clone() }
+    if out == "json" {
+        issue_emit_raw(reply, jq, mut r)
+        return r.clone()
+    }
+    let out_j = match reply_json(reply) {
+        .Some(x) => x,
+        .None => issue_j.clone(),
+    }
+    let url = issue_issue_url(out_j)
+    let final_url = if url != "" { url } else { initial_url.clone() }
+    r.write("- Updating issue #${iref.iid}\n")
+    for a in actions {
+        r.write("✔ ${a}\n")
+    }
+    r.write("${final_url}\n")
+    r.clone()
+}
+
+// ---------- board ----------
+
+fn issue_run_board_list(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = issue_common_specs()
+    let .Some(p) = issue_parse(words, specs, mut r) else { return r.clone() }
+    if issue_show_help(p, ISSUE_BOARD_HELP, mut r) { return r.clone() }
+    let .Some((out, jq)) = issue_output_flags(p, mut r) else { return r.clone() }
+    let repo_flag = p.value("repo", "").clone()
+    let repo_opt = resolve_repo(cfg, repo_flag)
+    let repo = match repo_opt {
+        .Some(x) => x,
+        .None => {
+            r.fail("could not determine base repository")
+            return r.clone()
+        },
+    }
+    let t = target_for(cfg, repo_flag, "")
+    let path = "projects/${pct_encode(repo.full)}/boards"
+    let .Some(reply) = issue_get(t, path, mut r) else { return r.clone() }
+    if out == "json" {
+        issue_emit_raw(reply, jq, mut r)
+        return r.clone()
+    }
+    let .Some(j) = reply_json(reply) else {
+        r.fail("invalid JSON response")
+        return r.clone()
+    }
+    let boards: Vec<J> = match j { .Arr(xs) => xs, _ => [] }
+    if boards.len() > 0 {
+        r.write("ID\tName\n")
+        for b in boards {
+            r.write("${j_int(b, "id")}\t${j_str(b, "name")}\n")
+        }
+    }
+    r.clone()
+}
+
+fn issue_run_board_create(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs = issue_common_specs()
+    specs.push(val("name", 'n'))
+    let .Some(p) = issue_parse(words, specs, mut r) else { return r.clone() }
+    if issue_show_help(p, ISSUE_BOARD_HELP, mut r) { return r.clone() }
+    let .Some((out, jq)) = issue_output_flags(p, mut r) else { return r.clone() }
+    let name = if p.rest.len() > 0 { p.rest[0].clone() } else { p.value("name", "").clone() }
+    if name == "" {
+        r.fail("board name is required")
+        return r.clone()
+    }
+    let repo_flag = p.value("repo", "").clone()
+    let repo_opt = resolve_repo(cfg, repo_flag)
+    let repo = match repo_opt {
+        .Some(x) => x,
+        .None => {
+            r.fail("could not determine base repository")
+            return r.clone()
+        },
+    }
+    let t = target_for(cfg, repo_flag, "")
+    let pairs: Vec<Pair> = []
+    pairs.push(Pair { key: "name".clone(), val: .Str(name.clone()) })
+    let bjson = issue_pairs_json(pairs)
+    let path = "projects/${pct_encode(repo.full)}/boards"
+    let .Some(reply) = issue_post_json(t, path, bjson, mut r) else { return r.clone() }
+    if out == "json" {
+        issue_emit_raw(reply, jq, mut r)
+        return r.clone()
+    }
+    let bname = match reply_json(reply) {
+        .Some(j) => j_str(j, "name"),
+        .None => "".clone(),
+    }
+    r.write("- Creating board\n")
+    r.write("✔ Board created: \"${bname}\"\n")
+    r.clone()
+}
+
+fn issue_run_board(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 {
+        r.write(ISSUE_BOARD_HELP)
+        return r.clone()
+    }
+    let sub = words[0].clone()
+    let rest = issue_tail(words, 1)
+    if sub == "list" || sub == "ls" {
+        return issue_run_board_list(rest, cfg, mut r)
+    }
+    if sub == "create" || sub == "new" {
+        return issue_run_board_create(rest, cfg, mut r)
+    }
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        r.write(ISSUE_BOARD_HELP)
+        return r.clone()
+    }
+    r.fail("unknown command \"$sub\" for \"glab issue board\"")
+    r.clone()
+}
+
+// ---------- entry point ----------
+
+pub fn run_issue(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 {
+        r.write(ISSUE_HELP)
+        return r.clone()
+    }
+    let sub = words[0].clone()
+    let rest = issue_tail(words, 1)
+    if sub == "list" || sub == "ls" {
+        return issue_run_list(rest, cfg, mut r)
+    }
+    if sub == "view" || sub == "show" {
+        return issue_run_view(rest, cfg, mut r)
+    }
+    if sub == "create" || sub == "new" {
+        return issue_run_create(rest, cfg, mut r)
+    }
+    if sub == "note" || sub == "comment" {
+        if rest.len() == 0 {
+            return issue_run_note_create(rest, cfg, mut r)
+        }
+        let nsub = rest[0].clone()
+        if nsub == "update" {
+            return issue_run_note_update(issue_tail(rest, 1), cfg, mut r)
+        }
+        if nsub == "list" || nsub == "ls" {
+            return issue_run_note_list(issue_tail(rest, 1), cfg, mut r)
+        }
+        if nsub == "create" || nsub == "new" {
+            return issue_run_note_create(issue_tail(rest, 1), cfg, mut r)
+        }
+        return issue_run_note_create(rest, cfg, mut r)
+    }
+    if sub == "close" {
+        return issue_run_close(rest, cfg, mut r)
+    }
+    if sub == "reopen" || sub == "open" {
+        return issue_run_reopen(rest, cfg, mut r)
+    }
+    if sub == "update" {
+        return issue_run_update(rest, cfg, mut r)
+    }
+    if sub == "delete" || sub == "del" {
+        return issue_run_delete(rest, cfg, mut r)
+    }
+    if sub == "subscribe" || sub == "sub" {
+        return issue_run_sub(rest, cfg, mut r)
+    }
+    if sub == "unsubscribe" || sub == "unsub" {
+        return issue_run_unsub(rest, cfg, mut r)
+    }
+    if sub == "board" || sub == "boards" {
+        return issue_run_board(rest, cfg, mut r)
+    }
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        r.write(ISSUE_HELP)
+        return r.clone()
+    }
+    r.fail("unknown command \"$sub\" for \"glab issue\"")
+    r.clone()
+}

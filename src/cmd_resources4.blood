@@ -1,0 +1,3129 @@
+﻿/// Additional command groups: container-registry, packages, service-account,
+/// skills, stack, changelog, whatsnew, check-update and help.
+namespace blab
+
+// ---------------------------------------------------------------------------
+// Shared helpers
+// ---------------------------------------------------------------------------
+
+fn res4_parse(words: [str], specs: [FlagSpec], mut r: CmdResult) -> Option<Parsed> {
+    let p = try { parse_flags(words, specs)? } catch { CliErr { message } => { r.fail_usage(message); return .None } }
+    .Some(p)
+}
+
+fn res4_out_check(p: Parsed, default_fmt: str, mut r: CmdResult) -> Option<(str, str)> {
+    let out = p.value("output", default_fmt)
+    let jq = p.value("jq", "")
+    if out != "text" && out != "json" {
+        r.fail("invalid argument \"$out\" for \"-F, --output\" flag: must be one of [text json]")
+        return .None
+    }
+    if p.has("jq") && out != "json" {
+        r.fail("using --jq requires --output=json (got \"$out\")")
+        return .None
+    }
+    .Some((out, jq))
+}
+
+fn res4_with_query(path: str, pairs: Vec<(str, str)>) -> str {
+    let q = query_from_pairs(pairs)
+    if q == "" { path.clone() } else { "$path?$q" }
+}
+
+fn res4_req(t: Target, method: str, path: str, move body: Body, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    let reply = try { api_call(t, method, path, move body, [])? } catch { NetErr { message } => { r.fail(message); return .None } }
+    .Some(reply)
+}
+
+fn res4_req_ok(t: Target, method: str, path: str, move body: Body, what: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    let .Some(reply) = res4_req(t, method, path, move body, mut r) else { return .None }
+    if !status_ok(reply) {
+        let msg = api_error(reply, what) ?? what
+        r.fail(msg)
+        return .None
+    }
+    .Some(reply)
+}
+
+fn res4_get(t: Target, path: str, what: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    res4_req_ok(t, "GET", path, Body.None, what, mut r)
+}
+
+fn res4_delete(t: Target, path: str, what: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    res4_req_ok(t, "DELETE", path, Body.None, what, mut r)
+}
+
+fn res4_post(t: Target, path: str, json: str, what: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    res4_req_ok(t, "POST", path, Body.Json { data: json.clone() }, what, mut r)
+}
+
+fn res4_put(t: Target, path: str, json: str, what: str, mut r: CmdResult) -> Option<Reply> needs { http.Client } {
+    res4_req_ok(t, "PUT", path, Body.Json { data: json.clone() }, what, mut r)
+}
+
+fn res4_emit_raw(reply: Reply, filter: str, mut r: CmdResult) {
+    let raw = reply.body.view_of()
+    if raw.len() == 0 {
+        let nul: [u8] = [110, 117, 108, 108]
+        match emit_json_raw(nul, filter, mut r.out) {
+            .None => (),
+            .Some(msg) => r.fail(msg),
+        }
+        return
+    }
+    match emit_json_raw(raw, filter, mut r.out) {
+        .None => (),
+        .Some(msg) => r.fail(msg),
+    }
+}
+
+fn res4_emit_value(v: J, filter: str, mut r: CmdResult) {
+    match emit_json_value(v, filter, mut r.out) {
+        .None => (),
+        .Some(msg) => r.fail(msg),
+    }
+}
+
+fn res4_proj(cfg: Config, repo_flag: str, mut r: CmdResult) -> Option<(Target, str, str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let t = target_for(cfg, repo_flag, "")
+    let found = resolve_repo(cfg, repo_flag)
+    let .Some(repo) = found else {
+        r.fail("not a git repository. Run this command inside a Git repository, or use -R <group/project> to select a project.")
+        return .None
+    }
+    let full = repo.full.clone()
+    let host = repo.host.clone()
+    let path = project_path(repo)
+    .Some((t, path, full, host))
+}
+
+fn res4_group_target(cfg: Config, group: str) -> (Target, str) needs { std.sys.Env, std.sys.Fs } {
+    let t = target_for(cfg, "", "")
+    (t, group_path(group))
+}
+
+fn res4_j_text(v: J, key: str) -> str {
+    match j_get(v, key) {
+        .Str(s) => s,
+        .Int(n) => "$n",
+        .Num(x) => {
+            let n = x.to_i64()
+            "$n"
+        },
+        .Bool(b) => if b { "true" } else { "false" },
+        _ => "",
+    }
+}
+
+fn res4_j_num_text(v: J, key: str) -> str {
+    match j_get(v, key) {
+        .Int(n) => "$n",
+        .Num(x) => {
+            let n = x.to_i64()
+            "$n"
+        },
+        .Str(s) => s,
+        _ => "",
+    }
+}
+
+fn res4_j_present(v: J, key: str) -> bool {
+    match j_get(v, key) {
+        .Null => false,
+        _ => true,
+    }
+}
+
+fn res4_j_bool(v: J, key: str) -> bool {
+    match j_get(v, key) {
+        .Bool(b) => b,
+        .Str(s) => s == "true",
+        _ => false,
+    }
+}
+
+fn res4_dash(s: str) -> str {
+    if s == "" { "-".clone() } else { s.clone() }
+}
+
+fn res4_json_array(v: J) -> Vec<J> {
+    match v {
+        .Arr(xs) => xs.clone(),
+        _ => [],
+    }
+}
+
+fn res4_total_header(reply: Reply) -> u64 {
+    match reply.headers.get("X-Total") {
+        .Some(v) => parse_u64(v.trim().clone()) ?? 0,
+        .None => 0,
+    }
+}
+
+fn res4_plural(n: u64, word: str) -> str {
+    if n == 1 { word.clone() } else { "${word}s" }
+}
+
+fn res4_list_title(name: str, place: str, page: u64, count: u64, total: u64) -> str {
+    let plural = res4_plural(count, name)
+    let page_info = if page != 0 { "(Page $page)" } else { "" }
+    if total != 0 {
+        let tplural = res4_plural(total, name)
+        return "Showing $count of $total $tplural on $place. $page_info\n"
+    }
+    if count > 0 {
+        return "Showing $count $plural on $place. $page_info\n"
+    }
+    "No $plural available on $place."
+}
+
+fn res4_table_str(rows: Vec<Vec<str>>) -> str {
+    let lines: Vec<str> = []
+    for row in rows {
+        lines.push(std.text.join(row.clone(), "\t"))
+    }
+    std.text.join(lines, "\n")
+}
+
+fn res4_json_obj(pairs: Vec<(str, J)>) -> J {
+    .Obj([Pair { key: k.clone(), val: v.clone() } for (k, v) in pairs])
+}
+
+fn res4_strip_v(s: str) -> str {
+    let t = s.trim().clone()
+    if t.starts_with("v") || t.starts_with("V") { t[1..t.len()].clone() } else { t }
+}
+
+fn res4_version_ok(s: str) -> bool {
+    let t = res4_strip_v(s)
+    if t.len() == 0 { return false }
+    let dash = t.find("-") ?? t.len()
+    let plus = t.find("+") ?? t.len()
+    let cut = if dash < plus { dash } else { plus }
+    let core = t[0..cut].clone()
+    if core.len() == 0 { return false }
+    for part in core.split(".") {
+        match parse_u64(part.trim().clone()) {
+            .Some(_) => (),
+            .None => return false,
+        }
+    }
+    true
+}
+
+fn res4_version_parts(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= s.len() {
+        if i == s.len() || s.byte(i) == '.' {
+            let part = s[start..i].trim().clone()
+            out.push(parse_u64(part) ?? 0)
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+fn res4_version_cmp(a: str, b: str) -> i64 {
+    let sa = res4_strip_v(a)
+    let sb = res4_strip_v(b)
+    let ad = sa.find("-") ?? sa.len()
+    let ap = sa.find("+") ?? sa.len()
+    let ac = if ad < ap { ad } else { ap }
+    let bd = sb.find("-") ?? sb.len()
+    let bp = sb.find("+") ?? sb.len()
+    let bc = if bd < bp { bd } else { bp }
+    let pa = res4_version_parts(sa[0..ac].clone())
+    let pb = res4_version_parts(sb[0..bc].clone())
+    let n = if pa.len() > pb.len() { pa.len() } else { pb.len() }
+    let i: u64 = 0
+    while i < n {
+        let x: u64 = if i < pa.len() { pa[i] } else { 0 }
+        let y: u64 = if i < pb.len() { pb[i] } else { 0 }
+        if x < y { return -1 }
+        if x > y { return 1 }
+        i += 1
+    }
+    let apre = ac < sa.len()
+    let bpre = bc < sb.len()
+    if apre && !bpre { return -1 }
+    if !apre && bpre { return 1 }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// Help
+// ---------------------------------------------------------------------------
+
+const RES4_ROOT_HELP: str = "GLab is an open source GitLab CLI tool that brings GitLab to your command line.\n\nUSAGE\n  glab <command> <subcommand> [command] [--flags]\n\nCOMMANDS\n  alias [command]                        Create, list, and delete aliases.\n  analytics <command>                    View GitLab analytics and metrics. (EXPERIMENTAL)\n  api <endpoint>                         Make an authenticated request to the GitLab API.\n  artifact-central <command>             Authenticate with and publish to GitLab Artifact Central. (EXPERIMENTAL)\n  attestation <command>                  Manage software attestations. (EXPERIMENTAL)\n  auth <command>                         Manage authentication for glab.\n  changelog <command>                    Generate changelogs from your project's commit history.\n  check-update                           Check for the latest glab version.\n  ci <command>                           Work with GitLab CI/CD pipelines and jobs.\n  cluster <command>                      Manage GitLab Agents for Kubernetes and their clusters.\n  completion                             Generate shell completion scripts.\n  config                                 Manage glab settings.\n  container-registry <command>           Work with GitLab container registries.\n  deploy-key <command>                   Manage deploy keys.\n  deploy-token <command>                 Manage deploy tokens.\n  duo <command>                          Work with GitLab Duo.\n  gpg-key <command>                      Manage GPG keys registered with your GitLab account.\n  help [command]                         Help about any command\n  incident <command>                     Work with GitLab incidents.\n  issue <command>                        Work with GitLab issues.\n  job <command>                          Work with GitLab CI/CD jobs.\n  label <command>                        Manage project and group labels.\n  milestone <command>                    Manage group or project milestones.\n  mr <command>                           Create, view, and manage merge requests.\n  opentofu <command>                     Work with the OpenTofu or Terraform integration.\n  orbit <command>                        Query the GitLab Orbit context graph. (EXPERIMENTAL)\n  packages <command>                     Manage packages in the GitLab package registry.\n  release <command>                      Manage GitLab releases.\n  repo <command>                         Work with GitLab repositories and projects.\n  runner <command>                       Manage GitLab CI/CD runners.\n  schedule <command>                     Work with GitLab CI/CD schedules.\n  search <command>                       Search for code and resources in a GitLab project. (BETA)\n  securefile <command>                   Manage secure files for a project.\n  service-account <command>              Manage service accounts.\n  skills <command>                       Manage glab agent skills. (EXPERIMENTAL)\n  snippet <command>                      Create snippets.\n  ssh-key <command>                      Manage SSH keys registered with your GitLab account.\n  stack <command>                        Create, manage, and work with stacked diffs. (EXPERIMENTAL)\n  timelog <command>                      Report on time logged on issues and merge requests.\n  todo <command>                         Manage your to-do list.\n  token <command>                        Manage personal, project, or group tokens.\n  user <command>                         Interact with a GitLab user account.\n  variable <command>                     Manage variables for a GitLab project or group.\n  version                                Show version information for glab.\n  whatsnew [version]                     Show release notes for new versions of glab.\n  work-items <command>                   Manage work items. (EXPERIMENTAL)\n\nFLAGS\n  -h --help      Show help for this command.\n  -v --version   Show glab version information.\n"
+
+const RES4_CR_HELP: str = "List and manage GitLab container registry repositories and tags.\n\nUSAGE\n  glab container-registry <command> [command] [--flags]\n\nEXAMPLES\n  # List container registry repositories for the current project\n  glab container-registry repository list\n\n  # List tags for a container registry repository\n  glab container-registry tag list 123\n\n  # Delete a container registry tag\n  glab container-registry tag delete 123 latest\n\nCOMMANDS\n  repository <command>   Manage container registry repositories.\n  tag <command>          Manage container registry tags.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+const RES4_CR_REPO_HELP: str = "List, view, and delete GitLab container registry repositories.\n\nUSAGE\n  glab container-registry repository <command> [command] [--flags]\n\nCOMMANDS\n  delete <repository-id>   Delete a container registry repository.\n  list                     List container registry repositories.\n  view <repository-id>     View a container registry repository.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+const RES4_CR_REPO_LIST_HELP: str = "List container registry repositories.\n\nUSAGE\n  glab container-registry repository list [--flags]\n\nFLAGS\n  -g --group               List container registry repositories for a group.\n  -h --help                Show help for this command.\n  --include-tag-details    Fetch digest, size, and creation time for included tags. Project JSON output only. Implies --include-tags.\n  --include-tags           Include tags in the response. Project repositories only.\n  --include-tags-count     Include the number of tags in the response. Project repositories only. (true)\n  --jq                     Filter JSON output with a jq expression.\n  -F --output              Format output as: text, json. (text)\n  -p --page                Page number. (1)\n  -P --per-page            Number of items to list per page. (30)\n  -R --repo                Select another repository.\n"
+
+const RES4_CR_REPO_VIEW_HELP: str = "View a container registry repository.\n\nUSAGE\n  glab container-registry repository view <repository-id> [--flags]\n\nFLAGS\n  -h --help                Show help for this command.\n  --include-tags           Include tags in the response.\n  --include-tags-count     Include the number of tags in the response. (true)\n  --jq                     Filter JSON output with a jq expression.\n  -F --output              Format output as: text, json. (text)\n  -R --repo                Select another repository.\n"
+
+const RES4_CR_REPO_DELETE_HELP: str = "Delete a container registry repository.\n\nUSAGE\n  glab container-registry repository delete <repository-id> [--flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n  -R --repo    Select another repository.\n  -y --yes     Skip the confirmation prompt.\n"
+
+const RES4_CR_TAG_HELP: str = "List, view, and delete GitLab container registry tags.\n\nUSAGE\n  glab container-registry tag <command> [command] [--flags]\n\nCOMMANDS\n  delete <repository-id> [<tag-name>]   Delete container registry tags.\n  list <repository-id>                  List container registry repository tags.\n  view <repository-id> <tag-name>       View a container registry tag.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+const RES4_CR_TAG_LIST_HELP: str = "List container registry repository tags.\n\nUSAGE\n  glab container-registry tag list <repository-id> [--flags]\n\nFLAGS\n  --details      Fetch digest, size, and creation time for each tag. Makes one API call per tag.\n  -h --help      Show help for this command.\n  --jq           Filter JSON output with a jq expression.\n  -F --output    Format output as: text, json. (text)\n  -p --page      Page number. (1)\n  -P --per-page  Number of items to list per page. (30)\n  -R --repo      Select another repository.\n"
+
+const RES4_CR_TAG_VIEW_HELP: str = "View a container registry tag.\n\nUSAGE\n  glab container-registry tag view <repository-id> <tag-name> [--flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  -F --output  Format output as: text, json. (text)\n  -R --repo    Select another repository.\n"
+
+const RES4_CR_TAG_DELETE_HELP: str = "Delete container registry tags.\n\nUSAGE\n  glab container-registry tag delete <repository-id> [<tag-name>] [--flags]\n\nFLAGS\n  -h --help            Show help for this command.\n  --keep-n             Keep the latest N matching tags. Bulk deletion only.\n  --name-regex-delete  Regular expression for tag names to delete. Bulk deletion only.\n  --name-regex-keep    Regular expression for tag names to keep. Bulk deletion only.\n  --older-than         Delete tags older than the given duration. Bulk deletion only.\n  -R --repo            Select another repository.\n  -y --yes             Skip the confirmation prompt.\n"
+
+const RES4_PACKAGES_HELP: str = "Upload, download, list, and delete packages in a project's package registry.\n\nUSAGE\n  glab packages <command> [command] [--flags]\n\nCOMMANDS\n  delete [<id> | --id <id> | --name <name>]   Delete a package from a project's package registry.\n  download --name <package> --version <version> --filename <file>   Download a file from a project's package registry.\n  list                                        List packages in a project's package registry.\n  upload <file> --name <package> --version <version>   Upload a file to a project's package registry.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+const RES4_PACKAGES_LIST_HELP: str = "List packages in a project's package registry.\n\nUSAGE\n  glab packages list [--flags]\n\nFLAGS\n  -h --help        Show help for this command.\n  --jq             Filter JSON output with a jq expression.\n  -n --name        Filter packages by name (substring match).\n  --package-type   Filter packages by type.\n  -p --page        Page number. (1)\n  -P --per-page    Number of items to list per page. (30)\n  -R --repo        Select another repository.\n"
+
+const RES4_PACKAGES_DELETE_HELP: str = "Delete a package from a project's package registry.\n\nUSAGE\n  glab packages delete [<id> | --id <id> | --name <name>] [--flags]\n\nFLAGS\n  -h --help        Show help for this command.\n  --id             Id of the package to remove.\n  --name           Name of the package to remove.\n  --package-type   Type of the package to remove, used with --name. (generic)\n  -R --repo        Select another repository.\n  --version        Version of the package.\n  -y --yes         Skip the confirmation prompt.\n"
+
+const RES4_PACKAGES_UPLOAD_HELP: str = "Upload a file to a project's package registry.\n\nUSAGE\n  glab packages upload <file> --name <package> --version <version> [--flags]\n\nFLAGS\n  --filename    Name to store the file under. Defaults to the local file name.\n  -h --help     Show help for this command.\n  -n --name     Name of the package.\n  -R --repo     Select another repository.\n  -v --version  Version of the package.\n"
+
+const RES4_PACKAGES_DOWNLOAD_HELP: str = "Download a file from a project's package registry.\n\nUSAGE\n  glab packages download --name <package> --version <version> --filename <file> [--flags]\n\nFLAGS\n  --filename   Name of the file within the package to download.\n  --force      Overwrite the target file if it already exists.\n  -h --help    Show help for this command.\n  -n --name    Name of the package.\n  --no-verify  Do not verify the checksum of the downloaded file.\n  -p --path    Directory to save the file in or a full file path to rename it.\n  -R --repo    Select another repository.\n  --version    Version of the package.\n"
+
+const RES4_SA_HELP: str = "Manage the service accounts of a project or a group.\n\nUSAGE\n  glab service-account <command> [command] [--flags]\n\nCOMMANDS\n  create [--flags]                  Create a service account.\n  delete <id | username> [--flags]  Delete a service account.\n  get <id | username> [--flags]     Get a service account.\n  list [--flags]                    List service accounts.\n  token <command>                   Manage the tokens of a service account.\n  update <id | username> [--flags]  Update a service account.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+const RES4_SA_LIST_HELP: str = "List the service accounts of a project or a group.\n\nUSAGE\n  glab service-account list [--flags]\n\nFLAGS\n  -g --group   List the service accounts of a group instead of a project.\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  -F --output  Format output as: text, json. (text)\n  -R --repo    Select another repository.\n"
+
+const RES4_SA_GET_HELP: str = "Get a service account of a project or a group, by its ID or username.\n\nUSAGE\n  glab service-account get <id | username> [--flags]\n\nFLAGS\n  -g --group   Get a service account of a group instead of a project.\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  -F --output  Format output as: text, json. (text)\n  -R --repo    Select another repository.\n"
+
+const RES4_SA_CREATE_HELP: str = "Create a service account for a project or a group.\n\nUSAGE\n  glab service-account create [--flags]\n\nFLAGS\n  --email      Email address of the service account.\n  -g --group   Create a service account for a group instead of a project.\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  --name       Name of the service account.\n  -F --output  Format output as: text, json. (text)\n  -R --repo    Select another repository.\n  --username   The service account's username.\n"
+
+const RES4_SA_DELETE_HELP: str = "Delete a service account of a project or a group, by its ID or username.\n\nUSAGE\n  glab service-account delete <id | username> [--flags]\n\nFLAGS\n  -g --group   Delete a service account of a group instead of a project.\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n  -R --repo    Select another repository.\n  -y --yes     Skip the confirmation prompt.\n"
+
+const RES4_SA_UPDATE_HELP: str = "Update the name, username, or email address of a service account.\n\nUSAGE\n  glab service-account update <id | username> [--flags]\n\nFLAGS\n  --email      New email address of the service account.\n  -g --group   Update a service account of a group instead of a project.\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  --name       New name of the service account.\n  -F --output  Format output as: text, json. (text)\n  -R --repo    Select another repository.\n  --username   New username of the service account.\n"
+
+const RES4_SA_TOKEN_HELP: str = "Manage the personal access tokens of a service account of a project or a group.\n\nUSAGE\n  glab service-account token <command> [command] [--flags]\n\nCOMMANDS\n  create <account-id | username> <name>             Create a token for a service account.\n  list <account-id | username>                      List the tokens of a service account.\n  revoke <account-id | username> <token-id | name>  Revoke a token of a service account.\n  rotate <account-id | username> <token-id | name>  Rotate a token of a service account.\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+const RES4_SA_TOKEN_LIST_HELP: str = "List the personal access tokens of a service account.\n\nUSAGE\n  glab service-account token list <account-id | username> [--flags]\n\nFLAGS\n  -a --active  List only the active tokens.\n  -g --group   List the tokens of a service account of a group instead of a project.\n  -h --help    Show help for this command.\n  --jq         Filter JSON output with a jq expression.\n  -F --output  Format output as: text, json. (text)\n  -R --repo    Select another repository.\n"
+
+const RES4_SA_TOKEN_CREATE_HELP: str = "Create a personal access token for a service account.\n\nUSAGE\n  glab service-account token create <account-id | username> <name> [--flags]\n\nFLAGS\n  --description    Description of the token.\n  -D --duration    Token lifetime: days (30d), weeks (4w), or hours (24h).\n  -E --expires-at  Expiry date of the token, as YYYY-MM-DD.\n  -g --group       Create a token for a group service account.\n  -h --help        Show help for this command.\n  --jq             Filter JSON output with a jq expression.\n  -F --output      Format output as: text, json. (text)\n  -R --repo        Select another repository.\n  -S --scope       Scope to grant the token. Repeat or comma-separate.\n"
+
+const RES4_SA_TOKEN_REVOKE_HELP: str = "Revoke a personal access token of a service account.\n\nUSAGE\n  glab service-account token revoke <account-id | username> <token-id | name> [--flags]\n\nFLAGS\n  -g --group   Revoke a token of a group service account.\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n  -R --repo    Select another repository.\n"
+
+const RES4_SA_TOKEN_ROTATE_HELP: str = "Rotate a personal access token of a service account.\n\nUSAGE\n  glab service-account token rotate <account-id | username> <token-id | name> [--flags]\n\nFLAGS\n  -D --duration    Token lifetime: days (30d), weeks (4w), or hours (24h).\n  -E --expires-at  Expiry date of the new token, as YYYY-MM-DD.\n  -g --group       Rotate a token of a group service account.\n  -h --help        Show help for this command.\n  --jq             Filter JSON output with a jq expression.\n  -F --output      Format output as: text, json. (text)\n  -R --repo        Select another repository.\n"
+
+const RES4_SKILLS_HELP: str = "Install the bundled glab agent skills so that AI agents can discover and use glab effectively. (EXPERIMENTAL)\n\nUSAGE\n  glab skills <command> [command] [--flags]\n\nCOMMANDS\n  get <name> [<path>] [--flags]  Print a bundled agent skill file. (EXPERIMENTAL)\n  install [name] [--flags]       Install glab's bundled agent skills. (EXPERIMENTAL)\n  list [--flags]                 List the available bundled agent skills. (EXPERIMENTAL)\n  update [name] [--flags]        Update installed agent skills to the current shipped version. (EXPERIMENTAL)\n\nFLAGS\n  -h --help   Show help for this command.\n"
+
+const RES4_SKILLS_LIST_HELP: str = "List the agent skills bundled with glab. (EXPERIMENTAL)\n\nUSAGE\n  glab skills list [--flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n"
+
+const RES4_SKILLS_GET_HELP: str = "Print a file from an agent skill bundled with this glab binary without installing it. (EXPERIMENTAL)\n\nUSAGE\n  glab skills get <name> [<path>] [--flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n"
+
+const RES4_SKILLS_INSTALL_HELP: str = "Install bundled SKILL.md files to .agents/skills/. (EXPERIMENTAL)\n\nUSAGE\n  glab skills install [name] [--flags]\n\nFLAGS\n  -f --force   Overwrite existing skill files.\n  -g --global  Install skills at user scope (~/.agents/skills/).\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json. (text)\n  --path       Install skills to the directory at <path>.\n  --jq         Filter JSON output with a jq expression.\n"
+
+const RES4_SKILLS_UPDATE_HELP: str = "Update installed agent skills to the current shipped version. (EXPERIMENTAL)\n\nUSAGE\n  glab skills update [name] [--flags]\n\nFLAGS\n  --all        Update every installed skill.\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n"
+
+const RES4_STACK_HELP: str = "Create, manage, and work with stacked diffs. (EXPERIMENTAL)\n\nUSAGE\n  glab stack <command> [command] [--flags]\n\nCOMMANDS\n  amend        Save your changes to an existing diff. (EXPERIMENTAL)\n  create       Create a new stack. (EXPERIMENTAL)\n  delete       Delete a stack. (EXPERIMENTAL)\n  first        Move to the first diff in the stack. (EXPERIMENTAL)\n  infer        Add diffs to a stack based on a range of commits. (EXPERIMENTAL)\n  last         Move to the last diff in the stack. (EXPERIMENTAL)\n  list         List all diffs in the stack. (EXPERIMENTAL)\n  move         Move to a specific diff in the stack. (EXPERIMENTAL)\n  next         Move to the next diff in the stack. (EXPERIMENTAL)\n  prev         Move to the previous diff in the stack. (EXPERIMENTAL)\n  reorder      Reorder a stack of diffs. (EXPERIMENTAL)\n  save         Save your changes as a new diff. (EXPERIMENTAL)\n  switch       Switch between stacks. (EXPERIMENTAL)\n  sync         Push the stack to GitLab, and create or update its merge requests. (EXPERIMENTAL)\n\nFLAGS\n  -h --help   Show help for this command.\n  -R --repo   Select another repository.\n"
+
+const RES4_STACK_LIST_HELP: str = "List all diffs in the stack. (EXPERIMENTAL)\n\nUSAGE\n  glab stack list [--flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  -R --repo    Select another repository.\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n"
+
+const RES4_STACK_CREATE_HELP: str = "Create a new stack. (EXPERIMENTAL)\n\nUSAGE\n  glab stack create [<title>] [--flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n"
+
+const RES4_STACK_SWITCH_HELP: str = "Switch between stacks. (EXPERIMENTAL)\n\nUSAGE\n  glab stack switch [stack-name] [--flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n"
+
+const RES4_CHANGELOG_HELP: str = "Generate changelogs from commits in your project's Git repository.\n\nUSAGE\n  glab changelog <command> [command] [--flags]\n\nCOMMANDS\n  generate [--flags]   Generate a changelog for the current project.\n\nFLAGS\n  -h --help   Show help for this command.\n"
+
+const RES4_CHANGELOG_GENERATE_HELP: str = "Generate a changelog for the current project.\n\nUSAGE\n  glab changelog generate [--flags]\n\nFLAGS\n  --config-file  Path to the changelog configuration file in the project's Git repository.\n  --date         Date and time of the release, in ISO 8601 format.\n  --from         Start of the range of commits to use when generating the changelog, as a SHA.\n  -h --help      Show help for this command.\n  -F --output    Format output as: text, json. (text)\n  --jq           Filter JSON output with a jq expression.\n  --to           End of the range of commits to use when generating the changelog, as a SHA.\n  --trailer      The Git trailer to use to include commits. Defaults to 'Changelog'.\n  -v --version   Version to generate the changelog for.\n  -R --repo      Select another repository.\n"
+
+const RES4_WHATSNEW_HELP: str = "Show release notes for new versions of glab.\n\nUSAGE\n  glab whatsnew [version] [--flags]\n\nFLAGS\n  -h --help   Show help for this command.\n  -F --output Format output as: text, json. (text)\n  --jq        Filter JSON output with a jq expression.\n  --latest    Show release notes for the latest published release only.\n  --since     Show release notes for every release newer than this version.\n"
+
+const RES4_CHECK_UPDATE_HELP: str = "Check for the latest glab version.\n\nUSAGE\n  glab check-update [--flags]\n\nFLAGS\n  -h --help    Show help for this command.\n  -F --output  Format output as: text, json. (text)\n  --jq         Filter JSON output with a jq expression.\n"
+
+const RES4_HELP_HELP: str = "Help provides help for any command in the application.\nSimply type glab help [path to command] for full details.\n\nUSAGE\n  glab help [command] [--flags]\n\nFLAGS\n  -h --help   Show help for this command.\n"
+
+fn res4_help_root(mut r: CmdResult) {
+    r.write(RES4_ROOT_HELP)
+}
+
+const RES4_TOPICS: [str; 9] = ["container-registry", "packages", "service-account", "skills", "stack", "changelog", "whatsnew", "check-update", "help"]
+
+fn res4_help_topic(path: Vec<str>, mut r: CmdResult) {
+    if path.len() == 0 {
+        res4_help_root(mut r)
+        return
+    }
+    let a = path[0].clone()
+    let b = if path.len() > 1 { path[1].clone() } else { "".clone() }
+    let c = if path.len() > 2 { path[2].clone() } else { "".clone() }
+    if a == "container-registry" || a == "cr" {
+        if b == "repository" {
+            if c == "list" || c == "ls" {
+                r.write(RES4_CR_REPO_LIST_HELP)
+                return
+            }
+            if c == "view" || c == "show" {
+                r.write(RES4_CR_REPO_VIEW_HELP)
+                return
+            }
+            if c == "delete" || c == "del" {
+                r.write(RES4_CR_REPO_DELETE_HELP)
+                return
+            }
+            r.write(RES4_CR_REPO_HELP)
+            return
+        }
+        if b == "tag" || b == "tags" {
+            if c == "list" || c == "ls" {
+                r.write(RES4_CR_TAG_LIST_HELP)
+                return
+            }
+            if c == "view" || c == "show" {
+                r.write(RES4_CR_TAG_VIEW_HELP)
+                return
+            }
+            if c == "delete" || c == "del" {
+                r.write(RES4_CR_TAG_DELETE_HELP)
+                return
+            }
+            r.write(RES4_CR_TAG_HELP)
+            return
+        }
+        r.write(RES4_CR_HELP)
+        return
+    }
+    if a == "packages" {
+        if b == "list" || b == "ls" {
+            r.write(RES4_PACKAGES_LIST_HELP)
+            return
+        }
+        if b == "delete" || b == "del" || b == "rm" {
+            r.write(RES4_PACKAGES_DELETE_HELP)
+            return
+        }
+        if b == "upload" || b == "ul" {
+            r.write(RES4_PACKAGES_UPLOAD_HELP)
+            return
+        }
+        if b == "download" || b == "dl" {
+            r.write(RES4_PACKAGES_DOWNLOAD_HELP)
+            return
+        }
+        r.write(RES4_PACKAGES_HELP)
+        return
+    }
+    if a == "service-account" {
+        if b == "list" || b == "ls" {
+            r.write(RES4_SA_LIST_HELP)
+            return
+        }
+        if b == "get" {
+            r.write(RES4_SA_GET_HELP)
+            return
+        }
+        if b == "create" {
+            r.write(RES4_SA_CREATE_HELP)
+            return
+        }
+        if b == "delete" || b == "del" {
+            r.write(RES4_SA_DELETE_HELP)
+            return
+        }
+        if b == "update" {
+            r.write(RES4_SA_UPDATE_HELP)
+            return
+        }
+        if b == "token" {
+            if c == "list" || c == "ls" {
+                r.write(RES4_SA_TOKEN_LIST_HELP)
+                return
+            }
+            if c == "create" {
+                r.write(RES4_SA_TOKEN_CREATE_HELP)
+                return
+            }
+            if c == "revoke" {
+                r.write(RES4_SA_TOKEN_REVOKE_HELP)
+                return
+            }
+            if c == "rotate" {
+                r.write(RES4_SA_TOKEN_ROTATE_HELP)
+                return
+            }
+            r.write(RES4_SA_TOKEN_HELP)
+            return
+        }
+        r.write(RES4_SA_HELP)
+        return
+    }
+    if a == "skills" {
+        if b == "list" {
+            r.write(RES4_SKILLS_LIST_HELP)
+            return
+        }
+        if b == "get" {
+            r.write(RES4_SKILLS_GET_HELP)
+            return
+        }
+        if b == "install" {
+            r.write(RES4_SKILLS_INSTALL_HELP)
+            return
+        }
+        if b == "update" {
+            r.write(RES4_SKILLS_UPDATE_HELP)
+            return
+        }
+        r.write(RES4_SKILLS_HELP)
+        return
+    }
+    if a == "stack" || a == "stacks" {
+        if b == "list" || b == "ls" {
+            r.write(RES4_STACK_LIST_HELP)
+            return
+        }
+        if b == "create" || b == "new" {
+            r.write(RES4_STACK_CREATE_HELP)
+            return
+        }
+        if b == "switch" {
+            r.write(RES4_STACK_SWITCH_HELP)
+            return
+        }
+        r.write(RES4_STACK_HELP)
+        return
+    }
+    if a == "changelog" {
+        if b == "generate" {
+            r.write(RES4_CHANGELOG_GENERATE_HELP)
+            return
+        }
+        r.write(RES4_CHANGELOG_HELP)
+        return
+    }
+    if a == "whatsnew" {
+        r.write(RES4_WHATSNEW_HELP)
+        return
+    }
+    if a == "check-update" || a == "update" {
+        r.write(RES4_CHECK_UPDATE_HELP)
+        return
+    }
+    if a == "help" {
+        r.write(RES4_HELP_HELP)
+        return
+    }
+    r.errln("Unknown help topic [`$a`]")
+    res4_help_root(mut r)
+}
+
+pub fn run_help(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let path: Vec<str> = []
+    let started = false
+    for i in 0..words.len() {
+        let w = words[i].clone()
+        if !started && (w == "help" || w == "--help" || w == "-h") { started = true; continue }
+        if w == "-h" || w == "--help" { continue }
+        path.push(w)
+        started = true
+    }
+    if path.len() == 0 {
+        res4_help_root(mut r)
+        return r.clone()
+    }
+    res4_help_topic(path, mut r)
+    r.clone()
+}
+
+// ---------------------------------------------------------------------------
+// check-update
+// ---------------------------------------------------------------------------
+
+fn res4_update_target(cfg: Config) -> Target needs { std.sys.Env, std.sys.Fs } {
+    target_for(cfg, "", "gitlab.com")
+}
+
+fn res4_fetch_latest_release(cfg: Config, mut r: CmdResult) -> Option<J> needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let t = res4_update_target(cfg)
+    let path = "projects/gitlab-org%2Fcli/releases?per_page=1"
+    let .Some(reply) = res4_req(t, "GET", path, Body.None, mut r) else { return .None }
+    if !status_ok(reply) {
+        r.fail("failed checking for glab updates: gitlab.com responded with HTTP ${reply.status}")
+        return .None
+    }
+    let .Some(v) = reply_json(reply) else {
+        r.fail("failed checking for glab updates: invalid JSON response")
+        return .None
+    }
+    let arr = res4_json_array(v)
+    if arr.len() < 1 {
+        r.fail("no release found for glab")
+        return .None
+    }
+    .Some(arr[0].clone())
+}
+
+pub fn run_check_update(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(words, specs, mut r) else { return r.clone() }
+    if p.help() {
+        r.write(RES4_CHECK_UPDATE_HELP)
+        return r.clone()
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return r.clone() }
+    if p.rest.len() != 0 {
+        r.fail("unknown command \"${p.rest[0]}\" for \"glab check-update\"")
+        return r.clone()
+    }
+    let .Some(rel) = res4_fetch_latest_release(cfg, mut r) else { return r.clone() }
+    let latest_tag = res4_j_text(rel, "tag_name")
+    let latest_name = res4_j_text(rel, "name")
+    let compare_to = if latest_name != "" { latest_name } else { latest_tag.clone() }
+    let current = VERSION.clone()
+    let update_available = res4_version_cmp(compare_to, current.clone()) > 0
+    let url = "https://gitlab.com/gitlab-org/cli/-/releases/$latest_tag"
+    if out == "json" {
+        let pairs: Vec<(str, J)> = []
+        pairs.push(("current_version", .Str(current.clone())))
+        pairs.push(("latest_version", .Str(latest_tag.clone())))
+        pairs.push(("update_available", .Bool(update_available)))
+        pairs.push(("release_url", .Str(url.clone())))
+        res4_emit_value(res4_json_obj(pairs), jq, mut r)
+        return r.clone()
+    }
+    if update_available {
+        r.errln("")
+        r.errln("A new version of glab is available")
+        r.errln("  $current → $latest_tag")
+        r.errln("")
+        r.errln("  Release notes: $url")
+    } else {
+        r.errln("You are using the latest version of glab")
+    }
+    r.clone()
+}
+
+// ---------------------------------------------------------------------------
+// whatsnew
+// ---------------------------------------------------------------------------
+
+fn res4_release_text(rel: J) -> str {
+    let tag = res4_j_text(rel, "tag_name")
+    let desc = res4_j_text(rel, "description").trim().clone()
+    let body = if desc == "" { "(no release notes)" } else { desc }
+    "## $tag\n$body"
+}
+
+fn res4_fetch_releases(cfg: Config, per_page: str, mut r: CmdResult) -> Option<Vec<J>> needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let t = res4_update_target(cfg)
+    let path = "projects/gitlab-org%2Fcli/releases?per_page=$per_page"
+    let .Some(reply) = res4_req(t, "GET", path, Body.None, mut r) else { return .None }
+    if !status_ok(reply) {
+        r.fail("failed to fetch releases: ${reply_error(reply)}")
+        return .None
+    }
+    let .Some(v) = reply_json(reply) else {
+        r.fail("failed to fetch releases: invalid JSON response")
+        return .None
+    }
+    .Some(res4_json_array(v))
+}
+
+fn res4_fetch_release(cfg: Config, tag: str, mut r: CmdResult) -> Option<J> needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let t = res4_update_target(cfg)
+    let norm = if tag.starts_with("v") { tag.clone() } else { "v$tag" }
+    let path = "projects/gitlab-org%2Fcli/releases/${pct_encode(norm)}"
+    let .Some(reply) = res4_req(t, "GET", path, Body.None, mut r) else { return .None }
+    if reply.status == 404 {
+        r.fail("release \"$tag\" not found.")
+        return .None
+    }
+    if !status_ok(reply) {
+        r.fail("failed to fetch release: ${reply_error(reply)}")
+        return .None
+    }
+    let .Some(v) = reply_json(reply) else {
+        r.fail("failed to fetch release: invalid JSON response")
+        return .None
+    }
+    .Some(v)
+}
+
+pub fn run_whatsnew(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("since", 0))
+    specs.push(sw("latest", 0))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(words, specs, mut r) else { return r.clone() }
+    if p.help() {
+        r.write(RES4_WHATSNEW_HELP)
+        return r.clone()
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return r.clone() }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return r.clone()
+    }
+    let tag = if p.rest.len() == 1 { p.rest[0].clone() } else { "".clone() }
+    let since_flag = p.value("since", "")
+    let latest_flag = p.bool_of("latest")
+    if tag != "" && (since_flag != "" || latest_flag) {
+        r.fail("cannot combine a version argument with --since or --latest.")
+        return r.clone()
+    }
+    if p.has("since") && p.has("latest") {
+        r.fail("if any flags in the group [since latest] are set none of the others can be; [since latest] were all set")
+        return r.clone()
+    }
+    let releases: Vec<J> = []
+    if tag != "" {
+        let .Some(rel) = res4_fetch_release(cfg, tag, mut r) else { return r.clone() }
+        releases.push(rel)
+    } else if latest_flag {
+        let .Some(rs) = res4_fetch_releases(cfg, "1", mut r) else { return r.clone() }
+        for x in rs { releases.push(x.clone()) }
+    } else {
+        let .Some(rs) = res4_fetch_releases(cfg, "10", mut r) else { return r.clone() }
+        let since = if since_flag != "" { since_flag.clone() } else { cfg.global_value("last_whatsnew_version").trim().clone() }
+        if since == "" || !res4_version_ok(since) {
+            for x in rs { releases.push(x.clone()) }
+        } else {
+            for x in rs {
+                let vt = res4_j_text(x.clone(), "tag_name")
+                if res4_version_ok(vt) && res4_version_cmp(vt, since.clone()) > 0 {
+                    releases.push(x.clone())
+                }
+            }
+        }
+    }
+    if out == "json" {
+        let arr: J = if tag != "" && releases.len() == 1 {
+            releases[0].clone()
+        } else {
+            .Arr(releases.clone())
+        }
+        res4_emit_value(arr, jq, mut r)
+        return r.clone()
+    }
+    if releases.len() == 0 {
+        r.errln("No new releases since you last checked.")
+        return r.clone()
+    }
+    for i in 0..releases.len() {
+        if i > 0 { r.writeln("") }
+        r.writeln(res4_release_text(releases[i].clone()))
+    }
+    r.clone()
+}
+
+// ---------------------------------------------------------------------------
+// changelog
+// ---------------------------------------------------------------------------
+
+fn res4_git_dir_from_cwd() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let cwd = env_text("PWD")
+    let start = if cwd != "" { cwd } else { ".".clone() }
+    let dir = start.clone()
+    let done = false
+    while !done {
+        let dot = "$dir/.git"
+        if file_exists(dot.clone()) {
+            if res4_is_dir(dot.clone()) { return .Some(dot) }
+            let txt = read_file_text(dot) ?? ""
+            let t = txt.trim().clone()
+            if t.starts_with("gitdir:") {
+                let gd = t[7..t.len()].trim().clone()
+                let resolved = if gd.starts_with("/") { gd } else { "$dir/$gd" }
+                return .Some(resolved)
+            }
+        }
+        let parent = std.path.parent(dir.clone()) ?? return .None
+        if parent == dir || parent.len() == 0 { return .None }
+        dir = parent
+    }
+    .None
+}
+
+fn res4_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.list(path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn res4_local_latest_tag() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(gitdir) = res4_git_dir_from_cwd() else { return .None }
+    let tags: Vec<str> = []
+    let packed = read_file_text("$gitdir/packed-refs") ?? ""
+    for line in packed.lines() {
+        let l = line.trim().clone()
+        if l.starts_with("#") || l.len() == 0 { continue }
+        let sp = l.find(" ") ?? l.len()
+        if sp >= l.len() { continue }
+        let refname = l[sp + 1..l.len()].trim().clone()
+        if refname.starts_with("refs/tags/") {
+            let name = refname[10..refname.len()].clone()
+            if !name.ends_with("^{}") && !tags.contains(name.clone()) { tags.push(name) }
+        }
+    }
+    let tagdir = "$gitdir/refs/tags"
+    if res4_is_dir(tagdir.clone()) {
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(tagdir)? } catch { std.sys.IoError { .. } => [] }
+        for e in entries {
+            let name = e.name.clone()
+            if !tags.contains(name.clone()) { tags.push(name) }
+        }
+    }
+    if tags.len() == 0 { return .None }
+    let best = tags[0].clone()
+    for i in 1..tags.len() {
+        if res4_version_cmp(tags[i].clone(), best.clone()) > 0 { best = tags[i].clone() }
+    }
+    .Some(best)
+}
+
+pub fn run_changelog(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 {
+        r.write(RES4_CHANGELOG_HELP)
+        return r.clone()
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    if sub == "-h" || sub == "--help" {
+        r.write(RES4_CHANGELOG_HELP)
+        return r.clone()
+    }
+    if sub != "generate" {
+        r.fail("unknown command \"$sub\" for \"glab changelog\"")
+        return r.clone()
+    }
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("version", 'v'))
+    specs.push(val("config-file", 0))
+    specs.push(val("date", 0))
+    specs.push(val("from", 0))
+    specs.push(val("to", 0))
+    specs.push(val("trailer", 0))
+    specs.push(val("repo", 'R'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return r.clone() }
+    if p.help() {
+        r.write(RES4_CHANGELOG_GENERATE_HELP)
+        return r.clone()
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return r.clone() }
+    if p.rest.len() != 0 {
+        r.fail("unknown command \"${p.rest[0]}\" for \"glab changelog generate\"")
+        return r.clone()
+    }
+    let repo_flag = p.value("repo", "")
+    let .Some((t, ppath, _, _)) = res4_proj(cfg, repo_flag.clone(), mut r) else { return r.clone() }
+    let version = p.value("version", "")
+    let ver = if version != "" {
+        version
+    } else {
+        match res4_local_latest_tag() {
+            .Some(v) => v,
+            .None => {
+                r.fail("no tags found; either fetch tags, or pass a version with --version instead")
+                return r.clone()
+            },
+        }
+    }
+    let pairs: Vec<(str, J)> = []
+    pairs.push(("version", .Str(ver.clone())))
+    if p.value("from", "") != "" { pairs.push(("from", .Str(p.value("from", "")))) }
+    if p.value("to", "") != "" { pairs.push(("to", .Str(p.value("to", "")))) }
+    if p.value("date", "") != "" { pairs.push(("date", .Str(p.value("date", "")))) }
+    if p.value("trailer", "") != "" { pairs.push(("trailer", .Str(p.value("trailer", "")))) }
+    if p.value("config-file", "") != "" { pairs.push(("config_file", .Str(p.value("config-file", "")))) }
+    let path = "$ppath/repository/changelog"
+    let .Some(reply) = res4_post(t, path, pairs_json(pairs), "failed to generate changelog", mut r) else { return r.clone() }
+    if out == "json" {
+        res4_emit_raw(reply, jq, mut r)
+        return r.clone()
+    }
+    let .Some(v) = reply_json(reply) else {
+        r.fail("failed to generate changelog: invalid JSON response")
+        return r.clone()
+    }
+    let notes = res4_j_text(v, "notes")
+    r.write(notes)
+    r.clone()
+}
+
+// ---------------------------------------------------------------------------
+// container-registry
+// ---------------------------------------------------------------------------
+
+fn res4_cr_parse_id(s: str, mut r: CmdResult) -> Option<i64> {
+    match parse_u64(s.clone()) {
+        .Some(n) => if n > 0 { .Some(n.to_i64()) } else {
+            r.fail("invalid repository ID: \"$s\"")
+            .None
+        },
+        .None => {
+            r.fail("invalid repository ID: \"$s\"")
+            .None
+        },
+    }
+}
+
+fn res4_cr_opt_str(v: J, key: str) -> J {
+    match j_get(v, key) {
+        .Str(s) => .Str(s),
+        _ => .Null,
+    }
+}
+
+fn res4_cr_tag_json(tag: J, details: bool) -> J {
+    let ps: Vec<Pair> = []
+    ps.push(Pair { key: "name", val: .Str(res4_j_text(tag, "name")) })
+    ps.push(Pair { key: "path", val: .Str(res4_j_text(tag, "path")) })
+    ps.push(Pair { key: "location", val: .Str(res4_j_text(tag, "location")) })
+    if details {
+        let rev = res4_j_text(tag, "revision")
+        if rev != "" { ps.push(Pair { key: "revision", val: .Str(rev) }) }
+        let srev = res4_j_text(tag, "short_revision")
+        if srev != "" { ps.push(Pair { key: "short_revision", val: .Str(srev) }) }
+        let digest = res4_j_text(tag, "digest")
+        if digest != "" { ps.push(Pair { key: "digest", val: .Str(digest) }) }
+        match j_get(tag, "created_at") {
+            .Str(s) => if s != "" { ps.push(Pair { key: "created_at", val: .Str(s) }) },
+            _ => (),
+        }
+        ps.push(Pair { key: "total_size", val: .Int(j_int(tag, "total_size")) })
+    }
+    .Obj(ps)
+}
+
+fn res4_cr_repo_json(repo: J, tags: Vec<J>, include_details: bool, show_count: bool) -> J {
+    let ps: Vec<Pair> = []
+    ps.push(Pair { key: "id", val: .Int(j_int(repo, "id")) })
+    ps.push(Pair { key: "name", val: .Str(res4_j_text(repo, "name")) })
+    ps.push(Pair { key: "path", val: .Str(res4_j_text(repo, "path")) })
+    ps.push(Pair { key: "project_id", val: .Int(j_int(repo, "project_id")) })
+    ps.push(Pair { key: "location", val: .Str(res4_j_text(repo, "location")) })
+    ps.push(Pair { key: "created_at", val: res4_cr_opt_str(repo, "created_at") })
+    ps.push(Pair { key: "cleanup_policy_started_at", val: res4_cr_opt_str(repo, "cleanup_policy_started_at") })
+    ps.push(Pair { key: "status", val: res4_cr_opt_str(repo, "status") })
+    if show_count {
+        ps.push(Pair { key: "tags_count", val: .Int(j_int(repo, "tags_count")) })
+    }
+    if tags.len() > 0 {
+        let ts: Vec<J> = []
+        for i in 0..tags.len() {
+            ts.push(res4_cr_tag_json(tags[i].clone(), include_details))
+        }
+        ps.push(Pair { key: "tags", val: .Arr(ts) })
+    }
+    .Obj(ps)
+}
+
+fn res4_cr_repo_json_plain(repo: J) -> J {
+    let tags = j_arr(repo.clone(), "tags")
+    res4_cr_repo_json(repo, tags, false, false)
+}
+
+fn res4_cr_fetch_tag_details(t: Target, ppath: str, repo_id: i64, tags: Vec<J>, mut r: CmdResult) -> Option<Vec<J>> needs { http.Client } {
+    let out: Vec<J> = []
+    for tag in tags {
+        let name = res4_j_text(tag, "name")
+        let path = "$ppath/registry/repositories/$repo_id/tags/${pct_encode(name.clone())}"
+        let what = "failed to fetch container registry tag \"$name\" from repository $repo_id."
+        let .Some(reply) = res4_get(t, path, what, mut r) else { return .None }
+        match reply_json(reply) {
+            .Some(v) => out.push(v),
+            .None => {
+                r.fail("failed to fetch container registry tag \"$name\" from repository $repo_id: invalid JSON response")
+                return .None
+            },
+        }
+    }
+    .Some(out)
+}
+
+fn res4_cr_repo_list(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("group", 'g'))
+    specs.push(sw("include-tags", 0))
+    specs.push(sw("include-tag-details", 0))
+    specs.push(sw("include-tags-count", 0))
+    specs.push(val("page", 'p'))
+    specs.push(val("per-page", 'P'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(val("repo", 'R'))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_CR_REPO_LIST_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    let include_details = p.bool_of("include-tag-details")
+    let include_tags = p.bool_of("include-tags") || include_details
+    let include_count = if p.has("include-tags-count") { p.bool_of("include-tags-count") } else { true }
+    let group_flag = p.value("group", "")
+    let repo_flag = p.value("repo", "")
+    let group = if repo_flag != "" { "".clone() } else if group_flag != "" { group_flag.clone() } else { env_text("GITLAB_GROUP") }
+    if include_details && group != "" {
+        r.fail("--include-tag-details is only available for project repositories")
+        return
+    }
+    if include_details && out != "json" {
+        r.fail("--include-tag-details requires --output json")
+        return
+    }
+    let page = p.u64_of("page", 1)
+    let per = p.u64_of("per-page", 30)
+    let q: Vec<(str, str)> = []
+    q.push(("page", "$page"))
+    q.push(("per_page", "$per"))
+    let t: Target = target_for(cfg, "", "")
+    let path = ""
+    let repo_name = ""
+    let what = ""
+    let is_group = false
+    let base_path = "".clone()
+    if group != "" {
+        is_group = true
+        repo_name = group.clone()
+        let gp = group_path(group)
+        path = res4_with_query("$gp/registry/repositories", q)
+        what = "failed to list container registry repositories from $group"
+    } else {
+        let .Some((pt, ppath, full, _)) = res4_proj(cfg, repo_flag, mut r) else { return }
+        t = pt
+        base_path = ppath.clone()
+        repo_name = full.clone()
+        if include_tags { q.push(("tags", "true")) }
+        if include_count { q.push(("tags_count", "true")) }
+        path = res4_with_query("$ppath/registry/repositories", q)
+        what = "failed to list container registry repositories from $full; ensure $full exists and has container registry enabled, or specify the owning project with -R <project>."
+    }
+    let .Some(reply) = res4_req(t, "GET", path, Body.None, mut r) else { return }
+    if !status_ok(reply) {
+        r.fail(api_error(reply, what) ?? what)
+        return
+    }
+    let .Some(v) = reply_json(reply) else {
+        r.fail(what)
+        return
+    }
+    let items = res4_json_array(v)
+    let count = items.len()
+    if out == "json" {
+        let out_items: Vec<J> = []
+        for i in 0..count {
+            let item = items[i].clone()
+            if is_group {
+                out_items.push(res4_cr_repo_json_plain(item))
+            } else {
+                let show_count = include_count
+                let tags0 = j_arr(item.clone(), "tags")
+                let tags = if include_details && tags0.len() > 0 {
+                    let repo_id = j_int(item.clone(), "id")
+                    match res4_cr_fetch_tag_details(t, base_path.clone(), repo_id, tags0, mut r) {
+                        .Some(x) => x,
+                        .None => return,
+                    }
+                } else { tags0 }
+                out_items.push(res4_cr_repo_json(item, tags, include_details, show_count))
+            }
+        }
+        res4_emit_value(.Arr(out_items), jq, mut r)
+        return
+    }
+    let total = res4_total_header(reply)
+    if count == 0 {
+        r.writeln("No container registry repositories available on $repo_name.")
+        return
+    }
+    let title = res4_list_title("container registry repository", repo_name.clone(), page, count, total)
+    r.writeln(title)
+    let rows: Vec<Vec<str>> = []
+    if !is_group && include_count {
+        rows.push(["ID".clone(), "Name".clone(), "Path".clone(), "Tags".clone(), "Created".clone()])
+    } else {
+        rows.push(["ID".clone(), "Name".clone(), "Path".clone(), "Created".clone()])
+    }
+    for item in items {
+        let row: Vec<str> = []
+        row.push(res4_j_num_text(item, "id"))
+        row.push(res4_j_text(item, "name"))
+        row.push(res4_j_text(item, "path"))
+        if !is_group && include_count {
+            row.push(res4_j_num_text(item, "tags_count"))
+        }
+        row.push(res4_j_text(item, "created_at"))
+        rows.push(row)
+    }
+    r.writeln(res4_table_str(rows))
+}
+
+fn res4_cr_repo_view(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(sw("include-tags", 0))
+    specs.push(sw("include-tags-count", 0))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(val("repo", 'R'))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_CR_REPO_VIEW_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let .Some(id) = res4_cr_parse_id(p.rest[0].clone(), mut r) else { return }
+    let .Some((t, _, _, _)) = res4_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let q: Vec<(str, str)> = []
+    if p.bool_of("include-tags") { q.push(("tags", "true")) }
+    let include_count = if p.has("include-tags-count") { p.bool_of("include-tags-count") } else { true }
+    if include_count { q.push(("tags_count", "true")) }
+    let path = res4_with_query("registry/repositories/$id", q)
+    let .Some(reply) = res4_get(t, path, "failed to fetch container registry repository $id.", mut r) else { return }
+    let .Some(v) = reply_json(reply) else {
+        r.fail("failed to fetch container registry repository $id: invalid JSON response")
+        return
+    }
+    if out == "json" {
+        let tags = j_arr(v.clone(), "tags")
+        res4_emit_value(res4_cr_repo_json(v, tags, false, include_count), jq, mut r)
+        return
+    }
+    let rpath = res4_j_text(v, "path")
+    r.writeln(rpath)
+    let rows: Vec<Vec<str>> = []
+    rows.push(["ID".clone(), res4_j_num_text(v, "id")])
+    rows.push(["Name".clone(), res4_j_text(v, "name")])
+    rows.push(["Path".clone(), res4_j_text(v, "path")])
+    rows.push(["Project ID".clone(), res4_j_num_text(v, "project_id")])
+    rows.push(["Location".clone(), res4_j_text(v, "location")])
+    rows.push(["Tags".clone(), res4_j_num_text(v, "tags_count")])
+    rows.push(["Status".clone(), res4_j_text(v, "status")])
+    rows.push(["Created".clone(), res4_j_text(v, "created_at")])
+    rows.push(["Cleanup policy started".clone(), res4_j_text(v, "cleanup_policy_started_at")])
+    r.writeln(res4_table_str(rows))
+}
+
+fn res4_cr_repo_delete(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(sw("yes", 'y'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(val("repo", 'R'))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_CR_REPO_DELETE_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let .Some(id) = res4_cr_parse_id(p.rest[0].clone(), mut r) else { return }
+    if !p.bool_of("yes") {
+        r.fail("--yes or -y flag is required when not running interactively")
+        return
+    }
+    let .Some((t, ppath, full, _)) = res4_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let what = "failed to delete container registry repository $id on $full; ensure the container registry repository belongs to $full, or specify the owning project with -R <project>."
+    let .Some(reply) = res4_delete(t, "$ppath/registry/repositories/$id", what, mut r) else { return }
+    if out == "json" {
+        let pairs: Vec<(str, J)> = []
+        pairs.push(("id", .Int(id)))
+        pairs.push(("deleted", .Bool(true)))
+        res4_emit_value(res4_json_obj(pairs), jq, mut r)
+        return
+    }
+    r.writeln("Deleting container registry repository repo=$full repository=$id")
+    r.writeln("Container registry repository $id deleted.")
+}
+
+fn res4_cr_tag_list(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(sw("details", 0))
+    specs.push(val("page", 'p'))
+    specs.push(val("per-page", 'P'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(val("repo", 'R'))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_CR_TAG_LIST_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let .Some(id) = res4_cr_parse_id(p.rest[0].clone(), mut r) else { return }
+    let .Some((t, ppath, full, _)) = res4_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let page = p.u64_of("page", 1)
+    let per = p.u64_of("per-page", 30)
+    let details = p.bool_of("details")
+    let q: Vec<(str, str)> = []
+    q.push(("page", "$page"))
+    q.push(("per_page", "$per"))
+    let path = res4_with_query("$ppath/registry/repositories/$id/tags", q)
+    let what = "failed to fetch container registry tags from repository $id on $full; ensure the container registry repository belongs to $full, or specify the owning project with -R <project>."
+    let .Some(reply) = res4_get(t, path, what, mut r) else { return }
+    let .Some(v) = reply_json(reply) else {
+        r.fail(what)
+        return
+    }
+    let tags0 = res4_json_array(v)
+    let tags: Vec<J> = if details && tags0.len() > 0 {
+        match res4_cr_fetch_tag_details(t, ppath, id, tags0, mut r) {
+            .Some(x) => x,
+            .None => return,
+        }
+    } else { tags0 }
+    if out == "json" {
+        let arr: Vec<J> = []
+        for i in 0..tags.len() { arr.push(res4_cr_tag_json(tags[i].clone(), details)) }
+        res4_emit_value(.Arr(arr), jq, mut r)
+        return
+    }
+    let total = res4_total_header(reply)
+    let count = tags.len()
+    if count == 0 {
+        r.writeln("No container registry tags available on $full.")
+        return
+    }
+    r.writeln(res4_list_title("container registry tag", full, page, count, total))
+    let rows: Vec<Vec<str>> = []
+    if details {
+        rows.push(["Name".clone(), "Path".clone(), "Digest".clone(), "Size".clone(), "Created".clone()])
+        for tag in tags {
+            let row: Vec<str> = []
+            row.push(res4_j_text(tag, "name"))
+            row.push(res4_j_text(tag, "path"))
+            row.push(res4_j_text(tag, "digest"))
+            row.push(res4_j_num_text(tag, "total_size"))
+            row.push(res4_j_text(tag, "created_at"))
+            rows.push(row)
+        }
+    } else {
+        rows.push(["Name".clone(), "Path".clone(), "Location".clone()])
+        for tag in tags {
+            let row: Vec<str> = []
+            row.push(res4_j_text(tag, "name"))
+            row.push(res4_j_text(tag, "path"))
+            row.push(res4_j_text(tag, "location"))
+            rows.push(row)
+        }
+    }
+    r.writeln(res4_table_str(rows))
+}
+
+fn res4_cr_tag_view(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(val("repo", 'R'))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_CR_TAG_VIEW_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() != 2 {
+        r.fail("accepts 2 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let .Some(id) = res4_cr_parse_id(p.rest[0].clone(), mut r) else { return }
+    let tag_name = p.rest[1].clone()
+    let .Some((t, ppath, full, _)) = res4_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let path = "$ppath/registry/repositories/$id/tags/${pct_encode(tag_name.clone())}"
+    let what = "failed to fetch container registry tag details for tag \"$tag_name\" from repository $id on $full."
+    let .Some(reply) = res4_get(t, path, what, mut r) else { return }
+    let .Some(v) = reply_json(reply) else {
+        r.fail("$what: invalid JSON response")
+        return
+    }
+    if out == "json" {
+        res4_emit_value(res4_cr_tag_json(v, true), jq, mut r)
+        return
+    }
+    r.writeln(res4_j_text(v, "name"))
+    let rows: Vec<Vec<str>> = []
+    rows.push(["Name".clone(), res4_j_text(v, "name")])
+    rows.push(["Path".clone(), res4_j_text(v, "path")])
+    rows.push(["Location".clone(), res4_j_text(v, "location")])
+    rows.push(["Revision".clone(), res4_j_text(v, "revision")])
+    rows.push(["Short revision".clone(), res4_j_text(v, "short_revision")])
+    rows.push(["Digest".clone(), res4_j_text(v, "digest")])
+    rows.push(["Size".clone(), res4_j_num_text(v, "total_size")])
+    rows.push(["Created".clone(), res4_j_text(v, "created_at")])
+    r.writeln(res4_table_str(rows))
+}
+
+fn res4_cr_tag_delete(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("name-regex-delete", 0))
+    specs.push(val("name-regex-keep", 0))
+    specs.push(val("keep-n", 0))
+    specs.push(val("older-than", 0))
+    specs.push(sw("yes", 'y'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(val("repo", 'R'))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_CR_TAG_DELETE_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() < 1 || p.rest.len() > 2 {
+        r.fail("accepts between 1 and 2 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let .Some(id) = res4_cr_parse_id(p.rest[0].clone(), mut r) else { return }
+    let tag_name = if p.rest.len() == 2 { p.rest[1].clone() } else { "".clone() }
+    let regd = p.value("name-regex-delete", "")
+    let regk = p.value("name-regex-keep", "")
+    let keep_set = p.has("keep-n")
+    let keep_raw = p.value("keep-n", "0")
+    let older = p.value("older-than", "")
+    let bulk = p.has("name-regex-delete") || p.has("name-regex-keep") || keep_set || p.has("older-than")
+    if tag_name == "" && !bulk {
+        r.fail("either a tag name or at least one bulk deletion flag is required")
+        return
+    }
+    if tag_name != "" && bulk {
+        r.fail("either a tag name or bulk deletion flags must be passed, but not both")
+        return
+    }
+    let keep_n: u64 = 0
+    if bulk {
+        if regd == "" && regk == "" && !keep_set && older == "" {
+            r.fail("at least one bulk deletion flag must be non-empty")
+            return
+        }
+        if keep_set {
+            match parse_u64(keep_raw.clone()) {
+                .Some(n) => keep_n = n,
+                .None => {
+                    r.fail("--keep-n must be zero or a positive integer")
+                    return
+                },
+            }
+        }
+    }
+    if !p.bool_of("yes") {
+        r.fail("--yes or -y flag is required when not running interactively")
+        return
+    }
+    let .Some((t, ppath, full, _)) = res4_proj(cfg, p.value("repo", ""), mut r) else { return }
+    if !bulk {
+        let path = "$ppath/registry/repositories/$id/tags/${pct_encode(tag_name.clone())}"
+        let what = "failed to delete container registry tag \"$tag_name\" from repository $id on $full; ensure the container registry repository belongs to $full, or specify the owning project with -R <project>."
+        let .Some(reply) = res4_delete(t, path, what, mut r) else { return }
+        if out == "json" {
+            let pairs: Vec<(str, J)> = []
+            pairs.push(("repository_id", .Int(id)))
+            pairs.push(("tag", .Str(tag_name.clone())))
+            pairs.push(("deleted", .Bool(true)))
+            res4_emit_value(res4_json_obj(pairs), jq, mut r)
+            return
+        }
+        r.writeln("Deleting container registry tag $full:$tag_name")
+        r.writeln("Container registry tag \"$tag_name\" deleted.")
+        return
+    }
+    let q: Vec<(str, str)> = []
+    if regd != "" { q.push(("name_regex_delete", regd.clone())) }
+    if regk != "" { q.push(("name_regex_keep", regk.clone())) }
+    if keep_set { q.push(("keep_n", "$keep_n")) }
+    if older != "" { q.push(("older_than", older.clone())) }
+    let path = res4_with_query("$ppath/registry/repositories/$id/tags", q)
+    let what = "failed to delete container registry tags from repository $id on $full; ensure the container registry repository belongs to $full, or specify the owning project with -R <project>."
+    let .Some(reply) = res4_delete(t, path, what, mut r) else { return }
+    if out == "json" {
+        let pairs: Vec<(str, J)> = []
+        pairs.push(("repository_id", .Int(id)))
+        pairs.push(("scheduled", .Bool(true)))
+        res4_emit_value(res4_json_obj(pairs), jq, mut r)
+        return
+    }
+    r.writeln("Scheduling container registry tags for deletion repo=$full repository=$id")
+    r.writeln("Container registry tags scheduled for deletion. They may remain visible until GitLab finishes the background deletion job.")
+}
+
+pub fn run_container_registry(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 {
+        r.write(RES4_CR_HELP)
+        return r.clone()
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    if sub == "-h" || sub == "--help" {
+        r.write(RES4_CR_HELP)
+        return r.clone()
+    }
+    if sub == "repository" {
+        if args.len() == 0 {
+            r.write(RES4_CR_REPO_HELP)
+            return r.clone()
+        }
+        let c = args[0].clone()
+        let rest: Vec<str> = []
+        for i in 1..args.len() { rest.push(args[i].clone()) }
+        if c == "-h" || c == "--help" {
+            r.write(RES4_CR_REPO_HELP)
+            return r.clone()
+        }
+        if c == "list" || c == "ls" {
+            res4_cr_repo_list(rest, cfg, mut r)
+            return r.clone()
+        }
+        if c == "view" || c == "show" {
+            res4_cr_repo_view(rest, cfg, mut r)
+            return r.clone()
+        }
+        if c == "delete" || c == "del" {
+            res4_cr_repo_delete(rest, cfg, mut r)
+            return r.clone()
+        }
+        r.fail("unknown command \"$c\" for \"glab container-registry repository\"")
+        return r.clone()
+    }
+    if sub == "tag" || sub == "tags" {
+        if args.len() == 0 {
+            r.write(RES4_CR_TAG_HELP)
+            return r.clone()
+        }
+        let c = args[0].clone()
+        let rest: Vec<str> = []
+        for i in 1..args.len() { rest.push(args[i].clone()) }
+        if c == "-h" || c == "--help" {
+            r.write(RES4_CR_TAG_HELP)
+            return r.clone()
+        }
+        if c == "list" || c == "ls" {
+            res4_cr_tag_list(rest, cfg, mut r)
+            return r.clone()
+        }
+        if c == "view" || c == "show" {
+            res4_cr_tag_view(rest, cfg, mut r)
+            return r.clone()
+        }
+        if c == "delete" || c == "del" {
+            res4_cr_tag_delete(rest, cfg, mut r)
+            return r.clone()
+        }
+        r.fail("unknown command \"$c\" for \"glab container-registry tag\"")
+        return r.clone()
+    }
+    r.fail("unknown command \"$sub\" for \"glab container-registry\"")
+    r.clone()
+}
+
+// ---------------------------------------------------------------------------
+// packages
+// ---------------------------------------------------------------------------
+
+fn res4_pkg_type_ok(t: str) -> bool {
+    for x in ["cargo", "composer", "conan", "debian", "generic", "golang", "helm", "maven", "ml_model", "npm", "nuget", "pypi", "rpm", "rubygems", "terraform_module"] {
+        if x == t { return true }
+    }
+    false
+}
+
+fn res4_pkg_check_type(pt: str, mut r: CmdResult) -> bool {
+    if res4_pkg_type_ok(pt.clone()) { return true }
+    r.fail("invalid argument \"$pt\" for \"--package-type\" flag: must be one of [cargo, composer, conan, debian, generic, golang, helm, maven, ml_model, npm, nuget, pypi, rpm, rubygems, terraform_module]")
+    false
+}
+
+fn res4_basename(p: str) -> str {
+    let cut = p.rfind("/") ?? p.len()
+    let bs = p.rfind("\\") ?? p.len()
+    if bs < p.len() && bs > cut { cut = bs }
+    if cut < p.len() { p[cut + 1..p.len()].clone() } else { p.clone() }
+}
+
+fn res4_pkg_find_by_name(t: Target, ppath: str, name: str, ptype: str, version: str, mut r: CmdResult) -> Option<i64> needs { http.Client } {
+    let q: Vec<(str, str)> = []
+    q.push(("per_page", "100"))
+    q.push(("package_name", name.clone()))
+    q.push(("package_type", ptype.clone()))
+    q.push(("package_version", version.clone()))
+    let path = res4_with_query("$ppath/packages", q)
+    let .Some(reply) = res4_get(t, path, "error fetching packages", mut r) else { return .None }
+    let .Some(v) = reply_json(reply) else {
+        r.fail("error fetching packages: invalid JSON response")
+        return .None
+    }
+    let items = res4_json_array(v)
+    let matches: Vec<J> = []
+    for item in items {
+        if res4_j_text(item.clone(), "name") == name && res4_j_text(item.clone(), "package_type") == ptype && res4_j_text(item.clone(), "version") == version {
+            matches.push(item.clone())
+        }
+    }
+    if matches.len() == 0 {
+        r.fail("couldn't locate package \"$name\" with package-type \"$ptype\" and version \"$version\"")
+        return .None
+    }
+    if matches.len() > 1 {
+        let ids: Vec<str> = []
+        for m in matches.clone() {
+            ids.push(res4_j_num_text(m, "id"))
+        }
+        let joined = std.text.join(ids, ", ")
+        r.fail("found ${matches.len()} packages named \"$name\" with package-type \"$ptype\" and version \"$version\" (IDs: $joined)")
+        return .None
+    }
+    .Some(j_int(matches[0].clone(), "id"))
+}
+
+fn res4_pkg_list(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("page", 'p'))
+    specs.push(val("per-page", 'P'))
+    specs.push(val("name", 'n'))
+    specs.push(val("package-type", 0))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(val("repo", 'R'))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_PACKAGES_LIST_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "json", mut r) else { return }
+    let .Some((t, ppath, full, _)) = res4_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let name = p.value("name", "")
+    let pt = p.value("package-type", "")
+    if pt != "" && !res4_pkg_check_type(pt.clone(), mut r) { return }
+    let page = p.u64_of("page", 1)
+    let per = p.u64_of("per-page", 30)
+    let q: Vec<(str, str)> = []
+    q.push(("page", "$page"))
+    q.push(("per_page", "$per"))
+    if name != "" { q.push(("package_name", name.clone())) }
+    if pt != "" { q.push(("package_type", pt.clone())) }
+    let path = res4_with_query("$ppath/packages", q)
+    let .Some(reply) = res4_get(t, path, "failed to list packages", mut r) else { return }
+    if out == "json" {
+        res4_emit_raw(reply, jq, mut r)
+        return
+    }
+    let .Some(v) = reply_json(reply) else {
+        r.fail("failed to list packages: invalid JSON response")
+        return
+    }
+    let items = res4_json_array(v)
+    let count = items.len()
+    if count == 0 {
+        r.writeln("No packages available on $full.")
+        return
+    }
+    r.writeln(res4_list_title("package", full, page, count, res4_total_header(reply)))
+    let rows: Vec<Vec<str>> = []
+    rows.push(["ID".clone(), "Name".clone(), "Version".clone(), "Type".clone()])
+    for item in items {
+        let row: Vec<str> = []
+        row.push(res4_j_num_text(item.clone(), "id"))
+        row.push(res4_j_text(item.clone(), "name"))
+        row.push(res4_j_text(item.clone(), "version"))
+        row.push(res4_j_text(item, "package_type"))
+        rows.push(row)
+    }
+    r.writeln(res4_table_str(rows))
+}
+
+fn res4_pkg_delete(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(sw("yes", 'y'))
+    specs.push(val("id", 0))
+    specs.push(val("name", 0))
+    specs.push(val("version", 0))
+    specs.push(val("package-type", 0))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(val("repo", 'R'))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_PACKAGES_DELETE_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let pos = if p.rest.len() == 1 { p.rest[0].clone() } else { "".clone() }
+    if pos != "" && (p.has("id") || p.has("name")) {
+        r.fail("the package ID argument \"$pos\" cannot be combined with --id or --name")
+        return
+    }
+    if p.has("id") && p.has("name") {
+        r.fail("if any flags in the group [id name] are set none of the others can be; [id name] were all set")
+        return
+    }
+    let name = p.value("name", "")
+    let version = p.value("version", "")
+    let id_flag = p.value("id", "")
+    let package_id: i64 = 0
+    let ptype = p.value("package-type", "generic")
+    if name != "" {
+        if version == "" {
+            r.fail("if any flags in the group [name version] are set none of the others can be; [name] were set but [version] were not")
+            return
+        }
+        if !res4_pkg_check_type(ptype.clone(), mut r) { return }
+    } else {
+        if p.has("package-type") {
+            r.fail("--package-type can only be used with --name")
+            return
+        }
+        if p.has("id") {
+            match parse_u64(id_flag.clone()) {
+                .Some(n) => if n > 0 { package_id = n.to_i64() } else {
+                    r.fail("invalid package ID: \"$id_flag\"")
+                    return
+                },
+                .None => {
+                    r.fail("invalid package ID: \"$id_flag\"")
+                    return
+                },
+            }
+        } else if pos != "" {
+            match parse_u64(pos.clone()) {
+                .Some(n) => if n > 0 { package_id = n.to_i64() } else {
+                    r.fail("package ID must be an integer: $pos")
+                    return
+                },
+                .None => {
+                    r.fail("package ID must be an integer: $pos")
+                    return
+                },
+            }
+        } else {
+            r.fail("provide a package ID argument, or the --id or --name flag")
+            return
+        }
+    }
+    if !p.bool_of("yes") {
+        r.fail("--yes or -y flag is required when not running interactively")
+        return
+    }
+    let .Some((t, ppath, full, _)) = res4_proj(cfg, p.value("repo", ""), mut r) else { return }
+    if name != "" {
+        let .Some(resolved) = res4_pkg_find_by_name(t, ppath.clone(), name.clone(), ptype.clone(), version.clone(), mut r) else { return }
+        package_id = resolved
+    }
+    if out != "json" {
+        r.writeln("Deleting package repo=$full packageID=$package_id")
+    }
+    let .Some(_) = res4_delete(t, "$ppath/packages/$package_id", "failed to delete package", mut r) else { return }
+    if out == "json" {
+        let pairs: Vec<(str, J)> = []
+        pairs.push(("id", .Int(package_id)))
+        pairs.push(("deleted", .Bool(true)))
+        res4_emit_value(res4_json_obj(pairs), jq, mut r)
+        return
+    }
+    r.writeln("Package $package_id deleted.")
+}
+
+fn res4_pkg_upload(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("name", 'n'))
+    specs.push(val("version", 'v'))
+    specs.push(val("filename", 0))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(val("repo", 'R'))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_PACKAGES_UPLOAD_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    let name = p.value("name", "")
+    let version = p.value("version", "")
+    if name == "" {
+        r.fail("required flag(s) \"name\" not set")
+        return
+    }
+    if version == "" {
+        r.fail("required flag(s) \"version\" not set")
+        return
+    }
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let file_path = p.rest[0].clone()
+    let data = try { std.sys.Fs.read(file_path.clone())? } catch { err => {
+        r.fail("unable to read file at $file_path: ${std.text.show(err)}")
+        return
+    } }
+    let filename = p.value("filename", "")
+    let stored = if filename == "" { res4_basename(file_path.clone()) } else { filename.clone() }
+    let .Some((t, ppath, full, _)) = res4_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let rel = "$ppath/packages/generic/${pct_encode(name.clone())}/${pct_encode(version.clone())}/${pct_encode(stored.clone())}"
+    if out != "json" {
+        r.writeln("Uploading package file repo=$full package=$name version=$version file=$stored")
+    }
+    let .Some(reply) = res4_req(t, "PUT", rel, Body.Bytes { data: data }, mut r) else { return }
+    if !status_ok(reply) {
+        let msg = api_error(reply, "failed to upload package file") ?? "failed to upload package file"
+        r.fail(msg)
+        return
+    }
+    if out == "json" {
+        res4_emit_raw(reply, jq, mut r)
+        return
+    }
+    let sha = match reply_json(reply) {
+        .Some(v) => res4_j_text(v, "file_sha256"),
+        .None => "".clone(),
+    }
+    let url = api_url(t, rel)
+    r.writeln("Package file $stored uploaded.")
+    r.writeln("  url $url")
+    if sha != "" { r.writeln("  sha256 $sha") }
+}
+
+fn res4_pkg_download(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("name", 'n'))
+    specs.push(val("version", 0))
+    specs.push(val("filename", 0))
+    specs.push(val("path", 'p'))
+    specs.push(sw("force", 0))
+    specs.push(sw("no-verify", 0))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    specs.push(val("repo", 'R'))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_PACKAGES_DOWNLOAD_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    let name = p.value("name", "")
+    let version = p.value("version", "")
+    let filename = p.value("filename", "")
+    if name == "" {
+        r.fail("required flag(s) \"name\" not set")
+        return
+    }
+    if version == "" {
+        r.fail("required flag(s) \"version\" not set")
+        return
+    }
+    if filename == "" {
+        r.fail("required flag(s) \"filename\" not set")
+        return
+    }
+    let raw_dest = p.value("path", "")
+    let dest = if raw_dest == "" {
+        filename.clone()
+    } else if raw_dest.ends_with("/") || raw_dest.ends_with("\\") || res4_is_dir(raw_dest.clone()) {
+        std.path.join(raw_dest.clone(), filename.clone())
+    } else {
+        raw_dest.clone()
+    }
+    if file_exists(dest.clone()) && !p.bool_of("force") {
+        r.fail("file $dest already exists; use --force to overwrite current file")
+        return
+    }
+    let .Some((t, ppath, _, _)) = res4_proj(cfg, p.value("repo", ""), mut r) else { return }
+    let rel = "$ppath/packages/generic/${pct_encode(name.clone())}/${pct_encode(version.clone())}/${pct_encode(filename.clone())}"
+    let .Some(reply) = res4_get(t, rel, "failed to download package file", mut r) else { return }
+    let size = reply.body.len()
+    let parent = std.path.parent(dest.clone()) ?? ""
+    if parent != "" && parent != "." {
+        try { std.sys.Fs.make_dir_all(parent.clone())? } catch { err => {
+            r.fail("creating directory for $dest: ${std.text.show(err)}")
+            return
+        } }
+    }
+    let data = reply.body.clone()
+    try { std.sys.Fs.write_atomic(dest.clone(), data)? } catch { err => {
+        r.fail("writing package file to $dest: ${std.text.show(err)}")
+        return
+    } }
+    if out == "json" {
+        let pairs: Vec<(str, J)> = []
+        pairs.push(("path", .Str(dest.clone())))
+        pairs.push(("name", .Str(name.clone())))
+        pairs.push(("version", .Str(version.clone())))
+        pairs.push(("filename", .Str(filename.clone())))
+        pairs.push(("size", .Int(size.to_i64())))
+        res4_emit_value(res4_json_obj(pairs), jq, mut r)
+        return
+    }
+    r.writeln("Downloaded package file to '$dest'")
+}
+
+pub fn run_packages(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 {
+        r.write(RES4_PACKAGES_HELP)
+        return r.clone()
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    if sub == "-h" || sub == "--help" {
+        r.write(RES4_PACKAGES_HELP)
+        return r.clone()
+    }
+    if sub == "list" || sub == "ls" {
+        res4_pkg_list(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "delete" || sub == "del" || sub == "rm" {
+        if sub == "rm" {
+            r.errln("Command \"rm\" is deprecated, use `glab packages del` instead.")
+        }
+        res4_pkg_delete(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "upload" || sub == "ul" {
+        res4_pkg_upload(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "download" || sub == "dl" {
+        res4_pkg_download(args, cfg, mut r)
+        return r.clone()
+    }
+    r.fail("unknown command \"$sub\" for \"glab packages\"")
+    r.clone()
+}
+
+// ---------------------------------------------------------------------------
+// service-account
+// ---------------------------------------------------------------------------
+
+fn res4_sa_base(cfg: Config, repo_flag: str, group_flag: str, mut r: CmdResult) -> Option<(Target, bool, str, str)> needs { std.sys.Env, std.sys.Fs } {
+    if repo_flag != "" && group_flag != "" {
+        r.fail("if any flags in the group [repo group] are set none of the others can be; [repo group] were all set")
+        return .None
+    }
+    let group = if repo_flag != "" { "".clone() } else if group_flag != "" { group_flag } else { env_text("GITLAB_GROUP") }
+    if group != "" {
+        let t = target_for(cfg, "", "")
+        let p = group_path(group.clone())
+        .Some((t, true, p, "group $group"))
+    } else {
+        let .Some((t, ppath, full, _)) = res4_proj(cfg, repo_flag, mut r) else { return .None }
+        .Some((t, false, ppath, "project $full"))
+    }
+}
+
+fn res4_sa_fetch_accounts(t: Target, base: str, mut r: CmdResult) -> Option<Vec<J>> needs { http.Client } {
+    let out: Vec<J> = []
+    let page: u64 = 1
+    let done = false
+    while !done {
+        let q: Vec<(str, str)> = []
+        q.push(("page", "$page"))
+        q.push(("per_page", "100"))
+        let path = res4_with_query("$base/service_accounts", q)
+        let .Some(reply) = res4_get(t, path, "failed to list service accounts", mut r) else { return .None }
+        let .Some(v) = reply_json(reply) else {
+            r.fail("failed to list service accounts: invalid JSON response")
+            return .None
+        }
+        let batch = res4_json_array(v)
+        let n = batch.len()
+        for x in batch { out.push(x.clone()) }
+        if n < 100 || page >= 100 { done = true } else { page += 1 }
+    }
+    .Some(out)
+}
+
+fn res4_sa_find_username(t: Target, base: str, username: str, scope: str, mut r: CmdResult) -> Option<J> needs { http.Client } {
+    let .Some(arr) = res4_sa_fetch_accounts(t, base, mut r) else { return .None }
+    let want = ascii_lower(username.clone())
+    for a in arr {
+        let u = res4_j_text(a.clone(), "username")
+        if ascii_lower(u) == want { return .Some(a.clone()) }
+    }
+    r.fail("no service account with username \"$username\" in $scope")
+    .None
+}
+
+fn res4_sa_resolve_id(t: Target, base: str, ref: str, scope: str, mut r: CmdResult) -> Option<i64> needs { http.Client } {
+    if is_digits(ref.clone()) {
+        match parse_u64(ref.clone()) {
+            .Some(n) => if n > 0 { return .Some(n.to_i64()) } else {
+                r.fail("invalid service account ID \"$ref\"")
+                return .None
+            },
+            .None => {
+                r.fail("invalid service account ID \"$ref\"")
+                return .None
+            },
+        }
+    }
+    let .Some(a) = res4_sa_find_username(t, base, ref.clone(), scope, mut r) else { return .None }
+    let id = j_int(a, "id")
+    if id < 1 {
+        r.fail("invalid service account ID \"$ref\"")
+        return .None
+    }
+    .Some(id)
+}
+
+fn res4_sa_details(v: J, mut r: CmdResult) {
+    let id = res4_j_num_text(v.clone(), "id")
+    let username = res4_j_text(v.clone(), "username")
+    let name = res4_j_text(v.clone(), "name")
+    let email = res4_j_text(v.clone(), "email")
+    let unconf = res4_j_text(v.clone(), "unconfirmed_email")
+    r.writeln("ID\t$id")
+    r.writeln("Username\t$username")
+    r.writeln("Name\t${res4_dash(name)}")
+    r.writeln("Email\t${res4_dash(email)}")
+    if unconf != "" {
+        r.writeln("Unconfirmed Email\t$unconf")
+    }
+}
+
+fn res4_sa_scopes_text(v: J) -> str {
+    let xs = j_arr(v, "scopes")
+    let parts: Vec<str> = []
+    for x in xs {
+        match x {
+            .Str(s) => parts.push(s.clone()),
+            _ => (),
+        }
+    }
+    if parts.len() == 0 { return "-".clone() }
+    std.text.join(parts, ", ")
+}
+
+fn res4_sa_token_details(v: J, mut r: CmdResult) {
+    let id = res4_j_num_text(v.clone(), "id")
+    let name = res4_j_text(v.clone(), "name")
+    let desc = res4_j_text(v.clone(), "description")
+    let scopes = res4_sa_scopes_text(v.clone())
+    let expires = res4_j_text(v.clone(), "expires_at")
+    r.errln("ID\t$id")
+    r.errln("Name\t$name")
+    r.errln("Description\t${res4_dash(desc)}")
+    r.errln("Scopes\t$scopes")
+    r.errln("Expires At\t${res4_dash(expires)}")
+}
+
+fn res4_sa_print_token(v: J, mut r: CmdResult) {
+    res4_sa_token_details(v.clone(), mut r)
+    let token = res4_j_text(v, "token")
+    r.writeln(token)
+}
+
+fn res4_sa_list_tokens(t: Target, base: str, account_id: i64, active: bool, search: str, mut r: CmdResult) -> Option<Vec<J>> needs { http.Client } {
+    let out: Vec<J> = []
+    let page: u64 = 1
+    let done = false
+    while !done {
+        let q: Vec<(str, str)> = []
+        q.push(("page", "$page"))
+        q.push(("per_page", "100"))
+        if active { q.push(("state", "active")) }
+        if search != "" { q.push(("search", search.clone())) }
+        let path = res4_with_query("$base/service_accounts/$account_id/personal_access_tokens", q)
+        let .Some(reply) = res4_get(t, path, "failed to list service account tokens", mut r) else { return .None }
+        let .Some(v) = reply_json(reply) else {
+            r.fail("failed to list service account tokens: invalid JSON response")
+            return .None
+        }
+        let batch = res4_json_array(v)
+        let n = batch.len()
+        for x in batch { out.push(x.clone()) }
+        if n < 100 || page >= 100 { done = true } else { page += 1 }
+    }
+    .Some(out)
+}
+
+fn res4_sa_resolve_token(t: Target, base: str, account_id: i64, ref: str, scope: str, mut r: CmdResult) -> Option<i64> needs { http.Client } {
+    if is_digits(ref.clone()) {
+        match parse_u64(ref.clone()) {
+            .Some(n) => if n > 0 { return .Some(n.to_i64()) } else {
+                r.fail("invalid token ID \"$ref\"")
+                return .None
+            },
+            .None => {
+                r.fail("invalid token ID \"$ref\"")
+                return .None
+            },
+        }
+    }
+    let .Some(tokens) = res4_sa_list_tokens(t, base, account_id, true, ref.clone(), mut r) else { return .None }
+    let matches: Vec<i64> = []
+    for tk in tokens {
+        if res4_j_text(tk.clone(), "name") == ref {
+            matches.push(j_int(tk, "id"))
+        }
+    }
+    if matches.len() == 0 {
+        r.fail("no active token named \"$ref\" for service account $account_id in $scope")
+        return .None
+    }
+    if matches.len() > 1 {
+        r.fail("multiple active tokens named \"$ref\" for service account $account_id; use the token ID instead")
+        return .None
+    }
+    .Some(matches[0])
+}
+
+fn res4_sa_list(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("group", 'g'))
+    specs.push(val("repo", 'R'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_SA_LIST_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() > 0 {
+        r.fail("unknown command \"${p.rest[0]}\" for \"glab service-account list\"")
+        return
+    }
+    let .Some((t, _, base, _)) = res4_sa_base(cfg, p.value("repo", ""), p.value("group", ""), mut r) else { return }
+    let .Some(accounts) = res4_sa_fetch_accounts(t, base, mut r) else { return }
+    if out == "json" {
+        res4_emit_value(.Arr(accounts.clone()), jq, mut r)
+        return
+    }
+    if accounts.len() == 0 {
+        r.writeln("No service accounts found.")
+        return
+    }
+    let rows: Vec<Vec<str>> = []
+    rows.push(["ID".clone(), "Username".clone(), "Name".clone(), "Email".clone()])
+    for a in accounts {
+        let row: Vec<str> = []
+        row.push(res4_j_num_text(a.clone(), "id"))
+        row.push(res4_j_text(a.clone(), "username"))
+        row.push(res4_dash(res4_j_text(a.clone(), "name")))
+        row.push(res4_dash(res4_j_text(a, "email")))
+        rows.push(row)
+    }
+    r.writeln(res4_table_str(rows))
+}
+
+fn res4_sa_get(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("group", 'g'))
+    specs.push(val("repo", 'R'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_SA_GET_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let ref = p.rest[0].clone()
+    let .Some((t, _, base, scope)) = res4_sa_base(cfg, p.value("repo", ""), p.value("group", ""), mut r) else { return }
+    let v: J = if is_digits(ref.clone()) {
+        match parse_u64(ref.clone()) {
+            .Some(n) => if n > 0 {
+                let path = "$base/service_accounts/${n}"
+                let .Some(reply) = res4_get(t, path, "failed to get service account", mut r) else { return }
+                match reply_json(reply) {
+                    .Some(x) => x,
+                    .None => {
+                        r.fail("failed to get service account: invalid JSON response")
+                        return
+                    },
+                }
+            } else {
+                r.fail("invalid service account ID \"$ref\"")
+                return
+            },
+            .None => {
+                r.fail("invalid service account ID \"$ref\"")
+                return
+            },
+        }
+    } else {
+        match res4_sa_find_username(t, base, ref.clone(), scope, mut r) {
+            .Some(x) => x,
+            .None => return,
+        }
+    }
+    if out == "json" {
+        res4_emit_value(v, jq, mut r)
+        return
+    }
+    res4_sa_details(v, mut r)
+}
+
+fn res4_sa_create(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("group", 'g'))
+    specs.push(val("repo", 'R'))
+    specs.push(val("name", 0))
+    specs.push(val("username", 0))
+    specs.push(val("email", 0))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_SA_CREATE_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() > 0 {
+        r.fail("unknown command \"${p.rest[0]}\" for \"glab service-account create\"")
+        return
+    }
+    let .Some((t, _, base, scope)) = res4_sa_base(cfg, p.value("repo", ""), p.value("group", ""), mut r) else { return }
+    let pairs: Vec<(str, J)> = []
+    if p.has("name") { pairs.push(("name", .Str(p.value("name", "")))) }
+    if p.has("username") { pairs.push(("username", .Str(p.value("username", "")))) }
+    if p.has("email") { pairs.push(("email", .Str(p.value("email", "")))) }
+    let .Some(reply) = res4_post(t, "$base/service_accounts", pairs_json(pairs), "failed to create service account", mut r) else { return }
+    let v = match reply_json(reply) {
+        .Some(x) => x,
+        .None => {
+            r.fail("failed to create service account: invalid JSON response")
+            return
+        },
+    }
+    if out == "json" {
+        res4_emit_value(v, jq, mut r)
+        return
+    }
+    res4_sa_details(v.clone(), mut r)
+    let id = res4_j_num_text(v, "id")
+    r.errln("✓ Created service account $id in $scope.")
+}
+
+fn res4_sa_update(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("group", 'g'))
+    specs.push(val("repo", 'R'))
+    specs.push(val("name", 0))
+    specs.push(val("username", 0))
+    specs.push(val("email", 0))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_SA_UPDATE_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    if !p.has("name") && !p.has("username") && !p.has("email") {
+        r.fail("at least one of the flags in the group [name username email] is required")
+        return
+    }
+    if p.has("name") && p.value("name", "").trim().len() == 0 {
+        r.fail("--name can't be empty")
+        return
+    }
+    if p.has("username") && p.value("username", "").trim().len() == 0 {
+        r.fail("--username can't be empty")
+        return
+    }
+    if p.has("email") && p.value("email", "").trim().len() == 0 {
+        r.fail("--email can't be empty")
+        return
+    }
+    let ref = p.rest[0].clone()
+    let .Some((t, _, base, scope)) = res4_sa_base(cfg, p.value("repo", ""), p.value("group", ""), mut r) else { return }
+    let .Some(id) = res4_sa_resolve_id(t, base.clone(), ref, scope.clone(), mut r) else { return }
+    let pairs: Vec<(str, J)> = []
+    if p.has("name") { pairs.push(("name", .Str(p.value("name", "")))) }
+    if p.has("username") { pairs.push(("username", .Str(p.value("username", "")))) }
+    if p.has("email") { pairs.push(("email", .Str(p.value("email", "")))) }
+    let .Some(reply) = res4_put(t, "$base/service_accounts/$id", pairs_json(pairs), "failed to update service account", mut r) else { return }
+    let v = match reply_json(reply) {
+        .Some(x) => x,
+        .None => {
+            r.fail("failed to update service account: invalid JSON response")
+            return
+        },
+    }
+    if out == "json" {
+        res4_emit_value(v, jq, mut r)
+        return
+    }
+    res4_sa_details(v, mut r)
+    r.errln("✓ Updated service account $id in $scope.")
+}
+
+fn res4_sa_delete(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("group", 'g'))
+    specs.push(val("repo", 'R'))
+    specs.push(sw("yes", 'y'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_SA_DELETE_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    if !p.bool_of("yes") {
+        r.fail("--yes required when not running interactively")
+        return
+    }
+    let ref = p.rest[0].clone()
+    let .Some((t, _, base, scope)) = res4_sa_base(cfg, p.value("repo", ""), p.value("group", ""), mut r) else { return }
+    let .Some(id) = res4_sa_resolve_id(t, base.clone(), ref, scope.clone(), mut r) else { return }
+    let .Some(_) = res4_delete(t, "$base/service_accounts/$id", "failed to delete service account", mut r) else { return }
+    if out == "json" {
+        let pairs: Vec<(str, J)> = []
+        pairs.push(("id", .Int(id)))
+        pairs.push(("deleted", .Bool(true)))
+        res4_emit_value(res4_json_obj(pairs), jq, mut r)
+        return
+    }
+    r.writeln("✓ Scheduled service account $id of $scope for deletion.")
+}
+
+fn res4_sa_token_list(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("group", 'g'))
+    specs.push(val("repo", 'R'))
+    specs.push(sw("active", 'a'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_SA_TOKEN_LIST_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() != 1 {
+        r.fail("accepts 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let ref = p.rest[0].clone()
+    let .Some((t, _, base, scope)) = res4_sa_base(cfg, p.value("repo", ""), p.value("group", ""), mut r) else { return }
+    let .Some(account_id) = res4_sa_resolve_id(t, base.clone(), ref, scope, mut r) else { return }
+    let .Some(tokens) = res4_sa_list_tokens(t, base, account_id, p.bool_of("active"), "".clone(), mut r) else { return }
+    if out == "json" {
+        res4_emit_value(.Arr(tokens.clone()), jq, mut r)
+        return
+    }
+    if tokens.len() == 0 {
+        r.writeln("No tokens found for service account $account_id.")
+        return
+    }
+    let rows: Vec<Vec<str>> = []
+    rows.push(["ID".clone(), "Name".clone(), "Scopes".clone(), "Active".clone(), "Expires At".clone(), "Last Used At".clone()])
+    for tk in tokens {
+        let row: Vec<str> = []
+        row.push(res4_j_num_text(tk.clone(), "id"))
+        row.push(res4_j_text(tk.clone(), "name"))
+        row.push(res4_sa_scopes_text(tk.clone()))
+        row.push(res4_j_text(tk.clone(), "active"))
+        row.push(res4_dash(res4_j_text(tk.clone(), "expires_at")))
+        row.push(res4_dash(res4_j_text(tk, "last_used_at")))
+        rows.push(row)
+    }
+    r.writeln(res4_table_str(rows))
+}
+
+fn res4_sa_token_create(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("group", 'g'))
+    specs.push(val("repo", 'R'))
+    specs.push(val("scope", 'S'))
+    specs.push(val("description", 0))
+    specs.push(val("duration", 'D'))
+    specs.push(val("expires-at", 'E'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_SA_TOKEN_CREATE_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() != 2 {
+        r.fail("accepts 2 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let scopes = p.sliced("scope")
+    if scopes.len() == 0 {
+        r.fail("required flag(s) \"scope\" not set")
+        return
+    }
+    if p.has("duration") && p.has("expires-at") {
+        r.fail("if any flags in the group [duration expires-at] are set none of the others can be; [duration expires-at] were all set")
+        return
+    }
+    let ref = p.rest[0].clone()
+    let token_name = p.rest[1].clone()
+    let .Some((t, _, base, scope)) = res4_sa_base(cfg, p.value("repo", ""), p.value("group", ""), mut r) else { return }
+    let .Some(account_id) = res4_sa_resolve_id(t, base.clone(), ref, scope.clone(), mut r) else { return }
+    let pairs: Vec<(str, J)> = []
+    pairs.push(("name", .Str(token_name.clone())))
+    if p.has("description") { pairs.push(("description", .Str(p.value("description", "")))) }
+    let sc: Vec<J> = []
+    for s in scopes { sc.push(.Str(s.clone())) }
+    pairs.push(("scopes", .Arr(sc)))
+    let expires = p.value("expires-at", "")
+    if expires != "" { pairs.push(("expires_at", .Str(expires.clone()))) }
+    let .Some(reply) = res4_post(t, "$base/service_accounts/$account_id/personal_access_tokens", pairs_json(pairs), "failed to create service account token", mut r) else { return }
+    let v = match reply_json(reply) {
+        .Some(x) => x,
+        .None => {
+            r.fail("failed to create service account token: invalid JSON response")
+            return
+        },
+    }
+    if out == "json" {
+        res4_emit_value(v, jq, mut r)
+        return
+    }
+    res4_sa_print_token(v.clone(), mut r)
+    let id = res4_j_num_text(v, "id")
+    r.errln("! Created token $id for service account $account_id in $scope. Store the token value now. It is not shown again.")
+}
+
+fn res4_sa_token_revoke(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("group", 'g'))
+    specs.push(val("repo", 'R'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_SA_TOKEN_REVOKE_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() != 2 {
+        r.fail("accepts 2 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let ref = p.rest[0].clone()
+    let token_ref = p.rest[1].clone()
+    let .Some((t, _, base, scope)) = res4_sa_base(cfg, p.value("repo", ""), p.value("group", ""), mut r) else { return }
+    let .Some(account_id) = res4_sa_resolve_id(t, base.clone(), ref, scope.clone(), mut r) else { return }
+    let .Some(token_id) = res4_sa_resolve_token(t, base.clone(), account_id, token_ref, scope.clone(), mut r) else { return }
+    let .Some(_) = res4_delete(t, "$base/service_accounts/$account_id/personal_access_tokens/$token_id", "failed to revoke service account token", mut r) else { return }
+    if out == "json" {
+        let pairs: Vec<(str, J)> = []
+        pairs.push(("token_id", .Int(token_id)))
+        pairs.push(("account_id", .Int(account_id)))
+        pairs.push(("revoked", .Bool(true)))
+        res4_emit_value(res4_json_obj(pairs), jq, mut r)
+        return
+    }
+    r.writeln("Revoked token $token_id of service account $account_id in $scope.")
+}
+
+fn res4_sa_token_rotate(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("group", 'g'))
+    specs.push(val("repo", 'R'))
+    specs.push(val("duration", 'D'))
+    specs.push(val("expires-at", 'E'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_SA_TOKEN_ROTATE_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() != 2 {
+        r.fail("accepts 2 arg(s), received ${p.rest.len()}")
+        return
+    }
+    if p.has("duration") && p.has("expires-at") {
+        r.fail("if any flags in the group [duration expires-at] are set none of the others can be; [duration expires-at] were all set")
+        return
+    }
+    let ref = p.rest[0].clone()
+    let token_ref = p.rest[1].clone()
+    let .Some((t, _, base, scope)) = res4_sa_base(cfg, p.value("repo", ""), p.value("group", ""), mut r) else { return }
+    let .Some(account_id) = res4_sa_resolve_id(t, base.clone(), ref, scope.clone(), mut r) else { return }
+    let .Some(old_token_id) = res4_sa_resolve_token(t, base.clone(), account_id, token_ref, scope.clone(), mut r) else { return }
+    let pairs: Vec<(str, J)> = []
+    let expires = p.value("expires-at", "")
+    if expires != "" { pairs.push(("expires_at", .Str(expires.clone()))) }
+    let .Some(reply) = res4_post(t, "$base/service_accounts/$account_id/personal_access_tokens/$old_token_id/rotate", pairs_json(pairs), "failed to rotate service account token", mut r) else { return }
+    let v = match reply_json(reply) {
+        .Some(x) => x,
+        .None => {
+            r.fail("failed to rotate service account token: invalid JSON response")
+            return
+        },
+    }
+    if out == "json" {
+        res4_emit_value(v, jq, mut r)
+        return
+    }
+    res4_sa_print_token(v.clone(), mut r)
+    let new_id = res4_j_num_text(v, "id")
+    r.errln("! Rotated token $old_token_id of service account $account_id in $scope into token $new_id. Store the token value now. It is not shown again.")
+}
+
+pub fn run_service_account(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 {
+        r.write(RES4_SA_HELP)
+        return r.clone()
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    if sub == "-h" || sub == "--help" {
+        r.write(RES4_SA_HELP)
+        return r.clone()
+    }
+    if sub == "list" || sub == "ls" {
+        res4_sa_list(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "get" {
+        res4_sa_get(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "create" {
+        res4_sa_create(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "update" {
+        res4_sa_update(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "delete" || sub == "del" {
+        res4_sa_delete(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "token" {
+        if args.len() == 0 {
+            r.write(RES4_SA_TOKEN_HELP)
+            return r.clone()
+        }
+        let c = args[0].clone()
+        let rest: Vec<str> = []
+        for i in 1..args.len() { rest.push(args[i].clone()) }
+        if c == "-h" || c == "--help" {
+            r.write(RES4_SA_TOKEN_HELP)
+            return r.clone()
+        }
+        if c == "list" || c == "ls" {
+            res4_sa_token_list(rest, cfg, mut r)
+            return r.clone()
+        }
+        if c == "create" {
+            res4_sa_token_create(rest, cfg, mut r)
+            return r.clone()
+        }
+        if c == "revoke" {
+            res4_sa_token_revoke(rest, cfg, mut r)
+            return r.clone()
+        }
+        if c == "rotate" {
+            res4_sa_token_rotate(rest, cfg, mut r)
+            return r.clone()
+        }
+        r.fail("unknown command \"$c\" for \"glab service-account token\"")
+        return r.clone()
+    }
+    r.fail("unknown command \"$sub\" for \"glab service-account\"")
+    r.clone()
+}
+
+// ---------------------------------------------------------------------------
+// skills
+// ---------------------------------------------------------------------------
+
+const RES4_SKILL_DESC_GLAB: str = "GitLab CLI (glab) for working with GitLab from the command line. Read this skill before running any `glab` or GitLab API command — it applies to every GitLab operation, whether reading or writing (for example merge requests, issues, work items, discussions and threaded replies, comments, CI/CD pipelines, releases, packages, members, and project settings). Whenever a task touches GitLab in any way, consult this skill first so you use the correct, safe command on the first try. Prefer glab over raw API calls for all GitLab operations."
+const RES4_SKILL_DESC_STACK: str = "Manage stacked diffs and merge requests with the GitLab CLI. Use when the user wants to create, save, amend, sync, navigate, reorder, or infer from commits a stack of dependent merge requests. Triggers on tasks involving stacked diffs, stacked MRs, dependent merge requests, or incremental code review workflows using `glab stack`."
+const RES4_SKILL_DESC_ORBIT: str = "Use the `glab orbit` CLI for questions about code structure, blast radius, cross-project links, and relationships across GitLab entities, and to build a repo map. It works on hosted or local data. Skip it for single-entity lookups or writes that `glab` already handles."
+
+fn res4_skill_info(name: str) -> Option<(str, str, str)> {
+    if name == "glab" {
+        return .Some(("gitlab-org/cli".clone(), "v1.141.0".clone(), "internal/commands/skills/bundled/assets/glab".clone()))
+    }
+    if name == "glab-stack" {
+        return .Some(("gitlab-org/cli".clone(), "v1.141.0".clone(), "internal/commands/skills/bundled/assets/glab-stack".clone()))
+    }
+    if name == "orbit" {
+        return .Some(("gitlab-org/orbit/knowledge-graph".clone(), "latest".clone(), "skills/orbit-wrapper".clone()))
+    }
+    .None
+}
+
+fn res4_skill_source(name: str) -> str {
+    if name == "orbit" { "remote".clone() } else { "bundled".clone() }
+}
+
+fn res4_skill_desc(name: str) -> str {
+    if name == "glab" { RES4_SKILL_DESC_GLAB.clone() }
+    else if name == "glab-stack" { RES4_SKILL_DESC_STACK.clone() }
+    else if name == "orbit" { RES4_SKILL_DESC_ORBIT.clone() }
+    else { "".clone() }
+}
+
+fn res4_git_root() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let cwd = env_text("PWD")
+    let start = if cwd != "" { cwd } else { ".".clone() }
+    let dir = start.clone()
+    let done = false
+    while !done {
+        if file_exists("$dir/.git") { return .Some(dir) }
+        let parent = std.path.parent(dir.clone()) ?? return .None
+        if parent == dir || parent.len() == 0 { return .None }
+        dir = parent
+    }
+    .None
+}
+
+fn res4_skill_fetch_files(cfg: Config, name: str, mut r: CmdResult) -> Option<Vec<(str, Vec<u8>)>> needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let .Some((project, ref0, path)) = res4_skill_info(name.clone()) else {
+        r.fail("unknown skill \"$name\". Run 'glab skills list' to see available skills")
+        return .None
+    }
+    let t = res4_update_target(cfg)
+    let ref = ref0.clone()
+    if ref == "latest" {
+        let meta_path = "projects/${pct_encode(project.clone())}"
+        let .Some(meta) = res4_get(t, meta_path, "resolving 'latest' for $project", mut r) else { return .None }
+        match reply_json(meta) {
+            .Some(v) => {
+                let db = res4_j_text(v, "default_branch")
+                if db != "" { ref = db } else {
+                    r.fail("project $project has no default_branch")
+                    return .None
+                }
+            },
+            .None => {
+                r.fail("resolving 'latest' for $project: invalid JSON response")
+                return .None
+            },
+        }
+    }
+    let q: Vec<(str, str)> = []
+    q.push(("path", path.clone()))
+    q.push(("ref", ref.clone()))
+    q.push(("recursive", "true"))
+    q.push(("per_page", "100"))
+    let tree_path = res4_with_query("projects/${pct_encode(project.clone())}/repository/tree", q)
+    let .Some(tree_reply) = res4_get(t, tree_path, "listing $project@$ref:$path", mut r) else { return .None }
+    let .Some(tv) = reply_json(tree_reply) else {
+        r.fail("listing $project@$ref:$path: invalid JSON response")
+        return .None
+    }
+    let entries = res4_json_array(tv)
+    let prefix = "$path/"
+    let out: Vec<(str, Vec<u8>)> = []
+    for entry in entries {
+        if res4_j_text(entry.clone(), "type") != "blob" { continue }
+        let full = res4_j_text(entry, "path")
+        if !full.starts_with(prefix.clone()) { continue }
+        let rel = full[prefix.len()..full.len()].clone()
+        let url = "https://gitlab.com/$project/-/raw/$ref/$full"
+        let .Some(rep) = res4_req(t, "GET", url, Body.None, mut r) else { return .None }
+        if !status_ok(rep) {
+            r.fail("fetching $full: ${reply_error(rep)}")
+            return .None
+        }
+        out.push((rel, rep.body.clone()))
+    }
+    if out.len() == 0 {
+        r.fail("remote skill \"$name\" at $project@$ref:$path has no files")
+        return .None
+    }
+    .Some(out)
+}
+
+fn res4_skill_write_files(dir: str, files: Vec<(str, Vec<u8>)>, mut r: CmdResult) -> bool needs { std.sys.Fs } {
+    for (rel, data) in files {
+        let dest = std.path.join(dir.clone(), rel.clone())
+        let parent = std.path.parent(dest.clone()) ?? ""
+        if parent != "" && parent != "." {
+            let made = try {
+                std.sys.Fs.make_dir_all(parent.clone())?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            if !made {
+                r.fail("creating directory for $dest")
+                return false
+            }
+        }
+        let wrote = try {
+            std.sys.Fs.write_atomic(dest.clone(), data)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if !wrote {
+            r.fail("writing $dest")
+            return false
+        }
+    }
+    true
+}
+
+fn res4_skills_list(args: [str], mut r: CmdResult) needs { std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_SKILLS_LIST_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() > 0 {
+        r.fail("unknown command \"${p.rest[0]}\" for \"glab skills list\"")
+        return
+    }
+    let names = ["glab", "glab-stack", "orbit"]
+    if out == "json" {
+        let items: Vec<J> = []
+        for n in names {
+            let nm = n.clone()
+            let pairs: Vec<(str, J)> = []
+            pairs.push(("name", .Str(nm.clone())))
+            pairs.push(("source", .Str(res4_skill_source(nm.clone()))))
+            pairs.push(("description", .Str(res4_skill_desc(nm))))
+            items.push(res4_json_obj(pairs))
+        }
+        res4_emit_value(.Arr(items), jq, mut r)
+        return
+    }
+    r.writeln("Name\tSource\tDescription")
+    for n in names {
+        let nm = n.clone()
+        let src = res4_skill_source(nm.clone())
+        let desc = res4_skill_desc(nm.clone())
+        r.writeln("$nm\t$src\t$desc")
+    }
+}
+
+fn res4_skills_get(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_SKILLS_GET_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() == 0 {
+        r.fail("skill name is required; available bundled skills: glab, glab-stack")
+        return
+    }
+    if p.rest.len() > 2 {
+        r.fail("accepts at most 2 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let name = p.rest[0].clone()
+    if name != "glab" && name != "glab-stack" {
+        r.fail("unknown skill \"$name\"; only bundled skills can be printed (available: glab, glab-stack), and remote skills from 'glab skills list' can be installed with 'glab skills install <name>'")
+        return
+    }
+    let path = if p.rest.len() == 2 { p.rest[1].clone() } else { "SKILL.md".clone() }
+    if path.contains("..") {
+        r.fail("unknown path \"$path\" for bundled skill \"$name\"")
+        return
+    }
+    let t = res4_update_target(cfg)
+    let url = "https://gitlab.com/gitlab-org/cli/-/raw/v1.141.0/internal/commands/skills/bundled/assets/$name/$path"
+    let .Some(rep) = res4_req(t, "GET", url, Body.None, mut r) else { return }
+    if rep.status == 404 {
+        r.fail("unknown path \"$path\" for bundled skill \"$name\"")
+        return
+    }
+    if !status_ok(rep) {
+        r.fail("failed to fetch skill file: ${reply_error(rep)}")
+        return
+    }
+    if out == "json" {
+        let content = std.text.from_utf8_lossy(rep.body.view_of())
+        let pairs: Vec<(str, J)> = []
+        pairs.push(("name", .Str(name.clone())))
+        pairs.push(("path", .Str(path.clone())))
+        pairs.push(("content", .Str(content)))
+        res4_emit_value(res4_json_obj(pairs), jq, mut r)
+        return
+    }
+    r.write_bytes(rep.body.view_of())
+}
+
+fn res4_skills_install(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(sw("global", 'g'))
+    specs.push(val("path", 0))
+    specs.push(sw("force", 'f'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_SKILLS_INSTALL_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let global = p.bool_of("global")
+    let custom = p.value("path", "")
+    if global && custom != "" {
+        r.fail("if any flags in the group [global path] are set none of the others can be; [global path] were all set")
+        return
+    }
+    let name = if p.rest.len() == 1 { p.rest[0].clone() } else { "glab".clone() }
+    if res4_skill_info(name.clone()) is .None {
+        r.fail("unknown skill \"$name\". Run 'glab skills list' to see available skills")
+        return
+    }
+    let target = if custom != "" {
+        custom.clone()
+    } else if global {
+        "${home_dir()}/.agents/skills"
+    } else {
+        match res4_git_root() {
+            .Some(root) => "$root/.agents/skills",
+            .None => {
+                r.fail("not in a Git repository. Use --global or --path to specify a target")
+                return
+            },
+        }
+    }
+    let skill_dir = std.path.join(target.clone(), name.clone())
+    let skill_md = "$skill_dir/SKILL.md"
+    let exists = file_exists(skill_md.clone())
+    if exists && !p.bool_of("force") {
+        r.errln("! $skill_md already exists. Use --force to overwrite.")
+        return
+    }
+    let .Some(files) = res4_skill_fetch_files(cfg, name.clone(), mut r) else { return }
+    if !res4_skill_write_files(skill_dir.clone(), files, mut r) { return }
+    if out == "json" {
+        let pairs: Vec<(str, J)> = []
+        pairs.push(("name", .Str(name.clone())))
+        pairs.push(("path", .Str(skill_dir.clone())))
+        pairs.push(("installed", .Bool(true)))
+        pairs.push(("overwritten", .Bool(exists)))
+        res4_emit_value(res4_json_obj(pairs), jq, mut r)
+        return
+    }
+    if exists {
+        r.writeln("✓ Overwrote $skill_dir")
+    } else {
+        r.writeln("✓ Installed $skill_dir")
+    }
+}
+
+fn res4_skills_update(args: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(sw("all", 0))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_SKILLS_UPDATE_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let all = p.bool_of("all")
+    let requested = if p.rest.len() == 1 { p.rest[0].clone() } else { "".clone() }
+    if requested == "" && !all {
+        r.fail("pass a skill name or use --all")
+        return
+    }
+    if requested != "" && all {
+        r.fail("cannot combine a skill name with --all")
+        return
+    }
+    let targets: Vec<(str, str, str)> = []
+    let names = ["glab", "glab-stack", "orbit"]
+    let locations: Vec<(str, str)> = []
+    match res4_git_root() {
+        .Some(root) => locations.push(("project".clone(), "$root/.agents/skills")),
+        .None => (),
+    }
+    locations.push(("global".clone(), "${home_dir()}/.agents/skills"))
+    for (scope, base) in locations {
+        for n in names {
+            let nm = n.clone()
+            if requested != "" && nm != requested { continue }
+            let dir = std.path.join(base.clone(), nm.clone())
+            if res4_is_dir(dir.clone()) {
+                targets.push((nm.clone(), dir, scope.clone()))
+            }
+        }
+    }
+    if targets.len() == 0 {
+        if requested != "" {
+            r.fail("skill \"$requested\" is not installed in any known location. Run 'glab skills install $requested' first")
+        } else if out == "json" {
+            res4_emit_value(.Arr([]), jq, mut r)
+        } else {
+            r.errln("No installed skills found.")
+        }
+        return
+    }
+    let updated: Vec<J> = []
+    for (nm, dir, scope) in targets {
+        let .Some(files) = res4_skill_fetch_files(cfg, nm.clone(), mut r) else { return }
+        if !res4_skill_write_files(dir, files, mut r) { return }
+        if out == "json" {
+            let pairs: Vec<(str, J)> = []
+            pairs.push(("name", .Str(nm.clone())))
+            pairs.push(("scope", .Str(scope.clone())))
+            pairs.push(("updated", .Bool(true)))
+            updated.push(res4_json_obj(pairs))
+        } else {
+            r.writeln("✓ Updated $nm ($scope).")
+        }
+    }
+    if out == "json" {
+        res4_emit_value(.Arr(updated), jq, mut r)
+    }
+}
+
+pub fn run_skills(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 {
+        r.write(RES4_SKILLS_HELP)
+        return r.clone()
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    if sub == "-h" || sub == "--help" {
+        r.write(RES4_SKILLS_HELP)
+        return r.clone()
+    }
+    if sub == "list" || sub == "ls" {
+        res4_skills_list(args, mut r)
+        return r.clone()
+    }
+    if sub == "get" {
+        res4_skills_get(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "install" {
+        res4_skills_install(args, cfg, mut r)
+        return r.clone()
+    }
+    if sub == "update" {
+        res4_skills_update(args, cfg, mut r)
+        return r.clone()
+    }
+    r.fail("unknown command \"$sub\" for \"glab skills\"")
+    r.clone()
+}
+
+// ---------------------------------------------------------------------------
+// stack
+// ---------------------------------------------------------------------------
+
+fn res4_stack_current_title(gitdir: str, mut r: CmdResult) -> Option<str> needs { std.sys.Fs } {
+    let txt = read_file_text("$gitdir/GLAB_CURRENT_STACK") ?? ""
+    let title = txt.trim().clone()
+    if title == "" {
+        r.fail("no current stack")
+        return .None
+    }
+    .Some(title)
+}
+
+fn res4_stack_current_branch(gitdir: str) -> str needs { std.sys.Fs } {
+    let txt = read_file_text("$gitdir/HEAD") ?? ""
+    let t = txt.trim().clone()
+    if t.starts_with("ref: refs/heads/") { return t[16..t.len()].clone() }
+    "".clone()
+}
+
+fn res4_stack_refs(gitdir: str, title: str, mut r: CmdResult) -> Option<Vec<J>> needs { std.sys.Fs } {
+    let dir = "$gitdir/stacked/$title"
+    if !res4_is_dir(dir.clone()) {
+        r.fail("no stacks found; create one with \"glab stack create\"")
+        return .None
+    }
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir.clone())? } catch { std.sys.IoError { .. } => [] }
+    let refs: Vec<J> = []
+    for e in entries {
+        let ename = e.name.clone()
+        if !ename.ends_with(".json") { continue }
+        let txt = read_file_text("$dir/$ename") ?? ""
+        let d: [u8] = txt
+        let parsed = try { parse_json(d, false)? } catch { BadJson { .. } => {
+            r.fail("reading stack ref $ename: invalid JSON")
+            return .None
+        } }
+        refs.push(parsed)
+    }
+    .Some(refs)
+}
+
+fn res4_stack_subject(desc: str) -> str {
+    let nl = desc.find("\n") ?? desc.len()
+    let first = desc[0..nl].clone()
+    if first.len() <= 72 { return first }
+    let cut = first.floor_char_boundary(69)
+    "${first[0..cut]}..."
+}
+
+fn res4_stack_list(args: [str], mut r: CmdResult) needs { std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("repo", 'R'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_STACK_LIST_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() > 0 {
+        r.fail("unknown command \"${p.rest[0]}\" for \"glab stack list\"")
+        return
+    }
+    let .Some(gitdir) = res4_git_dir_from_cwd() else {
+        r.fail("finding Git directory: not a git repository")
+        return
+    }
+    let .Some(title) = res4_stack_current_title(gitdir.clone(), mut r) else { return }
+    let .Some(refs) = res4_stack_refs(gitdir.clone(), title, mut r) else { return }
+    if refs.len() == 0 {
+        if out == "json" { res4_emit_value(.Arr([]), jq, mut r) }
+        return
+    }
+    let branch_now = res4_stack_current_branch(gitdir)
+    let first_idx: i64 = -1
+    for i in 0..refs.len() {
+        if res4_j_text(refs[i].clone(), "prev") == "" {
+            first_idx = i.to_i64()
+            break
+        }
+    }
+    if first_idx < 0 {
+        if out == "json" { res4_emit_value(.Arr([]), jq, mut r) }
+        return
+    }
+    let json_refs: Vec<J> = []
+    let idx = first_idx.to_u64()
+    let steps: u64 = 0
+    let cur = refs[idx].clone()
+    let done = false
+    while !done {
+        let branch = res4_j_text(cur.clone(), "branch")
+        let desc = res4_j_text(cur.clone(), "description")
+        if out == "json" {
+            let pairs: Vec<(str, J)> = []
+            pairs.push(("sha", .Str(res4_j_text(cur.clone(), "sha"))))
+            pairs.push(("branch", .Str(branch.clone())))
+            pairs.push(("description", .Str(desc.clone())))
+            pairs.push(("prev", .Str(res4_j_text(cur.clone(), "prev"))))
+            pairs.push(("next", .Str(res4_j_text(cur.clone(), "next"))))
+            pairs.push(("mr", .Str(res4_j_text(cur.clone(), "mr"))))
+            pairs.push(("current", .Bool(branch == branch_now && branch != "")))
+            json_refs.push(res4_json_obj(pairs))
+        } else {
+            let subject = res4_stack_subject(desc)
+            let prefix = if branch == branch_now && branch != "" { "> " } else { "  " }
+            r.writeln("$prefix$branch - $subject")
+        }
+        let next_sha = res4_j_text(cur.clone(), "next")
+        steps += 1
+        if next_sha == "" || steps > refs.len() { done = true } else {
+            let found = false
+            for i in 0..refs.len() {
+                if res4_j_text(refs[i].clone(), "sha") == next_sha {
+                    cur = refs[i].clone()
+                    found = true
+                    break
+                }
+            }
+            if !found { done = true }
+        }
+    }
+    if out == "json" { res4_emit_value(.Arr(json_refs), jq, mut r) }
+}
+
+fn res4_stack_sanitize(title: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let d: [u8] = title
+    let last_dash = false
+    for c in d {
+        let keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if keep {
+            b.push_byte(c)
+            last_dash = false
+        } else if !last_dash && b.len() > 0 {
+            b.push_byte('-')
+            last_dash = true
+        }
+    }
+    let s = b.to_str() ?? ""
+    while s.ends_with("-") { s = s[0..s.len() - 1].clone() }
+    s
+}
+
+fn res4_stack_create(args: [str], mut r: CmdResult) needs { std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("repo", 'R'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_STACK_CREATE_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() == 0 {
+        r.fail("title is required when not running interactively")
+        return
+    }
+    let raw_title = if p.rest.len() == 1 { p.rest[0].clone() } else { std.text.join(p.rest.clone(), "-") }
+    let title = res4_stack_sanitize(raw_title.clone())
+    if title == "" {
+        r.fail("title is required")
+        return
+    }
+    let .Some(gitdir) = res4_git_dir_from_cwd() else {
+        r.fail("finding Git directory: not a git repository")
+        return
+    }
+    if res4_is_dir("$gitdir/rebase-merge") || res4_is_dir("$gitdir/rebase-apply") {
+        r.fail("a Git rebase is currently in progress; finish it before running this command.")
+        return
+    }
+    let branch = res4_stack_current_branch(gitdir.clone())
+    if branch == "" {
+        r.fail("error getting current branch")
+        return
+    }
+    let stack_dir = "$gitdir/stacked/$title"
+    let made = try {
+        std.sys.Fs.make_dir_all(stack_dir.clone())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !made {
+        r.fail("creating stacked diff directory failed")
+        return
+    }
+    let w1 = try { std.sys.write_text("$gitdir/GLAB_CURRENT_STACK", "$title\n")?; true } catch { std.sys.IoError { .. } => false }
+    let w2 = try { std.sys.write_text("$stack_dir/BASE_BRANCH", branch)?; true } catch { std.sys.IoError { .. } => false }
+    if !w1 || !w2 {
+        r.fail("writing stack metadata failed")
+        return
+    }
+    if title != raw_title {
+        r.errln("! warning: invalid characters have been replaced with dashes: $title")
+    }
+    if out == "json" {
+        let pairs: Vec<(str, J)> = []
+        pairs.push(("title", .Str(title.clone())))
+        pairs.push(("base_branch", .Str(branch.clone())))
+        pairs.push(("created", .Bool(true)))
+        res4_emit_value(res4_json_obj(pairs), jq, mut r)
+        return
+    }
+    r.writeln("New stack created with title \"$title\".")
+}
+
+fn res4_stack_switch(args: [str], mut r: CmdResult) needs { std.sys.Env, std.sys.Fs } {
+    let specs: Vec<FlagSpec> = []
+    specs.push(val("repo", 'R'))
+    specs.push(val("output", 'F'))
+    specs.push(val("jq", 0))
+    let .Some(p) = res4_parse(args, specs, mut r) else { return }
+    if p.help() {
+        r.write(RES4_STACK_SWITCH_HELP)
+        return
+    }
+    let .Some((out, jq)) = res4_out_check(p, "text", mut r) else { return }
+    if p.rest.len() > 1 {
+        r.fail("accepts at most 1 arg(s), received ${p.rest.len()}")
+        return
+    }
+    let name = if p.rest.len() == 1 { p.rest[0].clone() } else { "".clone() }
+    if name == "" {
+        r.fail("the <stack-name> argument is required when prompts are disabled")
+        return
+    }
+    let .Some(gitdir) = res4_git_dir_from_cwd() else {
+        r.fail("finding Git directory: not a git repository")
+        return
+    }
+    if !res4_is_dir("$gitdir/stacked/$name") {
+        r.fail("no stack named \"$name\" found")
+        return
+    }
+    let w = try { std.sys.write_text("$gitdir/GLAB_CURRENT_STACK", "$name\n")?; true } catch { std.sys.IoError { .. } => false }
+    if !w {
+        r.fail("error setting current stack")
+        return
+    }
+    if out == "json" {
+        let pairs: Vec<(str, J)> = []
+        pairs.push(("title", .Str(name.clone())))
+        pairs.push(("switched", .Bool(true)))
+        res4_emit_value(res4_json_obj(pairs), jq, mut r)
+        return
+    }
+    r.writeln("Switched to stack $name.")
+}
+
+pub fn run_stack(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if words.len() == 0 {
+        r.write(RES4_STACK_HELP)
+        return r.clone()
+    }
+    let sub = words[0].clone()
+    let args: Vec<str> = []
+    for i in 1..words.len() { args.push(words[i].clone()) }
+    if sub == "-h" || sub == "--help" {
+        r.write(RES4_STACK_HELP)
+        return r.clone()
+    }
+    if sub == "list" || sub == "ls" {
+        res4_stack_list(args, mut r)
+        return r.clone()
+    }
+    if sub == "create" || sub == "new" {
+        res4_stack_create(args, mut r)
+        return r.clone()
+    }
+    if sub == "switch" {
+        res4_stack_switch(args, mut r)
+        return r.clone()
+    }
+    if sub == "amend" || sub == "delete" || sub == "del" || sub == "first" || sub == "infer" || sub == "last" || sub == "move" || sub == "next" || sub == "prev" || sub == "reorder" || sub == "save" || sub == "sync" {
+        r.fail("glab stack $sub is not supported by blab: it requires Git branch, commit, or merge request operations")
+        return r.clone()
+    }
+    r.fail("unknown command \"$sub\" for \"glab stack\"")
+    r.clone()
+}
