@@ -110,6 +110,11 @@ fn CmdResult.fail_glab(mut r: CmdResult, message: str) {
 /// Formats the outputs of a jq filter as glab does: strings raw, everything else compact JSON,
 /// each on its own line.
 fn format_jq_outputs(outs: [J], mut b: std.bytes.Bytes) {
+    let want: u64 = 0
+    for v in outs {
+        if v is .Str(s) { want += s.len() + 1 } else { want += 16 }
+    }
+    if want > 0 { b.reserve(want) }
     for v in outs {
         match v {
             .Str(s) => {
@@ -125,11 +130,7 @@ fn format_jq_outputs(outs: [J], mut b: std.bytes.Bytes) {
 }
 
 
-/// Applies a jq expression to raw JSON bytes and appends the formatted results to `b`.
-/// Returns an error message when parsing or running the filter fails.
-fn jq_apply_raw(filter: str, raw: [u8], mut out: std.bytes.Bytes) -> Option<str> {
-    let parsed: Option<E> = try { .Some(parse_jq(filter)?) } catch { NotCovered { .. } => .None }
-    let .Some(program) = parsed else { return .Some("invalid --jq expression") }
+fn jq_run_program(program: E, raw: [u8], mut out: std.bytes.Bytes) -> Option<str> {
     let ran = try { run_filter(program, raw, false)? } catch {
         BadJson { .. } => return .Some("--jq input is not valid JSON"),
         Stop.NotCovered => return .Some("--jq expression is not supported"),
@@ -141,6 +142,19 @@ fn jq_apply_raw(filter: str, raw: [u8], mut out: std.bytes.Bytes) -> Option<str>
         .Some(why) => .Some("--jq error: $why"),
         .None => .None,
     }
+}
+
+/// Applies a jq expression to raw JSON bytes and appends the formatted results to `b`.
+/// Returns an error message when parsing or running the filter fails.
+fn jq_apply_raw(filter: str, raw: [u8], mut out: std.bytes.Bytes) -> Option<str> {
+    let parsed: Option<E> = try { .Some(parse_jq(filter)?) } catch { NotCovered { .. } => .None }
+    let .Some(program) = parsed else { return .Some("invalid --jq expression") }
+    jq_run_program(program, raw, mut out)
+}
+
+/// Applies an already parsed jq expression to raw JSON bytes.
+fn jq_apply_program(program: E, raw: [u8], mut out: std.bytes.Bytes) -> Option<str> {
+    jq_run_program(program, raw, mut out)
 }
 
 /// Applies a jq expression to an already parsed value.
@@ -171,6 +185,7 @@ fn emit_json_value(v: J, filter: str, mut out: std.bytes.Bytes) -> Option<str> {
 /// Emits raw JSON bytes. With a jq filter, filters; else copies raw bytes and appends a newline.
 fn emit_json_raw(raw: [u8], filter: str, mut out: std.bytes.Bytes) -> Option<str> {
     if filter != "" { return jq_apply_raw(filter, raw, mut out) }
+    out.reserve(raw.len() + 1)
     out.push_bytes(raw)
     out.push_byte('\n')
     .None
@@ -185,25 +200,25 @@ fn j_get(v: J, key: str) -> J {
 }
 
 fn j_str(v: J, key: str) -> str {
-    match j_get(v, key) {
-        .Str(s) => s,
-        _ => "",
+    if v.get(key) is .Some(x) {
+        if x is .Str(s) { return s.clone() }
     }
+    ""
 }
 
 fn j_bool(v: J, key: str) -> bool {
-    match j_get(v, key) {
-        .Bool(b) => b,
-        _ => false,
+    if v.get(key) is .Some(x) {
+        if x is .Bool(b) { return b }
     }
+    false
 }
 
 fn j_int(v: J, key: str) -> i64 {
-    match j_get(v, key) {
-        .Int(n) => n,
-        .Num(x) => x.to_i64(),
-        _ => 0,
+    if v.get(key) is .Some(x) {
+        if x is .Int(n) { return n }
+        if x is .Num(f) { return f.to_i64() }
     }
+    0
 }
 
 fn j_u64(v: J, key: str) -> u64 {
@@ -212,10 +227,10 @@ fn j_u64(v: J, key: str) -> u64 {
 }
 
 fn j_arr(v: J, key: str) -> Vec<J> {
-    match j_get(v, key) {
-        .Arr(xs) => xs,
-        _ => [],
+    if v.get(key) is .Some(x) {
+        if x is .Arr(xs) { return xs.clone() }
     }
+    []
 }
 
 fn j_has(v: J, key: str) -> bool {

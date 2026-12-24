@@ -27,8 +27,7 @@ pub fn api_url(t: Target, path: str) -> str {
 }
 
 pub fn api_call(t: Target, method: str, path: str, move body: Body, extra: Vec<(str, str)>) -> Reply needs { http.Client } fails { NetErr } {
-    let url = if path.contains("://") { path.clone() } else { api_url(t, path) }
-    send(t, method, url, move body, extra)?
+    send(t, method, api_url(t, path), move body, extra)?
 }
 
 pub fn api_get(t: Target, path: str) -> Reply needs { http.Client } fails { NetErr } {
