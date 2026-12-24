@@ -1,0 +1,24 @@
+bbench · AMD Ryzen 7 9800X3D 8-Core Processor (Linux 6.6.87.2-microsoft-standard-WSL2, x86_64, 8 cores) · load before/peak/after 1.18/1.18/1.16 NOISY (> 1.0)
+Schedule: ABBA  Runs: 5 (warmup 1)  Shell: none  Parity: PASS (BLAKE3 stdout + exit)
+Tier: strict-1to1  Publication: exploratory
+  [BASELINE] blab: exit=0, stdout=3.3 KiB, blake3=031b0341d15a37d1
+  [PASS] glab: exit=0, stdout=3.3 KiB, blake3=031b0341d15a37d1
+
+Command       Median ± MAD                 95% CI           Mean ± σ     IQR (p25–p75)        p95    CV           Min … Max  Welch p   Peak RSS     CPU (usr/sys)         Bin (strip)  Parity                                             Relative
+───────  ─────────────────  ─────────────────────  ─────────────────  ────────────────  ─────────  ────  ──────────────────  ───────  ─────────  ────────────────  ──────────────────  ────────  ─────────────────────────────────────────────────
+blab     185.36 ± 10.56 ms  [170.13 .. 195.92 ms]  183.44 ± 11.36 ms  173.41–192.36 ms  195.21 ms  6.2%  170.13 … 195.92 ms        —   6.88 MiB    0.00 / 1.80 ms    5.97 MiB (dyn:1)  BASELINE                                   1.00x (baseline)
+glab     557.60 ± 10.91 ms  [546.69 .. 596.55 ms]  567.45 ± 20.50 ms  555.89–580.55 ms  593.35 ms  3.6%  546.69 … 596.55 ms  < 0.001  57.50 MiB  34.51 / 58.92 ms  57.14 MiB (static)  PASS      0.32x [0.30..0.35] · inconclusive (too few pairs)
+
+  blab: faults 281 min / 0 maj · csw 6 vol / 0 invol · bin 5.97 MiB stripped (5.97 MiB file, .text 5.04 MiB, dynamic)
+  glab: faults 6334 min / 0 maj · csw 3478 vol / 2 invol · bin 57.14 MiB stripped (57.14 MiB file, .text 23.05 MiB, static)
+
+Summary
+  blab ran (185.36 ms median)
+    3.10x judged inconclusive (too few pairs) against glab (95% CI: 2.84x .. 3.35x, Welch p < 0.001)
+
+Notes
+  ! high host load: peak 1-minute load average was 1.18 (> 1.0); timings may be noisy
+
+Caveats:
+  - live gitlab.com public API (unauthenticated); network latency included; 5 timed runs
+  - project gitlab-org/gitlab, releases gitlab-org/cli

@@ -1,0 +1,26 @@
+bbench · AMD Ryzen 7 9800X3D 8-Core Processor (Linux 6.6.87.2-microsoft-standard-WSL2, x86_64, 8 cores) · load before/peak/after 0.97/0.97/0.97
+Schedule: ABBA  Runs: 5 (warmup 1)  Shell: none  Parity: PASS (BLAKE3 stdout + exit)
+Tier: strict-1to1  Publication: exploratory
+  [BASELINE] blab: exit=0, stdout=1.1 KiB, blake3=6c2fd77c915bf374
+  [PASS] glab: exit=0, stdout=1.1 KiB, blake3=6c2fd77c915bf374
+
+Command       Median ± MAD                 95% CI           Mean ± σ     IQR (p25–p75)        p95     CV           Min … Max  Welch p   Peak RSS     CPU (usr/sys)         Bin (strip)  Parity                                             Relative
+───────  ─────────────────  ─────────────────────  ─────────────────  ────────────────  ─────────  ─────  ──────────────────  ───────  ─────────  ────────────────  ──────────────────  ────────  ─────────────────────────────────────────────────
+blab     353.58 ± 81.85 ms  [219.46 .. 452.13 ms]  331.22 ± 89.34 ms  271.74–359.17 ms  433.54 ms  27.0%  219.46 … 452.13 ms        —   9.13 MiB    2.69 / 0.00 ms    5.97 MiB (dyn:1)  BASELINE                                   1.00x (baseline)
+glab     620.05 ± 37.25 ms  [576.14 .. 747.32 ms]  640.57 ± 66.58 ms  602.04–657.31 ms  729.31 ms  10.4%  576.14 … 747.32 ms  < 0.001  59.75 MiB  43.09 / 53.25 ms  57.14 MiB (static)  PASS      0.58x [0.36..0.69] · inconclusive (too few pairs)
+
+  blab: faults 790 min / 0 maj · csw 55 vol / 0 invol · bin 5.97 MiB stripped (5.97 MiB file, .text 5.04 MiB, dynamic)
+  glab: faults 6757 min / 0 maj · csw 3606 vol / 1 invol · bin 57.14 MiB stripped (57.14 MiB file, .text 23.05 MiB, static)
+
+Summary
+  blab ran (353.58 ms median)
+    1.73x judged inconclusive (too few pairs) against glab (95% CI: 1.45x .. 2.75x, Welch p < 0.001)
+
+Notes
+  ! blab: NOISY: coefficient of variation is 27.0% (> 10%); rerun on a quieter host or add --runs
+  ! glab: detected 1 statistical outlier(s) (1 slow, 0 fast) across 5 runs
+  ! glab: NOISY: coefficient of variation is 10.4% (> 10%); rerun on a quieter host or add --runs
+
+Caveats:
+  - live gitlab.com public API (unauthenticated); network latency included; 5 timed runs
+  - project gitlab-org/gitlab, releases gitlab-org/cli

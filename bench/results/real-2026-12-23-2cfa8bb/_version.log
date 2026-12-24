@@ -1,0 +1,27 @@
+bbench · AMD Ryzen 7 9800X3D 8-Core Processor (Linux 6.6.87.2-microsoft-standard-WSL2, x86_64, 8 cores) · load before/peak/after 1.12/1.12/1.12 NOISY (> 1.0)
+Schedule: ABBA  Runs: 5 (warmup 1)  Shell: none  Parity: PASS (BLAKE3 stdout + exit)
+Tier: strict-1to1  Publication: exploratory
+  [BASELINE] blab: exit=0, stdout=25 B, blake3=0e6e176c15ee6657
+  [PASS] glab: exit=0, stdout=25 B, blake3=0e6e176c15ee6657
+
+Command      Median ± MAD                 95% CI          Mean ± σ     IQR (p25–p75)        p95     CV           Min … Max  Welch p   Peak RSS     CPU (usr/sys)         Bin (strip)  Parity                                             Relative
+───────  ────────────────  ─────────────────────  ────────────────  ────────────────  ─────────  ─────  ──────────────────  ───────  ─────────  ────────────────  ──────────────────  ────────  ─────────────────────────────────────────────────
+blab       549.4 ± 2.2 µs    [504.4 .. 709.6 µs]   572.8 ± 79.0 µs    549.3–551.5 µs   678.0 µs  13.8%    504.4 … 709.6 µs        —   4.00 MiB    0.00 / 0.00 ms    5.97 MiB (dyn:1)  BASELINE                                   1.00x (baseline)
+glab     317.35 ± 1.94 ms  [314.51 .. 321.20 ms]  317.27 ± 2.59 ms  315.42–317.86 ms  320.53 ms   0.8%  314.51 … 321.20 ms  < 0.001  51.63 MiB  31.47 / 47.21 ms  57.14 MiB (static)  PASS      0.00x [0.00..0.00] · inconclusive (too few pairs)
+
+  blab: faults 114 min / 0 maj · csw 0 vol / 0 invol · bin 5.97 MiB stripped (5.97 MiB file, .text 5.04 MiB, dynamic)
+  glab: faults 5368 min / 0 maj · csw 3296 vol / 0 invol · bin 57.14 MiB stripped (57.14 MiB file, .text 23.05 MiB, static)
+
+Summary
+  blab ran (549.4 µs median)
+    574.15x judged inconclusive (too few pairs) against glab (95% CI: 447.96x .. 636.76x, Welch p < 0.001)
+
+Notes
+  ! high host load: peak 1-minute load average was 1.12 (> 1.0); timings may be noisy
+  ! blab: detected 2 statistical outlier(s) (1 slow, 1 fast) across 5 runs
+  ! blab: NOISY: 1 run(s) beyond Q3 + 3×IQR (13.8% CV); results may not be reproducible
+  ! blab: median runtime is under 5 ms; process spawn/wait4 overhead contributes to wall time
+
+Caveats:
+  - live gitlab.com public API (unauthenticated); network latency included; 5 timed runs
+  - project gitlab-org/gitlab, releases gitlab-org/cli

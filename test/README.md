@@ -144,4 +144,34 @@ against glab's output; `--rivals` adds `xh` (+ `jq`) when it is installed.
 (and the second, if given), fills the `<!-- numbers-picture -->` and `<!-- numbers-count -->` markers
 in `README.md` (if present; otherwise prints the block), and fills `docs/numbers.md` between
 `<!-- numbers -->` and `<!-- /numbers -->` (creating it with those markers if missing).
+## Real GitLab.com benchmark (`bbench`)
+
+The isolated benchmark above uses `bench/run.sh` against the local fake GitLab. The real-repository
+benchmark uses **Blood's `bbench`** directly on the live public API of `gitlab-org/gitlab` (and
+`gitlab-org/cli` for releases) as an unauthenticated client:
+
+```sh
+# build bbench once from a Blood source checkout
+(cd ../blood && blood build bbench.main -o /path/to/blab/work/bin/bbench)
+
+cd blab
+BBENCH=work/bin/bbench bash bench/real.sh                 # 5 timed runs + 1 warmup, all 18 rows
+RUNS=3 ONLY="mr " OUTDIR=bench/results/try bash bench/real.sh
+```
+
+`bench/real.sh` stages `blab` and upstream `glab` to `/tmp`, creates a tokenless config in a temp
+dir, checks GitLab.com's unauthenticated rate budget (500 requests/minute; waits if low), then runs
+one `bbench` comparison per row with `-w 1 -r $RUNS --tier strict-1to1`. bbench verifies stdout
+(BLAKE3) and exit code parity before timing and reports wall time, bootstrap CIs, CPU, peak RSS,
+page faults and context switches. `bench/real_report.sh` aggregates the per-row `bbench.v1` JSON
+into [docs/numbers-real.md](../docs/numbers-real.md). Results are written under
+`bench/results/real-<date>-<commit>/`.
+
+The rows cover `--version`, `api` on the big project (raw JSON and `--jq`), 100 merge requests
+(raw and `--jq`), 100 branches, 59 KB of merge request changes, 100 releases (raw, `--jq`,
+`--paginate`), GraphQL with 20 merge requests, `mr view`, `mr list`, `issue view`, `issue list`,
+`ci get`, `repo view`, and `release list`. Comment endpoints (`mr view --comments`,
+`issue view --comments`) and `mr diff` need an authenticated token on GitLab.com, so they are not in
+the unauthenticated set.
+
 `bench/races.py` and `bench/measure.c` are Maria's bh benchmark files (MIT).

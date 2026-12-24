@@ -20,6 +20,16 @@ Fastest in <!-- numbers-count -->45 of 46 tests, tied in 1, behind in 0<!-- /num
 
 [All tests and numbers](docs/numbers.md)
 
+## On a real repository: `gitlab-org/gitlab`
+
+End-to-end against the live public GitLab.com API, with timing, output verification and statistics done by Blood's [`bbench`](https://github.com/anomalyco/blood). Every row passes bbench's BLAKE3 stdout + exit-code parity check before timing (5 timed runs after 1 warmup; live network latency is included). Raw results are in [`bench/results/real-2026-12-23-2cfa8bb`](bench/results/real-2026-12-23-2cfa8bb) and the full table is in [docs/numbers-real.md](docs/numbers-real.md).
+
+- blab was faster in **18 of 18 rows**, geometric mean speedup **3.04x** (glab time / blab time)
+- Peak RSS was lower in **18 of 18 rows** (~7-15 MB vs ~52-65 MB)
+- Examples: `api projects/gitlab-org%2Fgitlab` 166 ms vs 625 ms; 100 merge requests 698 ms vs 1.34 s; `mr view` 285 ms vs 681 ms; `mr list` 437 ms vs 876 ms; `repo view` 362 ms vs 691 ms; `--version` 0.55 ms vs 317 ms
+
+Re-run with `BBENCH=/path/to/bbench bash bench/real.sh` (see [test/README.md](test/README.md#real-gitlabcom-benchmark-bbench)).
+
 ## Build
 
 ```sh
