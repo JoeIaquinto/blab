@@ -533,34 +533,31 @@ fn issue_get_json_out(t: Target, path: str, out: str, jq: str, mut r: CmdResult)
     .Some((reply, j))
 }
 
-fn issue_trim_ts(s: str) -> str {
-    if !s.ends_with("Z") { return s.clone() }
+fn issue_trim_ts(move s: str) -> str {
+    if !s.ends_with("Z") { return s }
     let dot = s.find(".") ?? s.len()
-    if dot >= s.len() - 1 || dot < 10 { return s.clone() }
-    if s.byte(dot + 1) < '0' || s.byte(dot + 1) > '9' { return s.clone() }
-    let head = s[0..dot].clone()
-    let frac = s[dot + 1..s.len() - 1].clone()
-    let n = frac.len()
-    while n > 0 && frac.byte(n - 1) == '0' { n -= 1 }
-    if n == 0 { return "${head}Z" }
-    let kept = frac[0..n].clone()
-    "${head}.${kept}Z"
+    if dot >= s.len() - 1 || dot < 10 { return s }
+    if s.byte(dot + 1) < '0' || s.byte(dot + 1) > '9' { return s }
+    let frac_end = s.len() - 1
+    let cut = frac_end
+    while cut > dot + 1 && s.byte(cut - 1) == '0' { cut -= 1 }
+    if cut == dot + 1 { "${s[0..dot]}Z" } else { "${s[0..cut]}Z" }
 }
 
 fn issue_time_key(k: str) -> bool {
     k.ends_with("_at") || k == "authored_date" || k == "committed_date" || k == "last_activity_on"
 }
 
-fn issue_norm_pair(k: str, nv: J) -> Pair {
+fn issue_norm_pair(move k: str, move nv: J) -> Pair {
     match nv {
         .Str(s) => {
-            if issue_time_key(k.clone()) {
-                Pair { key: k.clone(), val: J.Str(issue_trim_ts(s.clone())) }
+            if issue_time_key(k) {
+                Pair { key: k, val: J.Str(issue_trim_ts(move s)) }
             } else {
-                Pair { key: k.clone(), val: J.Str(s.clone()) }
+                Pair { key: k, val: J.Str(s) }
             }
         },
-        other => Pair { key: k.clone(), val: other.clone() },
+        other => Pair { key: k, val: other },
     }
 }
 
@@ -577,25 +574,25 @@ fn issue_norm_empty_obj(v: J) -> bool {
     }
 }
 
-fn issue_norm_generic(v: J) -> J {
+fn issue_norm_generic(move v: J) -> J {
     match v {
         .Arr(xs) => {
-            let out: Vec<J> = []
-            for x in xs { out.push(issue_norm_generic(x)) }
+            let out: Vec<J> = Vec.with_capacity(xs.len())
+            for x in move xs { out.push(issue_norm_generic(move x)) }
             .Arr(out)
         },
         .Obj(ps) => {
-            let out: Vec<Pair> = []
-            for p in ps {
-                let k = p.key.clone()
+            let out: Vec<Pair> = Vec.with_capacity(ps.len())
+            for p in move ps {
+                let k = p.key
                 let nv = issue_norm_generic(p.val)
-                if !issue_norm_skip(k.clone(), nv.clone()) {
-                    out.push(issue_norm_pair(k, nv))
+                if !issue_norm_skip(k, nv) {
+                    out.push(issue_norm_pair(move k, move nv))
                 }
             }
             .Obj(out)
         },
-        other => other.clone(),
+        other => other,
     }
 }
 
@@ -640,64 +637,64 @@ fn issue_resolved_by(v: J) -> J {
     }
 }
 
-fn issue_norm_note(v: J) -> J {
+fn issue_norm_note(move v: J) -> J {
     match v {
         .Obj(ps) => {
-            let out: Vec<Pair> = []
+            let out: Vec<Pair> = Vec.with_capacity(ps.len() + 1)
             let has_rb = false
-            for p in ps {
-                let k = p.key.clone()
+            for p in move ps {
+                let k = p.key
                 let nv = issue_norm_generic(p.val)
                 if k == "resolved_by" {
                     has_rb = true
                     out.push(Pair { key: k, val: issue_resolved_by(nv) })
                     continue
                 }
-                if k == "commands_changes" && issue_norm_empty_obj(nv.clone()) { continue }
-                out.push(issue_norm_pair(k, nv))
+                if k == "commands_changes" && issue_norm_empty_obj(nv) { continue }
+                out.push(issue_norm_pair(move k, move nv))
             }
             if !has_rb {
                 out.push(Pair { key: "resolved_by".clone(), val: issue_resolved_by(J.Null) })
             }
             .Obj(out)
         },
-        other => issue_norm_generic(other),
+        other => issue_norm_generic(move other),
     }
 }
 
-fn issue_norm_notes_value(val: J) -> J {
+fn issue_norm_notes_value(move val: J) -> J {
     match val {
         .Arr(xs) => {
-            let ns: Vec<J> = []
-            for x in xs { ns.push(issue_norm_note(x)) }
+            let ns: Vec<J> = Vec.with_capacity(xs.len())
+            for x in move xs { ns.push(issue_norm_note(move x)) }
             .Arr(ns)
         },
-        other => issue_norm_generic(other),
+        other => issue_norm_generic(move other),
     }
 }
 
-fn issue_norm_issue(v: J) -> J {
+fn issue_norm_issue(move v: J) -> J {
     match v {
         .Arr(xs) => {
-            let out: Vec<J> = []
-            for x in xs { out.push(issue_norm_issue(x)) }
+            let out: Vec<J> = Vec.with_capacity(xs.len())
+            for x in move xs { out.push(issue_norm_issue(move x)) }
             .Arr(out)
         },
         .Obj(ps) => {
-            let out: Vec<Pair> = []
-            for p in ps {
-                let k = p.key.clone()
+            let out: Vec<Pair> = Vec.with_capacity(ps.len())
+            for p in move ps {
+                let k = p.key
                 if k == "type" { continue }
                 if k == "Notes" {
                     out.push(Pair { key: k, val: issue_norm_notes_value(p.val) })
                     continue
                 }
                 let nv = issue_norm_generic(p.val)
-                out.push(issue_norm_pair(k, nv))
+                out.push(issue_norm_pair(move k, move nv))
             }
             .Obj(out)
         },
-        other => issue_norm_generic(other),
+        other => issue_norm_generic(move other),
     }
 }
 
@@ -1312,10 +1309,10 @@ fn issue_list_rows(issues: Vec<J>, now: i64) -> Vec<Vec<str>> {
     for it in issues {
         let iid = j_int(it, "iid")
         let ititle = j_str(it, "title")
-        let labels_text = issue_labels_text(it.clone())
+        let labels_text = issue_labels_text(it)
         let labels_cell = if labels_text != "" { "(${labels_text})" } else { "".clone() }
         let created = issue_raw_time_ago(j_str(it, "created_at"), now)
-        rows.push(["#${iid}".clone(), ititle.clone(), labels_cell.clone(), created.clone()])
+        rows.push(["#${iid}".clone(), ititle, labels_cell, created])
     }
     rows
 }
@@ -1343,15 +1340,15 @@ fn issue_run_list(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult need
     let issues: Vec<J> = match j { .Arr(xs) => xs, _ => [] }
 
     let fmt = p.value("output-format", "details").clone()
-    if issue_list_short(fmt, issues.clone(), mut r) { return r.clone() }
+    if issue_list_short(fmt, issues, mut r) { return r.clone() }
 
-    let title = issue_list_summary(issues.clone(), p, reply, repo_title, qualifier, page_eff)
+    let title = issue_list_summary(issues, p, reply, repo_title, qualifier, page_eff)
     r.write(title)
     r.write("\n")
 
     let now = issue_now_epoch()
     if issues.len() > 0 {
-        let rows = issue_list_rows(issues.clone(), now)
+        let rows = issue_list_rows(issues, now)
         issue_write_table(mut r, ["ID".clone(), "Title".clone(), "Labels".clone(), "Created at".clone()], rows)
     }
     r.write("\n")
@@ -1475,14 +1472,13 @@ fn issue_run_view(words: [str], cfg: Config, mut r: CmdResult) -> CmdResult need
                 r.fail("invalid JSON response")
                 return r.clone()
             }
-            let issue_copy = issue_j.clone()
+            let issue_copy = issue_j
             let combined = match issue_copy {
                 .Obj(ps) => {
-                    let outps = ps.clone()
-                    outps.push(Pair { key: "Notes".clone(), val: .Arr(notes.clone()) })
-                    J.Obj(outps)
+                    ps.push(Pair { key: "Notes".clone(), val: .Arr(notes) })
+                    J.Obj(ps)
                 },
-                _ => issue_j.clone(),
+                other => other,
             }
             match emit_json_value(issue_norm_issue(combined), jq, mut r.out) {
                 .None => (),

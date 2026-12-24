@@ -561,7 +561,7 @@ fn ci_emit_reply(reply: Reply, jq: str, mut r: CmdResult) {
     }
 }
 
-fn ci_emit_j(v: J, jq: str, mut r: CmdResult) {
+fn ci_emit_j(move v: J, jq: str, mut r: CmdResult) {
     match emit_json_value(norm_generic(v), jq, mut r.out) {
         .None => (),
         .Some(msg) => r.fail(msg),

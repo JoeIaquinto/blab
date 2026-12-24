@@ -70,14 +70,14 @@ fn mr_emit_bytes(raw: [u8], filter: str, mut r: CmdResult) {
     }
 }
 
-fn mr_trim_ts(s: str) -> str { norm_trim_ts(s) }
+fn mr_trim_ts(move s: str) -> str { norm_trim_ts(move s) }
 
 fn mr_key_ts(k: str) -> bool {
     k.ends_with("_at") || k == "merge_after" || k == "expires_at"
 }
 
-fn mr_norm_field(p: Pair) -> Option<Pair> {
-    let k = p.key.clone()
+fn mr_norm_field(move p: Pair) -> Option<Pair> {
+    let k = p.key
     let val = mr_norm_json(p.val)
     if k == "locked" {
         if val is .Bool(false) { return .None }
@@ -88,34 +88,41 @@ fn mr_norm_field(p: Pair) -> Option<Pair> {
     } else if k == "merge_status" {
         return .None
     }
-    let nv = if k == "resolved_by" {
-        if val is .Null { J.Obj([]) } else { val.clone() }
-    } else if mr_key_ts(k.clone()) {
-        if val is .Str(s) { J.Str(mr_trim_ts(s)) } else { val.clone() }
-    } else {
-        val.clone()
+    if k == "resolved_by" {
+        let nv = match val {
+            .Null => J.Obj([]),
+            other => other,
+        }
+        return .Some(Pair { key: k, val: nv })
     }
-    .Some(Pair { key: k, val: nv })
+    if mr_key_ts(k) {
+        let nv = match val {
+            .Str(s) => J.Str(mr_trim_ts(s)),
+            other => other,
+        }
+        return .Some(Pair { key: k, val: nv })
+    }
+    .Some(Pair { key: k, val })
 }
 
-fn mr_norm_json(v: J) -> J {
+fn mr_norm_json(move v: J) -> J {
     match v {
         .Arr(xs) => {
-            let out: Vec<J> = []
-            for x in xs { out.push(mr_norm_json(x)) }
+            let out: Vec<J> = Vec.with_capacity(xs.len())
+            for x in move xs { out.push(mr_norm_json(move x)) }
             .Arr(out)
         },
         .Obj(ps) => {
-            let out: Vec<Pair> = []
-            for p in ps {
-                match mr_norm_field(p) {
+            let out: Vec<Pair> = Vec.with_capacity(ps.len())
+            for p in move ps {
+                match mr_norm_field(move p) {
                     .Some(q) => out.push(q),
                     .None => (),
                 }
             }
             .Obj(out)
         },
-        other => other.clone(),
+        other => other,
     }
 }
 
@@ -513,6 +520,20 @@ fn mr_emit_or_text(rp: Reply, outfmt: str, jq: str, text: str, mut r: CmdResult)
     }
 }
 
+/// Moves the last member named `key` out of an owned JSON object without cloning its value.
+fn mr_take_field(move v: J, key: str) -> J {
+    match v {
+        .Obj(ps) => {
+            let found = J.Null
+            for p in move ps {
+                if p.key == key { found = p.val }
+            }
+            found
+        },
+        _ => .Null,
+    }
+}
+
 fn mr_paged_get(t: Target, first: str, mut r: CmdResult) -> Option<(Vec<J>, str)> needs { http.Client } {
     let all: Vec<J> = []
     let date = ""
@@ -528,7 +549,7 @@ fn mr_paged_get(t: Target, first: str, mut r: CmdResult) -> Option<(Vec<J>, str)
             }
         }
         let .Some(j) = mr_reply_j(rp, mut r) else { return .None }
-        match j { .Arr(xs) => { for x in xs { all.push(x.clone()) } }, _ => () }
+        match j { .Arr(xs) => { for x in move xs { all.push(x) } }, _ => () }
         next = ""
         match link_next(link) {
             .Some(u) => { next = u.clone() },
@@ -1013,13 +1034,13 @@ fn mr_list_queries(pairs: Vec<(str, str)>, assignee_ids: Vec<str>, reviewer_ids:
     queries
 }
 
-fn mr_list_absorb(arr: Vec<J>, mut all: Vec<J>, mut seen: Vec<i64>) {
-    for m in arr {
+fn mr_list_absorb(move arr: Vec<J>, mut all: Vec<J>, mut seen: Vec<i64>) {
+    for m in move arr {
         let mid = j_int(m, "id")
         let key = if mid != 0 { mid } else { j_int(m, "iid") }
         if !seen.contains(key) {
             seen.push(key)
-            all.push(m.clone())
+            all.push(m)
         }
     }
 }
@@ -1033,7 +1054,7 @@ fn mr_list_fetch_all(t: Target, base_path: str, queries: Vec<Vec<(str, str)>>, m
         let .Some(rp) = mr_get_ok(t, path, mut r) else { return .None }
         let .Some(j) = mr_reply_j(rp, mut r) else { return .None }
         let arr: Vec<J> = match j { .Arr(xs) => xs, _ => [] }
-        mr_list_absorb(arr, mut all, mut seen)
+        mr_list_absorb(move arr, mut all, mut seen)
     }
     .Some(all)
 }
@@ -1144,7 +1165,7 @@ fn mr_fetch_discussions_pages(t: Target, repo: RepoRef, iid: i64, page: u64, per
 }
 
 fn mr_fetch_discussions_all(t: Target, repo: RepoRef, iid: i64, mut r: CmdResult) -> Option<Vec<J>> needs { http.Client } {
-    mr_fetch_discussions_pages(t, repo, iid, 1, 30, "", mut r)
+    mr_fetch_discussions_pages(t, repo, iid, 1, 100, "", mut r)
 }
 
 fn mr_disc_state_matches(d: J, state: str) -> bool {
@@ -1170,12 +1191,12 @@ fn mr_disc_first(d: J) -> J {
     notes[0].clone()
 }
 
-fn mr_filter_discs_state(discs: Vec<J>, resolved: bool, unresolved: bool) -> Vec<J> {
-    if !resolved && !unresolved { return discs.clone() }
+fn mr_filter_discs_state(move discs: Vec<J>, resolved: bool, unresolved: bool) -> Vec<J> {
+    if !resolved && !unresolved { return discs }
     let want = if resolved && unresolved { "resolvable" } else if resolved { "resolved" } else { "unresolved" }
     let out: Vec<J> = []
-    for d in discs {
-        if mr_disc_state_matches(d, want) { out.push(d.clone()) }
+    for d in move discs {
+        if mr_disc_state_matches(d, want) { out.push(d) }
     }
     out
 }
@@ -1386,7 +1407,7 @@ fn mr_view(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std
     let .Some((t, repo)) = mr_target_repo(cfg, p, mut r) else { return }
     let .Some(iid) = mr_iid_from_arg(t, repo, arg, "any", mut r) else { return }
     let .Some(mr_reply) = mr_fetch_reply(t, repo, iid, mut r) else { return }
-    let .Some(mr) = mr_reply_j(mr_reply.clone(), mut r) else { return }
+    let .Some(mr) = mr_reply_j(mr_reply, mut r) else { return }
 
     if p.bool_of("web") {
         let url = j_str(mr, "web_url")
@@ -1405,14 +1426,22 @@ fn mr_view(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std
     let discs: Vec<J> = []
     if show_comments {
         let page = p.u64_of("page", 0)
-        let per = p.u64_of("per-page", 20)
+        // Fetch more per page when the user did not pin a page size (or start past
+        // the first page), so the same ordered list needs far fewer round trips.
+        let per = if p.has("per-page") {
+            p.u64_of("per-page", 20)
+        } else if page <= 1 {
+            100
+        } else {
+            20
+        }
         let .Some(all) = mr_fetch_discussions_pages(t, repo, iid, page, per, "asc", mut r) else { return }
-        discs = mr_filter_discs_state(all, show_resolved, show_unresolved)
+        discs = mr_filter_discs_state(move all, show_resolved, show_unresolved)
     }
 
     if outfmt == "json" {
         if show_comments {
-            let norm = mr_norm_json(mr.clone())
+            let norm = mr_norm_json(mr)
             let .Obj(ps) = norm else {
                 r.fail("unexpected merge request response")
                 return
@@ -1459,16 +1488,26 @@ fn mr_diff(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std
     }
     let .Some(arg) = mr_single_arg(p, mut r) else { return }
     let .Some((t, repo)) = mr_target_repo(cfg, p, mut r) else { return }
-    let .Some(mr) = mr_resolve_full(t, repo, arg, "any", mut r) else { return }
-    let iid = j_int(mr, "iid")
+    let .Some(iid) = mr_iid_from_arg(t, repo, arg, "any", mut r) else { return }
 
     if p.bool_of("raw") {
+        let .Some(_mr) = mr_fetch_mr(t, repo, iid, mut r) else { return }
         let .Some(rp) = mr_get_ok(t, "${mr_mr_path(repo, iid)}/raw_diffs", mut r) else { return }
         r.write_bytes(rp.body.view_of())
         return
     }
 
-    let .Some(vrp) = mr_get_ok(t, "${mr_mr_path(repo, iid)}/versions", mut r) else { return }
+    let .Some(vrp) = mr_get(t, "${mr_mr_path(repo, iid)}/versions", mut r) else { return }
+    if !status_ok(vrp) {
+        if vrp.status == 404 {
+            let em = error_message(vrp)
+            let why = if em != "" { em } else { reply_error(vrp) }
+            r.fail("failed to get merge request $iid: $why")
+        } else {
+            r.fail(reply_error(vrp))
+        }
+        return
+    }
     let .Some(vj) = mr_reply_j(vrp, mut r) else { return }
     let versions: Vec<J> = match vj { .Arr(xs) => xs, _ => [] }
     if versions.len() == 0 {
@@ -1481,10 +1520,11 @@ fn mr_diff(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std
         mr_emit_raw(drp, jq, mut r)
         return
     }
+    let cap = drp.body.view_of().len()
     let .Some(dj) = mr_reply_j(drp, mut r) else { return }
-    let diffs = j_arr(dj, "diffs")
-    let out = std.bytes.Bytes.new()
-    for d in diffs {
+    let diffs: Vec<J> = match mr_take_field(move dj, "diffs") { .Arr(xs) => xs, _ => [] }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for d in move diffs {
         let old_path = j_str(d, "old_path")
         let new_path = j_str(d, "new_path")
         let new_file = j_bool(d, "new_file")
@@ -1505,7 +1545,10 @@ fn mr_diff(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, std
         }
         out.push_str("--- $old_full\n")
         out.push_str("+++ $new_full\n")
-        let chunk = j_str(d, "diff")
+        let chunk = match mr_take_field(move d, "diff") {
+            .Str(s) => s,
+            _ => "".clone(),
+        }
         out.push_str(chunk)
     }
     r.write_bytes(out.view_of())
@@ -2663,7 +2706,7 @@ fn mr_update(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client, s
 // ---------------------------------------------------------------------------
 
 fn mr_list_notes(t: Target, repo: RepoRef, iid: i64, mut r: CmdResult) -> Option<Vec<J>> needs { http.Client } {
-    let first = "${mr_mr_path(repo, iid)}/notes?per_page=30"
+    let first = "${mr_mr_path(repo, iid)}/notes?per_page=100"
     let .Some(pair) = mr_paged_get(t, first, mut r) else { return .None }
     let (all, _date) = pair
     .Some(all)
@@ -3053,7 +3096,7 @@ fn mr_note_list(words: [str], cfg: Config, mut r: CmdResult) needs { http.Client
     let .Some((t, repo)) = mr_target_repo(cfg, p, mut r) else { return }
     let .Some(m) = mr_resolve_full(t, repo, arg, "any", mut r) else { return }
     let iid = j_int(m, "iid")
-    let .Some(meta) = mr_fetch_discussions_meta(t, repo, iid, 1, 30, "", mut r) else { return }
+    let .Some(meta) = mr_fetch_discussions_meta(t, repo, iid, 1, 100, "", mut r) else { return }
     let (discs, date) = meta
     let now_epoch = mr_http_date_epoch(date)
     let filtered: Vec<J> = []
