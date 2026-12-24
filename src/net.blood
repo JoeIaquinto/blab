@@ -44,6 +44,18 @@ fn with_header_or_err(move req: http.ClientRequest, name: str, value: str) -> ht
     try { req.with_header(name, value)? } catch { _ => fail NetErr { message: "invalid header: $name" } }
 }
 
+const max_body_bytes: u64 = 134_217_728
+
+fn gzip_error_text(err: std.compress.gzip.Error) -> str {
+    match err {
+        .OutputTooLarge => "response body too large",
+        .BadMagic => "gzip: invalid header",
+        .Corrupt => "gzip: invalid header",
+        .Truncated => "unexpected EOF",
+        .ChecksumMismatch => "gzip: invalid checksum",
+    }
+}
+
 /// Sends one request with blab's authentication and user agent. No redirects are followed by
 /// this layer for POST/PUT/PATCH/DELETE; GETs follow up to 10 hops through Blood's middleware.
 pub fn send(t: Target, method: str, url: str, move body: Body, extra: Vec<(str, str)>) -> Reply needs { http.Client } fails { NetErr } {
@@ -78,7 +90,15 @@ pub fn send(t: Target, method: str, url: str, move body: Body, extra: Vec<(str, 
             req = req.with_bytes_body(move data)
         },
     }
-    req = req.with_max_response_bytes(134_217_728)
+    // Compress like Go's transport: advertise gzip on non-HEAD requests unless the caller
+    // supplied Accept-Encoding or Range.
+    let accept_encoding = req.headers.get("Accept-Encoding") ?? ""
+    let range = req.headers.get("Range") ?? ""
+    let ask_gzip = !(m is http.Method.Head) && accept_encoding.len() == 0 && range.len() == 0
+    if ask_gzip {
+        req = with_header_or_err(move req, "Accept-Encoding", "gzip")?
+    }
+    req = req.with_max_response_bytes(max_body_bytes)
     let resp: http.ClientResponse = if m is http.Method.Get || m is http.Method.Head {
         try {
             http.execute_with_redirects(req, http.RedirectConfig {})?
@@ -88,7 +108,22 @@ pub fn send(t: Target, method: str, url: str, move body: Body, extra: Vec<(str, 
             http.Client.execute(req)?
         } catch { err => fail NetErr { message: err_text(err) } }
     }
-    Reply { status: resp.status, headers: resp.headers, body: resp.body, url: resp.url }
+    let headers = resp.headers
+    let body = resp.body
+    let gzip_encoded = match headers.get_bytes("Content-Encoding") {
+        .Some(v) => v == b"gzip",
+        .None => false,
+    }
+    if ask_gzip && gzip_encoded {
+        let decoded: Vec<u8> = try {
+            std.compress.gzip.decompress(body.view_of(), max_body_bytes)?
+        } catch { err => fail NetErr { message: gzip_error_text(err) } }
+        headers.remove("Content-Encoding")
+        headers.remove("Content-Length")
+        Reply { status: resp.status, headers, body: move decoded, url: resp.url }
+    } else {
+        Reply { status: resp.status, headers, body, url: resp.url }
+    }
 }
 
 
@@ -122,11 +157,12 @@ fn link_next(link: str) -> Option<str> {
 
 /// Joins a base URL and an API path with exactly one slash.
 fn url_join(base: str, path: str) -> str {
-    let b = base.clone()
-    while b.ends_with("/") { b = b[0..b.len() - 1].clone() }
-    let p = path.clone()
-    while p.starts_with("/") { p = p[1..p.len()].clone() }
-    "$b/$p"
+    let bend: u64 = base.len()
+    while bend > 0u64 && base.byte(bend - 1u64) == '/' { bend -= 1u64 }
+    let pstart: u64 = 0u64
+    let plen: u64 = path.len()
+    while pstart < plen && path.byte(pstart) == '/' { pstart += 1u64 }
+    "${base[0..bend]}/${path[pstart..plen]}"
 }
 
 /// Extracts the message glab prints from a JSON error reply, or "" if none.
