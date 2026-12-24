@@ -1,4 +1,4 @@
-﻿/// Experimental and top-level integration commands: analytics, artifact-central,
+/// Experimental and top-level integration commands: analytics, artifact-central,
 /// attestation, autoflow, cluster, dependency-firewall, duo, govern, minder,
 /// opentofu, orbit, runner-controller and security.
 namespace blab

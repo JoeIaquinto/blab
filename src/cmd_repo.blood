@@ -1,4 +1,4 @@
-﻿/// `glab repo` (project) command group: view, list, create, fork, clone, delete,
+/// `glab repo` (project) command group: view, list, create, fork, clone, delete,
 /// contributors, archive, remote and search.
 namespace blab
 

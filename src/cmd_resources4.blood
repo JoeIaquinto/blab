@@ -1,4 +1,4 @@
-﻿/// Additional command groups: container-registry, packages, service-account,
+/// Additional command groups: container-registry, packages, service-account,
 /// skills, stack, changelog, whatsnew, check-update and help.
 namespace blab
 

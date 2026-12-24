@@ -1,4 +1,4 @@
-﻿/// `glab release` command group: list, view, create, upload, download and delete releases.
+/// `glab release` command group: list, view, create, upload, download and delete releases.
 namespace blab
 
 fn rel_help(mut r: CmdResult) {

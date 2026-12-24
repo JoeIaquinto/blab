@@ -1,4 +1,4 @@
-﻿/// Buffered command output, JSON emission and jq filtering.
+/// Buffered command output, JSON emission and jq filtering.
 namespace blab
 
 pub struct CmdResult {

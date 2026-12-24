@@ -1,4 +1,4 @@
-﻿/// Issue commands: list, view, create, note, close, reopen, update, delete,
+/// Issue commands: list, view, create, note, close, reopen, update, delete,
 /// subscribe, unsubscribe and board.
 namespace blab
 

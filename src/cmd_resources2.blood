@@ -1,4 +1,4 @@
-﻿/// Resource commands (part 2): deploy-key, deploy-token, ssh-key, gpg-key,
+/// Resource commands (part 2): deploy-key, deploy-token, ssh-key, gpg-key,
 /// token, runner and securefile.
 namespace blab
 

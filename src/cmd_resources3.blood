@@ -1,4 +1,4 @@
-﻿/// Resource commands: search, todo, user, work-items, incident, iteration and timelog.
+/// Resource commands: search, todo, user, work-items, incident, iteration and timelog.
 namespace blab
 
 // ---------- shared helpers ----------

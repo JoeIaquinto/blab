@@ -4,15 +4,19 @@ The [GitLab CLI](https://gitlab.com/gitlab-org/cli) (`glab` 1.141.0), written in
 
 `blab` speaks the GitLab REST and GraphQL APIs directly through Blood's native HTTP and TLS
 packages. It reads git configuration without shelling out, renders glab's non-TTY output, supports
-`--output json`/`-F json`, `--jq`, and implements the command surface in Blood.
+`--output json`/`-F json`, `--jq`, and implements glab's command tree in Blood. See
+[docs/coverage.md](docs/coverage.md) for verified behavior and known limits.
 
 ## How much faster
 
 <!-- numbers-picture -->
-The benchmark numbers are filled in by `bench/publish.py` from `bench/results/`.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/numbers-dark.svg">
+  <img src="docs/numbers-light.svg" alt="View a merge request: blab 2.6 ms, glab 49 ms. Read one project: blab 5.6 ms, curl 15 ms, xh 25 ms, glab 61 ms. Filter 100 merge requests: blab 17 ms, curl 28 ms, xh 39 ms, glab 75 ms. Read a diff: blab 20 ms, glab 67 ms. List pipelines: blab 2.8 ms, glab 49 ms. List releases: blab 3.7 ms, glab 50 ms." width="760">
+</picture>
 <!-- /numbers-picture -->
 
-Fastest in <!-- numbers-count -->the benchmark suite<!-- /numbers-count -->.
+Fastest in <!-- numbers-count -->45 of 46 tests, tied in 1, behind in 0<!-- /numbers-count -->.
 
 [All tests and numbers](docs/numbers.md)
 
@@ -43,6 +47,11 @@ GLAB_HOST=gitlab.com glab --version
 - `label`, `milestone`, `variable`, `schedule`, `snippet`, `deploy-key`, `deploy-token`, `ssh-key`,
   `gpg-key`, `token`, `runner`, `securefile`
 - `search`, `todo`, `user`, `work-items`, `incident`, `iteration`, `timelog`
+- `container-registry`, `packages`, `service-account`, `skills`, `stack`, `changelog`, `check-update`,
+  `whatsnew`
+- API-backed parts of `analytics`, `artifact-central`, `attestation`, `autoflow`, `cluster`,
+  `dependency-firewall`, `duo`, `govern`, `minder`, `opentofu`, `orbit`, `runner-controller`,
+  `security`
 - `version`, `completion`, `help`
 
 ## Tests

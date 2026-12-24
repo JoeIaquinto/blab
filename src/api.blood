@@ -1,4 +1,4 @@
-﻿/// `glab api`: raw GitLab REST and GraphQL requests.
+/// `glab api`: raw GitLab REST and GraphQL requests.
 namespace blab
 
 struct api_Err { message: str }

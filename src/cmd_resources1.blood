@@ -1,4 +1,4 @@
-﻿/// Resource commands: label, milestone, variable, schedule and snippet.
+/// Resource commands: label, milestone, variable, schedule and snippet.
 namespace blab
 
 // ---------- shared helpers ----------

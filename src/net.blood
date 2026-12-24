@@ -1,4 +1,4 @@
-﻿/// HTTP transport for blab, built on Blood's native http.Client and TLS.
+/// HTTP transport for blab, built on Blood's native http.Client and TLS.
 namespace blab
 
 @derive(Show) pub struct NetErr { message: str }
