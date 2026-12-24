@@ -3,8 +3,11 @@ namespace blab
 
 pub fn target_for(cfg: Config, repo_flag: str, hostname: str) -> Target needs { std.sys.Env, std.sys.Fs } {
     let repo = resolve_repo(cfg, repo_flag)
+    let env_host = env_first(["GITLAB_HOST", "GITLAB_URI", "GL_HOST"])
     let host = if hostname != "" {
         hostname.clone()
+    } else if env_host != "" {
+        cfg.default_host.clone()
     } else {
         if repo is .Some(r) { r.host.clone() } else { cfg.default_host.clone() }
     }

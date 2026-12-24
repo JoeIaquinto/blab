@@ -311,7 +311,7 @@ fn parse_git_url(url: str) -> Option<RepoRef> {
         let rest = raw[cut + 3..raw.len()].clone()
         let slash = rest.find("/") ?? return .None
         let authority = rest[0..slash].clone()
-        let at = authority.find("@") ?? 0
+        let at = authority.find("@") ?? authority.len()
         let auth_host = if at < authority.len() { authority[at + 1..authority.len()].clone() } else { authority.clone() }
         host = ascii_lower(auth_host)
         if scheme == "ssh" || scheme == "git+ssh" {
@@ -324,7 +324,7 @@ fn parse_git_url(url: str) -> Option<RepoRef> {
         let colon = raw.find(":") ?? raw.len()
         if colon >= raw.len() { return .None }
         let left = raw[0..colon].clone()
-        let at = left.find("@") ?? 0
+        let at = left.find("@") ?? left.len()
         host = ascii_lower(if at < left.len() { left[at + 1..left.len()].clone() } else { left.clone() })
         path = raw[colon + 1..raw.len()].clone()
     }
