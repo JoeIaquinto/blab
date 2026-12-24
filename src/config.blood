@@ -7,9 +7,11 @@ pub struct Config {
     entries: Vec<Setting> = []
     dir: str = ""
     default_host: str = "gitlab.com"
+    default_norm: str = "gitlab.com"
     host_scheme: str = ""
     host_subfolder: str = ""
     hosts: Vec<str> = []
+    hosts_norm: Vec<str> = []
     env_token: str = ""
     env_token_source: str = ""
 }
@@ -206,17 +208,21 @@ pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
     if host_env != "" {
         let (scheme, host, sub) = host_parts(host_env)
         cfg.default_host = host.clone()
+        cfg.default_norm = normal_host(host.clone())
         cfg.host_scheme = scheme
         cfg.host_subfolder = sub
         cfg.hosts.push(host)
+        cfg.hosts_norm.push(cfg.default_norm.clone())
     } else {
         let h = yaml_get(cfg.entries, "host")
         if h != "" {
             let (scheme, host, sub) = host_parts(h)
             cfg.default_host = host.clone()
+            cfg.default_norm = normal_host(host.clone())
             cfg.host_scheme = scheme
             cfg.host_subfolder = sub
             cfg.hosts.push(host)
+            cfg.hosts_norm.push(cfg.default_norm.clone())
         }
     }
     // Every host present under `hosts:` is known.
@@ -225,7 +231,10 @@ pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
             let rest = e.path[6..e.path.len()]
             let cut = rest.find("\n") ?? rest.len()
             let h = rest[0..cut].clone()
-            if h.len() > 0 && !cfg.hosts.contains(h.clone()) { cfg.hosts.push(h) }
+            if h.len() > 0 && !cfg.hosts.contains(h.clone()) {
+                cfg.hosts.push(h.clone())
+                cfg.hosts_norm.push(normal_host(h))
+            }
         }
     }
     cfg.env_token_source = ""
@@ -242,13 +251,13 @@ pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
 
 fn Config.is_trusted_host(cfg: Config, host: str) -> bool needs { std.sys.Env } {
     let h = normal_host(host)
-    if h == normal_host(cfg.default_host) { return true }
-    for x in cfg.hosts { if normal_host(x) == h { return true } }
+    if h == cfg.default_norm { return true }
+    for x in cfg.hosts_norm { if x == h { return true } }
     let repo_env = env_text("GITLAB_REPO")
     if repo_env != "" {
         if repo_env.contains("://") || repo_env.starts_with("git@") {
             match parse_git_url(repo_env) {
-                .Some(r) => if normal_host(r.host) == h { return true },
+                .Some(r) => if r.host == h { return true },
                 .None => (),
             }
         }
@@ -256,8 +265,24 @@ fn Config.is_trusted_host(cfg: Config, host: str) -> bool needs { std.sys.Env } 
     false
 }
 
+fn yaml_host_get(entries: [Setting], host: str, key: str) -> str {
+    if host.contains("\n") || key.contains("\n") { return yaml_get(entries, "hosts\n$host\n$key") }
+    let hlen = host.len()
+    let total = 7 + hlen + key.len()
+    for e in entries {
+        if e.path.len() == total
+            && e.path.starts_with("hosts\n")
+            && e.path.byte(6 + hlen) == '\n'
+            && e.path[6..6 + hlen] == host
+            && e.path[7 + hlen..total] == key {
+            return e.value.clone()
+        }
+    }
+    ""
+}
+
 fn Config.host_value(cfg: Config, host: str, key: str) -> str {
-    yaml_get(cfg.entries, "hosts\n$host\n$key")
+    yaml_host_get(cfg.entries, host, key)
 }
 
 fn Config.global_value(cfg: Config, key: str) -> str {
@@ -266,7 +291,12 @@ fn Config.global_value(cfg: Config, key: str) -> str {
 
 fn host_key_for(cfg: Config, host: str) -> str {
     let h = normal_host(host)
-    for x in cfg.hosts { if normal_host(x) == h { return x.clone() } }
+    let n = cfg.hosts.len()
+    let i: u64 = 0
+    while i < n && i < cfg.hosts_norm.len() {
+        if cfg.hosts_norm[i] == h { return cfg.hosts[i].clone() }
+        i += 1
+    }
     h
 }
 
@@ -278,7 +308,7 @@ fn Config.target(cfg: Config, host_in: str, repo: Option<RepoRef>) -> Target nee
     let api_host = host.clone()
     let subfolder = host.clone()
     subfolder = ""
-    if host == normal_host(cfg.default_host) {
+    if host == cfg.default_norm {
         if cfg.host_scheme != "" { scheme = cfg.host_scheme.clone() }
         if cfg.host_subfolder != "" { subfolder = cfg.host_subfolder.clone() }
     }
@@ -412,16 +442,19 @@ fn git_dir_for(start: str) -> Option<str> needs { std.sys.Fs } {
     let done = false
     while !done {
         let dot = "$dir/.git"
-        if file_exists(dot) {
-            let cfg = "$dot/config"
-            if file_exists(cfg) { return .Some(cfg) }
-            let txt = read_file_text(dot) ?? ""
-            if txt.starts_with("gitdir:") {
-                let gd = txt[7..txt.len()].trim().clone()
-                let resolved = if gd.starts_with("/") { gd } else { "$dir/$gd" }
-                let c = "$resolved/config"
-                if file_exists(c) { return .Some(c) }
-            }
+        match read_file_text(dot) {
+            .Some(txt) => {
+                if txt.starts_with("gitdir:") {
+                    let gd = txt[7..txt.len()].trim().clone()
+                    let resolved = if gd.starts_with("/") { gd } else { "$dir/$gd" }
+                    let c = "$resolved/config"
+                    if file_exists(c) { return .Some(c) }
+                }
+            },
+            .None => {
+                let cfg = "$dot/config"
+                if file_exists(cfg) { return .Some(cfg) }
+            },
         }
         let parent = std.path.parent(dir.clone()) ?? return .None
         if parent == dir || parent.len() == 0 { return .None }
@@ -478,7 +511,7 @@ fn resolve_repo(cfg: Config, repo_flag: str) -> Option<RepoRef> needs { std.sys.
         let first_slash = s.find("/") ?? s.len()
         if first_slash < s.len() {
             let first = s[0..first_slash].clone()
-            let known = normal_host(first) == normal_host(cfg.default_host) || cfg.hosts.contains(first.clone()) || first.contains(".") || first.contains(":")
+            let known = normal_host(first) == cfg.default_norm || cfg.hosts.contains(first.clone()) || first.contains(".") || first.contains(":")
             if known {
                 return .Some(repo_ref(first, s[first_slash + 1..s.len()].clone()))
             }

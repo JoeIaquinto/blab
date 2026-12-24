@@ -42,30 +42,40 @@ fn sorted_pair_keys(pairs: [(str, str)]) -> Vec<str> {
 
 /// Percent-encodes every byte outside RFC 3986 unreserved.
 fn pct_encode(s: str) -> str {
-    let out = std.bytes.Bytes.new()
     let d: [u8] = s
     for c in d {
-        if is_unreserved(c) { out.push_byte(c) } else {
-            out.push_byte('%')
-            out.push_byte(hex_of(c >> 4))
-            out.push_byte(hex_of(c & 15))
+        if !is_unreserved(c) {
+            let out = std.bytes.Bytes.with_capacity(d.len() * 3)
+            for x in d {
+                if is_unreserved(x) { out.push_byte(x) } else {
+                    out.push_byte('%')
+                    out.push_byte(hex_of(x >> 4))
+                    out.push_byte(hex_of(x & 15))
+                }
+            }
+            return out.to_str() ?? ""
         }
     }
-    out.to_str() ?? ""
+    s.clone()
 }
 
 /// Encodes a query component the way Go's url.QueryEscape does: spaces become `+`.
 fn query_escape(s: str) -> str {
-    let out = std.bytes.Bytes.new()
     let d: [u8] = s
     for c in d {
-        if is_unreserved(c) { out.push_byte(c) } else if c == ' ' { out.push_byte('+') } else {
-            out.push_byte('%')
-            out.push_byte(hex_of(c >> 4))
-            out.push_byte(hex_of(c & 15))
+        if !is_unreserved(c) {
+            let out = std.bytes.Bytes.with_capacity(d.len() * 3)
+            for x in d {
+                if is_unreserved(x) { out.push_byte(x) } else if x == ' ' { out.push_byte('+') } else {
+                    out.push_byte('%')
+                    out.push_byte(hex_of(x >> 4))
+                    out.push_byte(hex_of(x & 15))
+                }
+            }
+            return out.to_str() ?? ""
         }
     }
-    out.to_str() ?? ""
+    s.clone()
 }
 
 fn hex_value(c: u8) -> u8 {
@@ -73,8 +83,13 @@ fn hex_value(c: u8) -> u8 {
 }
 
 fn pct_decode(s: str) -> str {
-    let b = std.bytes.Bytes.new()
     let d: [u8] = s
+    let changed = false
+    for c in d {
+        if c == '%' || c == '+' { changed = true; break }
+    }
+    if !changed { return s.clone() }
+    let b = std.bytes.Bytes.with_capacity(d.len())
     let i: u64 = 0
     while i < d.len() {
         let c = d[i]
@@ -93,17 +108,27 @@ fn pct_decode(s: str) -> str {
 }
 
 fn ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.new()
     let d: [u8] = s
-    for c in d { out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
-    out.to_str() ?? ""
+    for c in d {
+        if c >= 'A' && c <= 'Z' {
+            let out = std.bytes.Bytes.with_capacity(d.len())
+            for x in d { out.push_byte(if x >= 'A' && x <= 'Z' { x + 32 } else { x }) }
+            return out.to_str() ?? ""
+        }
+    }
+    s.clone()
 }
 
 fn ascii_upper(s: str) -> str {
-    let out = std.bytes.Bytes.new()
     let d: [u8] = s
-    for c in d { out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c }) }
-    out.to_str() ?? ""
+    for c in d {
+        if c >= 'a' && c <= 'z' {
+            let out = std.bytes.Bytes.with_capacity(d.len())
+            for x in d { out.push_byte(if x >= 'a' && x <= 'z' { x - 32 } else { x }) }
+            return out.to_str() ?? ""
+        }
+    }
+    s.clone()
 }
 
 fn is_digits(s: str) -> bool {
@@ -173,21 +198,23 @@ fn repeat(s: str, n: u64) -> str {
 /// Replaces every occurrence of `from` with `to` in `s`.
 fn replace_all(s: str, from: str, to: str) -> str {
     if from.len() == 0 { return s.clone() }
-    let out = std.bytes.Bytes.new()
     let d: [u8] = s
     let f: [u8] = from
+    let first = std.bytes.find(d, 0, d.len(), f)
+    if first >= d.len() { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(d.len())
     let at: u64 = 0
-    let done = false
-    while !done {
-        let idx = std.bytes.find(d, at, d.len(), f)
-        if idx >= d.len() {
+    let cur = first
+    while cur < d.len() {
+        out.push_str(s[at..cur])
+        out.push_str(to)
+        at = cur + from.len()
+        let next = std.bytes.find(d, at, d.len(), f)
+        if next >= d.len() {
             out.push_str(s[at..s.len()])
-            done = true
-        } else {
-            out.push_str(s[at..idx])
-            out.push_str(to)
-            at = idx + from.len()
+            return out.to_str() ?? ""
         }
+        cur = next
     }
     out.to_str() ?? ""
 }

@@ -23,22 +23,47 @@ fn deliver(r: CmdResult) -> u8 needs { std.sys.Stdio } {
     r.code
 }
 
+// Mirrors run_version's output in cmd_auth_config.blood without formatting or heap allocations.
+const VERSION_LINE: str = "glab 1.141.0 (891223a45)\n"
+
+fn write_version_line() -> u8 needs { std.sys.Stdio } {
+    let line: [u8] = VERSION_LINE
+    try { std.sys.Stdio.write_out(line)? } catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
 fn run_cli() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, http.Client } {
+    if std.sys.Env.arg(0) is .Some(first) {
+        if first == "--version" || first == "-v" {
+            return write_version_line()
+        }
+    }
     let argv = std.os.args()
     let words: [str] = argv.view_of()
     let r = CmdResult {}
     if words.len() == 0 {
-        let res = run_help(words, load_config(), mut r)
+        let res = run_help(words, Config {}, mut r)
         return deliver(res)
     }
     let top = words[0].clone()
     let rest: [str] = words[1..words.len()]
     if top == "--version" || top == "-v" {
-        let res = run_version([], Config {}, mut r)
-        return deliver(res)
+        return write_version_line()
     }
     if top == "--help" || top == "-h" {
-        let res = run_help(rest, load_config(), mut r)
+        let res = run_help(rest, Config {}, mut r)
+        return deliver(res)
+    }
+    if top == "help" {
+        let res = run_help(rest, Config {}, mut r)
+        return deliver(res)
+    }
+    if top == "version" {
+        let res = run_version(rest, Config {}, mut r)
+        return deliver(res)
+    }
+    if top == "completion" {
+        let res = run_completion(rest, Config {}, mut r)
         return deliver(res)
     }
     let cfg = load_config()
