@@ -1,0 +1,24 @@
+bbench · AMD Ryzen 7 9800X3D 8-Core Processor (Linux 6.6.87.2-microsoft-standard-WSL2, x86_64, 8 cores) · load before/peak/after 0.09/0.16/0.15
+Schedule: ABBA  Runs: 5 (warmup 1)  Shell: none  Parity: PASS (BLAKE3 stdout + exit)
+Tier: strict-1to1  Publication: exploratory
+  [BASELINE] blab: exit=0, stdout=32 B, blake3=6ca4dd4e88264afe
+  [PASS] glab: exit=0, stdout=32 B, blake3=6ca4dd4e88264afe
+
+Command       Median ± MAD                 95% CI           Mean ± σ     IQR (p25–p75)        p95     CV           Min … Max  Welch p   Peak RSS     CPU (usr/sys)         Bin (strip)  Parity                                             Relative
+───────  ─────────────────  ─────────────────────  ─────────────────  ────────────────  ─────────  ─────  ──────────────────  ───────  ─────────  ────────────────  ──────────────────  ────────  ─────────────────────────────────────────────────
+blab     156.79 ± 11.79 ms  [145.00 .. 185.91 ms]  163.85 ± 18.14 ms  151.34–180.20 ms  184.77 ms  11.1%  145.00 … 185.91 ms        —   7.13 MiB    0.00 / 1.37 ms    6.01 MiB (dyn:1)  BASELINE                                   1.00x (baseline)
+glab     515.79 ± 17.04 ms  [498.75 .. 568.39 ms]  526.76 ± 27.09 ms  513.31–537.58 ms  562.23 ms   5.1%  498.75 … 568.39 ms  < 0.001  57.50 MiB  29.33 / 62.80 ms  57.14 MiB (static)  PASS      0.29x [0.28..0.37] · inconclusive (too few pairs)
+
+  blab: faults 283 min / 0 maj · csw 5 vol / 0 invol · bin 6.01 MiB stripped (6.01 MiB file, .text 5.04 MiB, dynamic)
+  glab: faults 6733 min / 0 maj · csw 3451 vol / 0 invol · bin 57.14 MiB stripped (57.14 MiB file, .text 23.05 MiB, static)
+
+Summary
+  blab ran (156.79 ms median)
+    3.41x judged inconclusive (too few pairs) against glab (95% CI: 2.68x .. 3.63x, Welch p < 0.001)
+
+Notes
+  ! blab: NOISY: coefficient of variation is 11.1% (> 10%); rerun on a quieter host or add --runs
+
+Caveats:
+  - live gitlab.com public API (unauthenticated); network latency included; 5 timed runs
+  - project gitlab-org/gitlab, releases gitlab-org/cli

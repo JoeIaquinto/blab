@@ -1,0 +1,24 @@
+bbench · AMD Ryzen 7 9800X3D 8-Core Processor (Linux 6.6.87.2-microsoft-standard-WSL2, x86_64, 8 cores) · load before/peak/after 0.24/0.38/0.38
+Schedule: ABBA  Runs: 5 (warmup 1)  Shell: none  Parity: PASS (BLAKE3 stdout + exit)
+Tier: strict-1to1  Publication: exploratory
+  [BASELINE] blab: exit=0, stdout=2.6 KiB, blake3=1ad7c113ff5150b0
+  [PASS] glab: exit=0, stdout=2.6 KiB, blake3=1ad7c113ff5150b0
+
+Command       Median ± MAD                 95% CI           Mean ± σ     IQR (p25–p75)        p95     CV           Min … Max  Welch p   Peak RSS     CPU (usr/sys)         Bin (strip)  Parity                                             Relative
+───────  ─────────────────  ─────────────────────  ─────────────────  ────────────────  ─────────  ─────  ──────────────────  ───────  ─────────  ────────────────  ──────────────────  ────────  ─────────────────────────────────────────────────
+blab     272.37 ± 28.37 ms  [228.17 .. 302.16 ms]  265.11 ± 29.26 ms  244.00–278.85 ms  297.50 ms  11.0%  228.17 … 302.16 ms        —   7.25 MiB    1.39 / 0.00 ms    6.01 MiB (dyn:1)  BASELINE                                   1.00x (baseline)
+glab     656.85 ± 17.94 ms  [622.52 .. 675.90 ms]  652.77 ± 22.05 ms  638.91–669.66 ms  674.65 ms   3.4%  622.52 … 675.90 ms  < 0.001  58.13 MiB  34.92 / 53.96 ms  57.14 MiB (static)  PASS      0.41x [0.34..0.45] · inconclusive (too few pairs)
+
+  blab: faults 286 min / 0 maj · csw 6 vol / 0 invol · bin 6.01 MiB stripped (6.01 MiB file, .text 5.04 MiB, dynamic)
+  glab: faults 6181 min / 0 maj · csw 3518 vol / 1 invol · bin 57.14 MiB stripped (57.14 MiB file, .text 23.05 MiB, static)
+
+Summary
+  blab ran (272.37 ms median)
+    2.41x judged inconclusive (too few pairs) against glab (95% CI: 2.22x .. 2.96x, Welch p < 0.001)
+
+Notes
+  ! blab: NOISY: coefficient of variation is 11.0% (> 10%); rerun on a quieter host or add --runs
+
+Caveats:
+  - live gitlab.com public API (unauthenticated); network latency included; 5 timed runs
+  - project gitlab-org/gitlab, releases gitlab-org/cli

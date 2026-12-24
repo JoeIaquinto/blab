@@ -168,10 +168,12 @@ into [docs/numbers-real.md](../docs/numbers-real.md). Results are written under
 `bench/results/real-<date>-<commit>/`.
 
 The rows cover `--version`, `api` on the big project (raw JSON and `--jq`), 100 merge requests
-(raw and `--jq`), 100 branches, 59 KB of merge request changes, 100 releases (raw, `--jq`,
-`--paginate`), GraphQL with 20 merge requests, `mr view`, `mr list`, `issue view`, `issue list`,
-`ci get`, `repo view`, and `release list`. Comment endpoints (`mr view --comments`,
-`issue view --comments`) and `mr diff` need an authenticated token on GitLab.com, so they are not in
-the unauthenticated set.
+(raw and `--jq`), 100 branches (`search=stable`), 59 KB of merge request changes, 100 releases
+(raw, `--jq`, `--paginate`), GraphQL with 20 merge requests, `mr view`, `mr list`, `issue view`,
+`issue list`, `ci get`, `repo view`, and `release list`. Live rows use stable historical/merged
+filters (for example `--created-before`, merged MRs sorted ascending, and branches containing
+`"stable"`) so new repository activity cannot change output between the bbench baseline and
+verification runs. Comment endpoints (`mr view --comments`, `issue view --comments`) and
+`mr diff` need an authenticated token on GitLab.com, so they are not in the unauthenticated set.
 
 `bench/races.py` and `bench/measure.c` are Maria's bh benchmark files (MIT).

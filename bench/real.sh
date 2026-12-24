@@ -49,22 +49,25 @@ if [ -n "$rem" ] && [ "$rem" -lt 260 ] && [ -n "$reset" ] && [ "$reset" -gt "$no
 fi
 
 # name|arguments (arguments are passed through bbench's direct exec parser, shell-like quoting)
+# Rows use stable filters on the live repositories where possible (immutable merged
+# history, old/historical pages, branches with "stable" in the name) so that new issues,
+# merge requests or activity during a run cannot change output between blab and glab.
 ROWS=(
   '--version|--version'
   'api, one big project|api projects/gitlab-org%2Fgitlab'
-  'api, one big project, --jq|api projects/gitlab-org%2Fgitlab --jq ".path_with_namespace, .star_count, .forks_count"'
-  'api, 100 merge requests|api "projects/gitlab-org%2Fgitlab/merge_requests?state=opened&per_page=100"'
-  'api, 100 merge requests, --jq|api "projects/gitlab-org%2Fgitlab/merge_requests?state=opened&per_page=100" --jq ".[] | \"\\(.iid) \\(.author.username) \\(.title)\""'
-  'api, 100 branches|api "projects/gitlab-org%2Fgitlab/repository/branches?per_page=100"'
+  'api, one big project, --jq|api projects/gitlab-org%2Fgitlab --jq ".path_with_namespace, .id, .default_branch"'
+  'api, 100 merged merge requests|api "projects/gitlab-org%2Fgitlab/merge_requests?state=merged&order_by=created_at&sort=asc&per_page=100"'
+  'api, 100 merged merge requests, --jq|api "projects/gitlab-org%2Fgitlab/merge_requests?state=merged&order_by=created_at&sort=asc&per_page=100" --jq ".[] | \"\\(.iid) \\(.author.username) \\(.title)\""'
+  'api, 100 branches|api "projects/gitlab-org%2Fgitlab/repository/branches?per_page=100&search=stable"'
   'api, 59 KB merge request changes|api projects/gitlab-org%2Fgitlab/merge_requests/270763/changes'
   'api, 100 releases|api "projects/gitlab-org%2Fcli/releases?per_page=100"'
   'api, 100 releases, --jq|api "projects/gitlab-org%2Fcli/releases?per_page=100" --jq ".[].tag_name"'
   'api --paginate, 2 pages of releases|api "projects/gitlab-org%2Fcli/releases?per_page=100" --paginate'
-  'api graphql, 20 merge requests|api graphql -f "query=query(\$n:Int!){project(fullPath:\"gitlab-org/gitlab\"){mergeRequests(first:\$n,state:opened){nodes{iid title state author{username} webUrl}}}}" -F n=20'
+  'api graphql, 20 merged merge requests|api graphql -f "query=query(\$n:Int!){project(fullPath:\"gitlab-org/gitlab\"){mergeRequests(first:\$n,state:merged,sort:CREATED_ASC){nodes{iid title state author{username} webUrl}}}}" -F n=20'
   'mr view, description and state|mr view 282049 -R gitlab-org/gitlab'
-  'mr list|mr list -R gitlab-org/gitlab -P 30'
+  'mr list, historical|mr list -R gitlab-org/gitlab -P 30 --all --created-before 2020-01-01'
   'issue view, description|issue view 25077 -R gitlab-org/gitlab'
-  'issue list|issue list -R gitlab-org/gitlab -P 30'
+  'issue list, historical|issue list -R gitlab-org/gitlab -P 30 --created-before 2020-01-01'
   'ci get|ci get -p 3241871908 -R gitlab-org/gitlab'
   'repo view|repo view -R gitlab-org/gitlab'
   'release list|release list -R gitlab-org/cli'

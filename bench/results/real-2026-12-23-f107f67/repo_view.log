@@ -1,0 +1,21 @@
+bbench · AMD Ryzen 7 9800X3D 8-Core Processor (Linux 6.6.87.2-microsoft-standard-WSL2, x86_64, 8 cores) · load before/peak/after 0.18/0.25/0.25
+Schedule: ABBA  Runs: 5 (warmup 1)  Shell: none  Parity: PASS (BLAKE3 stdout + exit)
+Tier: strict-1to1  Publication: exploratory
+  [BASELINE] blab: exit=0, stdout=6.1 KiB, blake3=8106aeb797136258
+  [PASS] glab: exit=0, stdout=6.1 KiB, blake3=8106aeb797136258
+
+Command       Median ± MAD                 95% CI           Mean ± σ     IQR (p25–p75)        p95    CV           Min … Max  Welch p   Peak RSS     CPU (usr/sys)         Bin (strip)  Parity                                             Relative
+───────  ─────────────────  ─────────────────────  ─────────────────  ────────────────  ─────────  ────  ──────────────────  ───────  ─────────  ────────────────  ──────────────────  ────────  ─────────────────────────────────────────────────
+blab     309.14 ± 11.60 ms  [293.39 .. 329.50 ms]  310.62 ± 14.70 ms  300.31–320.75 ms  327.75 ms  4.7%  293.39 … 329.50 ms        —   7.00 MiB    1.90 / 0.00 ms    6.01 MiB (dyn:1)  BASELINE                                   1.00x (baseline)
+glab     631.04 ± 36.40 ms  [586.36 .. 708.12 ms]  638.56 ± 49.88 ms  599.86–667.43 ms  699.98 ms  7.8%  586.36 … 708.12 ms  < 0.001  58.25 MiB  32.79 / 51.66 ms  57.14 MiB (static)  PASS      0.51x [0.41..0.53] · inconclusive (too few pairs)
+
+  blab: faults 282 min / 0 maj · csw 11 vol / 0 invol · bin 6.01 MiB stripped (6.01 MiB file, .text 5.04 MiB, dynamic)
+  glab: faults 6366 min / 0 maj · csw 3424 vol / 1 invol · bin 57.14 MiB stripped (57.14 MiB file, .text 23.05 MiB, static)
+
+Summary
+  blab ran (309.14 ms median)
+    1.95x judged inconclusive (too few pairs) against glab (95% CI: 1.87x .. 2.41x, Welch p < 0.001)
+
+Caveats:
+  - live gitlab.com public API (unauthenticated); network latency included; 5 timed runs
+  - project gitlab-org/gitlab, releases gitlab-org/cli

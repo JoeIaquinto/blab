@@ -1,0 +1,18 @@
+_version	--version	--version
+api_one_big_project	api, one big project	api projects/gitlab-org%2Fgitlab
+api_one_big_project_jq	api, one big project, --jq	api projects/gitlab-org%2Fgitlab --jq ".path_with_namespace, .id, .default_branch"
+api_100_merged_merge_requests	api, 100 merged merge requests	api "projects/gitlab-org%2Fgitlab/merge_requests?state=merged&order_by=created_at&sort=asc&per_page=100"
+api_100_merged_merge_requests_jq	api, 100 merged merge requests, --jq	api "projects/gitlab-org%2Fgitlab/merge_requests?state=merged&order_by=created_at&sort=asc&per_page=100" --jq ".[] | \"\\(.iid) \\(.author.username) \\(.title)\""
+api_100_branches	api, 100 branches	api "projects/gitlab-org%2Fgitlab/repository/branches?per_page=100&search=stable"
+api_59_KB_merge_request_changes	api, 59 KB merge request changes	api projects/gitlab-org%2Fgitlab/merge_requests/270763/changes
+api_100_releases	api, 100 releases	api "projects/gitlab-org%2Fcli/releases?per_page=100"
+api_100_releases_jq	api, 100 releases, --jq	api "projects/gitlab-org%2Fcli/releases?per_page=100" --jq ".[].tag_name"
+api_paginate_2_pages_of_releases	api --paginate, 2 pages of releases	api "projects/gitlab-org%2Fcli/releases?per_page=100" --paginate
+api_graphql_20_merged_merge_requests	api graphql, 20 merged merge requests	api graphql -f "query=query(\$n:Int!){project(fullPath:\"gitlab-org/gitlab\"){mergeRequests(first:\$n,state:merged,sort:CREATED_ASC){nodes{iid title state author{username} webUrl}}}}" -F n=20
+mr_view_description_and_state	mr view, description and state	mr view 282049 -R gitlab-org/gitlab
+mr_list_historical	mr list, historical	mr list -R gitlab-org/gitlab -P 30 --all --created-before 2020-01-01
+issue_view_description	issue view, description	issue view 25077 -R gitlab-org/gitlab
+issue_list_historical	issue list, historical	issue list -R gitlab-org/gitlab -P 30 --created-before 2020-01-01
+ci_get	ci get	ci get -p 3241871908 -R gitlab-org/gitlab
+repo_view	repo view	repo view -R gitlab-org/gitlab
+release_list	release list	release list -R gitlab-org/cli

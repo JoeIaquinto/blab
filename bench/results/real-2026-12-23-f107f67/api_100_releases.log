@@ -1,0 +1,25 @@
+bbench · AMD Ryzen 7 9800X3D 8-Core Processor (Linux 6.6.87.2-microsoft-standard-WSL2, x86_64, 8 cores) · load before/peak/after 0.27/0.31/0.31
+Schedule: ABBA  Runs: 5 (warmup 1)  Shell: none  Parity: PASS (BLAKE3 stdout + exit)
+Tier: strict-1to1  Publication: exploratory
+  [BASELINE] blab: exit=0, stdout=1.62 MiB, blake3=13ac6f3b1fcaf5c5
+  [PASS] glab: exit=0, stdout=1.62 MiB, blake3=13ac6f3b1fcaf5c5
+
+Command       Median ± MAD                 95% CI           Mean ± σ     IQR (p25–p75)        p95     CV           Min … Max  Welch p   Peak RSS     CPU (usr/sys)         Bin (strip)  Parity                                             Relative
+───────  ─────────────────  ─────────────────────  ─────────────────  ────────────────  ─────────  ─────  ──────────────────  ───────  ─────────  ────────────────  ──────────────────  ────────  ─────────────────────────────────────────────────
+blab     409.99 ± 39.25 ms  [355.51 .. 470.28 ms]  405.87 ± 45.34 ms  370.74–422.84 ms  460.79 ms  11.2%  355.51 … 470.28 ms        —   8.88 MiB    1.30 / 1.30 ms    6.01 MiB (dyn:1)  BASELINE                                   1.00x (baseline)
+glab     750.02 ± 64.20 ms  [683.66 .. 879.89 ms]  757.01 ± 81.27 ms  685.82–785.68 ms  861.05 ms  10.7%  683.66 … 879.89 ms  < 0.001  57.50 MiB  37.95 / 55.55 ms  57.14 MiB (static)  PASS      0.52x [0.48..0.63] · inconclusive (too few pairs)
+
+  blab: faults 801 min / 0 maj · csw 24 vol / 0 invol · bin 6.01 MiB stripped (6.01 MiB file, .text 5.04 MiB, dynamic)
+  glab: faults 6846 min / 0 maj · csw 3647 vol / 1 invol · bin 57.14 MiB stripped (57.14 MiB file, .text 23.05 MiB, static)
+
+Summary
+  blab ran (409.99 ms median)
+    1.92x judged inconclusive (too few pairs) against glab (95% CI: 1.59x .. 2.08x, Welch p < 0.001)
+
+Notes
+  ! blab: NOISY: coefficient of variation is 11.2% (> 10%); rerun on a quieter host or add --runs
+  ! glab: NOISY: coefficient of variation is 10.7% (> 10%); rerun on a quieter host or add --runs
+
+Caveats:
+  - live gitlab.com public API (unauthenticated); network latency included; 5 timed runs
+  - project gitlab-org/gitlab, releases gitlab-org/cli

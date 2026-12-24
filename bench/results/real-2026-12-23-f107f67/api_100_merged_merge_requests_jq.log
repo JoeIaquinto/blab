@@ -1,0 +1,27 @@
+bbench · AMD Ryzen 7 9800X3D 8-Core Processor (Linux 6.6.87.2-microsoft-standard-WSL2, x86_64, 8 cores) · load before/peak/after 0.12/0.27/0.25
+Schedule: ABBA  Runs: 5 (warmup 1)  Shell: none  Parity: PASS (BLAKE3 stdout + exit)
+Tier: strict-1to1  Publication: exploratory
+  [BASELINE] blab: exit=0, stdout=5.2 KiB, blake3=cf1af16f07d7acf2
+  [PASS] glab: exit=0, stdout=5.2 KiB, blake3=cf1af16f07d7acf2
+
+Command       Median ± MAD              95% CI            Mean ± σ     IQR (p25–p75)      p95     CV        Min … Max  Welch p   Peak RSS     CPU (usr/sys)         Bin (strip)  Parity                                             Relative
+───────  ─────────────────  ──────────────────  ──────────────────  ────────────────  ───────  ─────  ───────────────  ───────  ─────────  ────────────────  ──────────────────  ────────  ─────────────────────────────────────────────────
+blab     417.67 ± 41.51 ms  [0.340 .. 1.329 s]  584.56 ± 418.45 ms  376.97–459.18 ms  1.155 s  71.6%  0.340 … 1.329 s        —   7.63 MiB    1.26 / 0.82 ms    6.01 MiB (dyn:1)  BASELINE                                   1.00x (baseline)
+glab     742.18 ± 37.09 ms  [0.705 .. 1.515 s]  925.21 ± 342.01 ms  730.91–932.64 ms  1.399 s  37.0%  0.705 … 1.515 s   = 0.20  59.38 MiB  42.28 / 55.98 ms  57.14 MiB (static)  PASS      0.59x [0.25..1.79] · inconclusive (too few pairs)
+
+  blab: faults 353 min / 0 maj · csw 8 vol / 0 invol · bin 6.01 MiB stripped (6.01 MiB file, .text 5.04 MiB, dynamic)
+  glab: faults 7284 min / 0 maj · csw 3575 vol / 1 invol · bin 57.14 MiB stripped (57.14 MiB file, .text 23.05 MiB, static)
+
+Summary
+  blab ran (417.67 ms median)
+    1.69x judged inconclusive (too few pairs) against glab (95% CI: 0.56x .. 4.02x, Welch p = 0.20)
+
+Notes
+  ! blab: detected 1 statistical outlier(s) (1 slow, 0 fast) across 5 runs
+  ! blab: NOISY: 1 run(s) beyond Q3 + 3×IQR (71.6% CV); results may not be reproducible
+  ! glab: detected 1 statistical outlier(s) (1 slow, 0 fast) across 5 runs
+  ! glab: NOISY: coefficient of variation is 37.0% (> 10%); rerun on a quieter host or add --runs
+
+Caveats:
+  - live gitlab.com public API (unauthenticated); network latency included; 5 timed runs
+  - project gitlab-org/gitlab, releases gitlab-org/cli

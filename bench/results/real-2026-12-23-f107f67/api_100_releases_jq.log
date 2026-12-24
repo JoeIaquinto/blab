@@ -1,0 +1,26 @@
+bbench · AMD Ryzen 7 9800X3D 8-Core Processor (Linux 6.6.87.2-microsoft-standard-WSL2, x86_64, 8 cores) · load before/peak/after 0.31/0.34/0.34
+Schedule: ABBA  Runs: 5 (warmup 1)  Shell: none  Parity: PASS (BLAKE3 stdout + exit)
+Tier: strict-1to1  Publication: exploratory
+  [BASELINE] blab: exit=0, stdout=842 B, blake3=30be8f741bb5b291
+  [PASS] glab: exit=0, stdout=842 B, blake3=30be8f741bb5b291
+
+Command       Median ± MAD                 95% CI           Mean ± σ     IQR (p25–p75)        p95     CV           Min … Max  Welch p   Peak RSS     CPU (usr/sys)         Bin (strip)  Parity                                             Relative
+───────  ─────────────────  ─────────────────────  ─────────────────  ────────────────  ─────────  ─────  ──────────────────  ───────  ─────────  ────────────────  ──────────────────  ────────  ─────────────────────────────────────────────────
+blab     436.94 ± 76.09 ms  [358.55 .. 574.61 ms]  451.29 ± 92.07 ms  373.31–513.03 ms  562.29 ms  20.4%  358.55 … 574.61 ms        —   9.13 MiB    2.50 / 0.00 ms    6.01 MiB (dyn:1)  BASELINE                                   1.00x (baseline)
+glab      721.02 ± 2.09 ms  [665.49 .. 753.95 ms]  716.30 ± 31.87 ms  718.94–722.10 ms  747.58 ms   4.4%  665.49 … 753.95 ms   < 0.01  64.63 MiB  46.24 / 61.66 ms  57.14 MiB (static)  PASS      0.66x [0.50..0.76] · inconclusive (too few pairs)
+
+  blab: faults 805 min / 0 maj · csw 24 vol / 0 invol · bin 6.01 MiB stripped (6.01 MiB file, .text 5.04 MiB, dynamic)
+  glab: faults 8668 min / 0 maj · csw 3646 vol / 1 invol · bin 57.14 MiB stripped (57.14 MiB file, .text 23.05 MiB, static)
+
+Summary
+  blab ran (436.94 ms median)
+    1.52x judged inconclusive (too few pairs) against glab (95% CI: 1.31x .. 2.01x, Welch p < 0.01)
+
+Notes
+  ! blab: NOISY: coefficient of variation is 20.4% (> 10%); rerun on a quieter host or add --runs
+  ! glab: detected 2 statistical outlier(s) (1 slow, 1 fast) across 5 runs
+  ! glab: NOISY: 1 run(s) beyond Q3 + 3×IQR (4.4% CV); results may not be reproducible
+
+Caveats:
+  - live gitlab.com public API (unauthenticated); network latency included; 5 timed runs
+  - project gitlab-org/gitlab, releases gitlab-org/cli

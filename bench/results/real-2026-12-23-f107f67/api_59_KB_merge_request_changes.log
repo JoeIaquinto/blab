@@ -1,0 +1,27 @@
+bbench · AMD Ryzen 7 9800X3D 8-Core Processor (Linux 6.6.87.2-microsoft-standard-WSL2, x86_64, 8 cores) · load before/peak/after 0.29/0.29/0.27
+Schedule: ABBA  Runs: 5 (warmup 1)  Shell: none  Parity: PASS (BLAKE3 stdout + exit)
+Tier: strict-1to1  Publication: exploratory
+  [BASELINE] blab: exit=0, stdout=58.2 KiB, blake3=62f39ec913977765
+  [PASS] glab: exit=0, stdout=58.2 KiB, blake3=62f39ec913977765
+
+Command       Median ± MAD                 95% CI            Mean ± σ     IQR (p25–p75)        p95     CV           Min … Max  Welch p   Peak RSS     CPU (usr/sys)         Bin (strip)  Parity                                             Relative
+───────  ─────────────────  ─────────────────────  ──────────────────  ────────────────  ─────────  ─────  ──────────────────  ───────  ─────────  ────────────────  ──────────────────  ────────  ─────────────────────────────────────────────────
+blab     310.95 ± 25.13 ms  [247.17 .. 344.57 ms]   308.48 ± 38.25 ms  303.66–336.08 ms  342.87 ms  12.4%  247.17 … 344.57 ms        —   6.88 MiB    1.70 / 0.00 ms    6.01 MiB (dyn:1)  BASELINE                                   1.00x (baseline)
+glab     666.93 ± 19.99 ms     [0.601 .. 1.728 s]  864.27 ± 483.98 ms  646.95–677.53 ms    1.518 s  56.0%     0.601 … 1.728 s   = 0.06  57.38 MiB  33.69 / 55.26 ms  57.14 MiB (static)  PASS      0.46x [0.20..0.50] · inconclusive (too few pairs)
+
+  blab: faults 280 min / 0 maj · csw 7 vol / 0 invol · bin 6.01 MiB stripped (6.01 MiB file, .text 5.04 MiB, dynamic)
+  glab: faults 6819 min / 0 maj · csw 3489 vol / 1 invol · bin 57.14 MiB stripped (57.14 MiB file, .text 23.05 MiB, static)
+
+Summary
+  blab ran (310.95 ms median)
+    2.18x judged inconclusive (too few pairs) against glab (95% CI: 1.98x .. 5.02x, Welch p = 0.06)
+
+Notes
+  ! blab: detected 1 statistical outlier(s) (0 slow, 1 fast) across 5 runs
+  ! blab: NOISY: coefficient of variation is 12.4% (> 10%); rerun on a quieter host or add --runs
+  ! glab: detected 1 statistical outlier(s) (1 slow, 0 fast) across 5 runs
+  ! glab: NOISY: 1 run(s) beyond Q3 + 3×IQR (56.0% CV); results may not be reproducible
+
+Caveats:
+  - live gitlab.com public API (unauthenticated); network latency included; 5 timed runs
+  - project gitlab-org/gitlab, releases gitlab-org/cli

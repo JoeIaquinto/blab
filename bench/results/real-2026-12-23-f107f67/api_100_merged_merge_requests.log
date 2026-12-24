@@ -1,0 +1,26 @@
+bbench · AMD Ryzen 7 9800X3D 8-Core Processor (Linux 6.6.87.2-microsoft-standard-WSL2, x86_64, 8 cores) · load before/peak/after 0.15/0.15/0.12
+Schedule: ABBA  Runs: 5 (warmup 1)  Shell: none  Parity: PASS (BLAKE3 stdout + exit)
+Tier: strict-1to1  Publication: exploratory
+  [BASELINE] blab: exit=0, stdout=251.6 KiB, blake3=a965ca20f0c4546b
+  [PASS] glab: exit=0, stdout=251.6 KiB, blake3=a965ca20f0c4546b
+
+Command       Median ± MAD                 95% CI            Mean ± σ     IQR (p25–p75)        p95     CV           Min … Max  Welch p   Peak RSS     CPU (usr/sys)         Bin (strip)  Parity                                             Relative
+───────  ─────────────────  ─────────────────────  ──────────────────  ────────────────  ─────────  ─────  ──────────────────  ───────  ─────────  ────────────────  ──────────────────  ────────  ─────────────────────────────────────────────────
+blab     360.63 ± 32.78 ms  [312.60 .. 428.82 ms]   365.61 ± 46.62 ms  332.58–393.41 ms  421.73 ms  12.8%  312.60 … 428.82 ms        —   7.25 MiB    1.98 / 0.00 ms    6.01 MiB (dyn:1)  BASELINE                                   1.00x (baseline)
+glab     839.44 ± 29.30 ms     [0.758 .. 1.436 s]  941.23 ± 279.41 ms  810.13–862.35 ms    1.321 s  29.7%     0.758 … 1.436 s   < 0.01  57.50 MiB  38.59 / 53.63 ms  57.14 MiB (static)  PASS      0.44x [0.22..0.53] · inconclusive (too few pairs)
+
+  blab: faults 342 min / 0 maj · csw 9 vol / 0 invol · bin 6.01 MiB stripped (6.01 MiB file, .text 5.04 MiB, dynamic)
+  glab: faults 6925 min / 0 maj · csw 3532 vol / 1 invol · bin 57.14 MiB stripped (57.14 MiB file, .text 23.05 MiB, static)
+
+Summary
+  blab ran (360.63 ms median)
+    2.28x judged inconclusive (too few pairs) against glab (95% CI: 1.89x .. 4.59x, Welch p < 0.01)
+
+Notes
+  ! blab: NOISY: coefficient of variation is 12.8% (> 10%); rerun on a quieter host or add --runs
+  ! glab: detected 1 statistical outlier(s) (1 slow, 0 fast) across 5 runs
+  ! glab: NOISY: 1 run(s) beyond Q3 + 3×IQR (29.7% CV); results may not be reproducible
+
+Caveats:
+  - live gitlab.com public API (unauthenticated); network latency included; 5 timed runs
+  - project gitlab-org/gitlab, releases gitlab-org/cli
