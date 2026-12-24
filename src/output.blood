@@ -1,0 +1,150 @@
+/// Buffered command output, JSON emission and jq filtering.
+namespace blab
+
+pub struct CmdResult {
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    err: str = ""
+    code: u8 = 0
+}
+
+fn CmdResult.write(mut r: CmdResult, s: str) { r.out.push_str(s) }
+fn CmdResult.write_bytes(mut r: CmdResult, d: [u8]) { r.out.push_bytes(d) }
+fn CmdResult.writeln(mut r: CmdResult, s: str) {
+    r.out.push_str(s)
+    r.out.push_byte('\n')
+}
+fn CmdResult.errln(mut r: CmdResult, s: str) {
+    r.err.push(s)
+    r.err.push("\n")
+}
+fn CmdResult.fail(mut r: CmdResult, message: str) {
+    r.err.push("Error: $message\n")
+    r.code = 1
+}
+fn CmdResult.fail_glab(mut r: CmdResult, message: str) {
+    r.err.push("glab: $message\n")
+    r.code = 1
+}
+
+fn json_compact(v: J, style: Style, mut b: std.bytes.Bytes) {
+    write_json(v, style, mut b)
+    b.push_byte('\n')
+}
+
+/// Formats the outputs of a jq filter as glab does: strings raw, everything else compact JSON,
+/// each on its own line.
+fn format_jq_outputs(outs: [J], mut b: std.bytes.Bytes) {
+    for v in outs {
+        match v {
+            .Str(s) => {
+                b.push_str(s)
+                b.push_byte('\n')
+            },
+            _ => {
+                write_json(v, .Plain, mut b)
+                b.push_byte('\n')
+            },
+        }
+    }
+}
+
+fn jq_trouble_text(why: str) -> str {
+    "$why"
+}
+
+/// Applies a jq expression to raw JSON bytes and appends the formatted results to `b`.
+/// Returns an error message when parsing or running the filter fails.
+fn jq_apply_raw(filter: str, raw: [u8], mut out: std.bytes.Bytes) -> Option<str> {
+    let parsed: Option<E> = try { .Some(parse_jq(filter)?) } catch { NotCovered { .. } => .None }
+    let .Some(program) = parsed else { return .Some("invalid --jq expression") }
+    let ran = try { run_filter(program, raw, false)? } catch {
+        BadJson { .. } => return .Some("--jq input is not valid JSON"),
+        Stop.NotCovered => return .Some("--jq expression is not supported"),
+        Stop.Error { why } => return .Some("--jq error: $why"),
+        Stop.Raised { val } => return .Some("--jq error: error: ${jq_text(val)}"),
+    }
+    format_jq_outputs(ran.outs, mut out)
+    match ran.trouble {
+        .Some(why) => .Some("--jq error: $why"),
+        .None => .None,
+    }
+}
+
+/// Applies a jq expression to an already parsed value.
+fn jq_apply_value(filter: str, v: J, mut out: std.bytes.Bytes) -> Option<str> {
+    let parsed: Option<E> = try { .Some(parse_jq(filter)?) } catch { NotCovered { .. } => .None }
+    let .Some(program) = parsed else { return .Some("invalid --jq expression") }
+    let ran = try { run_jq(program, v, false)? } catch {
+        Stop.NotCovered => return .Some("--jq expression is not supported"),
+        Stop.Error { why } => return .Some("--jq error: $why"),
+        Stop.Raised { val } => return .Some("--jq error: error: ${jq_text(val)}"),
+    }
+    format_jq_outputs(ran.outs, mut out)
+    match ran.trouble {
+        .Some(why) => .Some("--jq error: $why"),
+        .None => .None,
+    }
+}
+
+/// Emits a command's JSON value. With a jq filter, filters; else encodes with Go's escaping and a
+/// trailing newline. Returns an error message on filter trouble.
+fn emit_json_value(v: J, filter: str, mut out: std.bytes.Bytes) -> Option<str> {
+    if filter != "" { return jq_apply_value(filter, v, mut out) }
+    write_json(v, .Html, mut out)
+    out.push_byte('\n')
+    .None
+}
+
+/// Emits raw JSON bytes. With a jq filter, filters; else copies raw bytes and appends a newline.
+fn emit_json_raw(raw: [u8], filter: str, mut out: std.bytes.Bytes) -> Option<str> {
+    if filter != "" { return jq_apply_raw(filter, raw, mut out) }
+    out.push_bytes(raw)
+    out.push_byte('\n')
+    .None
+}
+
+/// Extracts J fields safely.
+fn j_get(v: J, key: str) -> J {
+    match v.get(key) {
+        .Some(x) => x.to_owned(),
+        .None => .Null,
+    }
+}
+
+fn j_str(v: J, key: str) -> str {
+    match j_get(v, key) {
+        .Str(s) => s,
+        _ => "",
+    }
+}
+
+fn j_bool(v: J, key: str) -> bool {
+    match j_get(v, key) {
+        .Bool(b) => b,
+        _ => false,
+    }
+}
+
+fn j_int(v: J, key: str) -> i64 {
+    match j_get(v, key) {
+        .Int(n) => n,
+        .Num(x) => x.to_i64(),
+        _ => 0,
+    }
+}
+
+fn j_u64(v: J, key: str) -> u64 {
+    let n = j_int(v, key)
+    if n < 0 { 0 } else { n.to_u64() }
+}
+
+fn j_arr(v: J, key: str) -> Vec<J> {
+    match j_get(v, key) {
+        .Arr(xs) => xs,
+        _ => [],
+    }
+}
+
+fn j_has(v: J, key: str) -> bool {
+    v.get(key) is .Some(_)
+}

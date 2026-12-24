@@ -1,0 +1,468 @@
+/// glab's settings, environment, host resolution and the checkout's GitLab project.
+namespace blab
+
+pub struct Setting { path: str, value: str }
+
+pub struct Config {
+    entries: Vec<Setting> = []
+    dir: str = ""
+    default_host: str = "gitlab.com"
+    host_scheme: str = ""
+    host_subfolder: str = ""
+    hosts: Vec<str> = []
+    env_token: str = ""
+    env_token_source: str = ""
+}
+
+pub struct RepoRef {
+    host: str
+    full: str
+    group: str
+    ns: str
+    name: str
+}
+
+/// The client-side settings for one GitLab host.
+pub struct Target {
+    host: str
+    scheme: str
+    api_host: str
+    subfolder: str
+    token: str
+    bearer: bool
+    repo: Option<RepoRef> = .None
+}
+
+fn strip_comment(line: str) -> str {
+    let d: [u8] = line
+    let quote: u8 = 0
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if quote != 0 {
+            if c == quote { quote = 0 }
+            else if quote == '"' && c == '\\' && i + 1 < d.len() { i += 1 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '#' && (i == 0 || d[i - 1] == ' ' || d[i - 1] == '\t') {
+            return line[0..i].clone()
+        }
+        i += 1
+    }
+    line.clone()
+}
+
+fn unquote_scalar(raw: str) -> str {
+    let s = raw.trim().clone()
+    if s.len() >= 2 {
+        let q = s.byte(0)
+        if (q == '"' || q == '\'') && s.byte(s.len() - 1) == q {
+            let inner = s[1..s.len() - 1].clone()
+            if q == '\'' { return inner }
+            let out = std.bytes.Bytes.new()
+            let d: [u8] = inner
+            let i: u64 = 0
+            while i < d.len() {
+                let c = d[i]
+                if c == '\\' && i + 1 < d.len() {
+                    let e = d[i + 1]
+                    if e == 'n' { out.push_byte(10) }
+                    else if e == 't' { out.push_byte(9) }
+                    else if e == 'r' { out.push_byte(13) }
+                    else { out.push_byte(e) }
+                    i += 2
+                } else {
+                    out.push_byte(c)
+                    i += 1
+                }
+            }
+            return out.to_str() ?? inner
+        }
+    }
+    if s == "~" || s == "null" || s == "Null" || s == "NULL" { return "" }
+    s
+}
+
+/// Parses the nested `key: value` mapping form glab writes. List items are skipped; flow
+/// collections stay as raw strings.
+fn parse_yaml(text: str) -> Vec<Setting> {
+    let out: Vec<Setting> = []
+    let indents: Vec<u64> = []
+    let keys: Vec<str> = []
+    for raw_line in text.lines() {
+        let no_cr = if raw_line.ends_with("\r") { raw_line[0..raw_line.len() - 1].clone() } else { raw_line.clone() }
+        let stripped = strip_comment(no_cr)
+        let line = stripped
+        let trimmed = line.trim()
+        if trimmed.len() == 0 || trimmed == "---" || trimmed == "..." { continue }
+        if trimmed.starts_with("- ") || trimmed == "-" { continue }
+        let d: [u8] = line
+        let indent: u64 = 0
+        while indent < d.len() && d[indent] == ' ' { indent += 1 }
+        // A mapping's colon is followed by space or the end of the line.
+        let colon_at: u64 = line.len()
+        let i = indent
+        let q: u8 = 0
+        while i < d.len() {
+            let c = d[i]
+            if q != 0 {
+                if c == q { q = 0 }
+                else if q == '"' && c == '\\' { i += 1 }
+            } else if c == '"' || c == '\'' { q = c }
+            else if c == ':' && (i + 1 == d.len() || d[i + 1] == ' ' || d[i + 1] == '\t') {
+                colon_at = i
+                break
+            }
+            i += 1
+        }
+        if colon_at == line.len() || colon_at == indent { continue }
+        let key = unquote_scalar(line[indent..colon_at].clone())
+        let after_raw = line[colon_at + 1..line.len()]
+        let after = after_raw.trim().clone()
+        while indents.len() > 0 && indents[indents.len() - 1] >= indent {
+            let _ = indents.pop() ?? 0
+            let _ = keys.pop() ?? ""
+        }
+        let path = if keys.len() == 0 { key.clone() } else { "${std.text.join(keys.clone(), "\n")}\n$key" }
+        if after.len() == 0 || after == "|" || after == ">" || after == "|-" || after == ">-" {
+            out.push(Setting { path, value: "" })
+            indents.push(indent)
+            keys.push(key)
+        } else {
+            out.push(Setting { path, value: unquote_scalar(after) })
+        }
+    }
+    out
+}
+
+fn yaml_get(entries: [Setting], path: str) -> str {
+    for e in entries { if e.path == path { return e.value.clone() } }
+    ""
+}
+
+fn config_dir_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let explicit = env_text("GLAB_CONFIG_DIR")
+    if explicit != "" { return explicit }
+    let legacy = "$(home_dir())/.config/glab-cli"
+    if file_exists("$legacy/config.yml") { return legacy }
+    "$(xdg_config_home())/glab-cli"
+}
+
+/// Splits a host spelling such as `https://gitlab.example.com/sub` into scheme, host and subfolder.
+fn host_parts(spec: str) -> (str, str, str) {
+    let scheme = ""
+    let rest = spec.clone()
+    let cut = spec.find("://") ?? spec.len()
+    if cut < spec.len() {
+        scheme = ascii_lower(spec[0..cut].clone())
+        rest = spec[cut + 3..spec.len()].clone()
+    }
+    let slash = rest.find("/") ?? rest.len()
+    let host = ascii_lower(rest[0..slash].clone())
+    let sub = ""
+    if slash < rest.len() { sub = rest[slash + 1..rest.len()].trim().clone() }
+    while sub.ends_with("/") { sub = sub[0..sub.len() - 1].clone() }
+    (scheme, host, sub)
+}
+
+fn normal_host(h: str) -> str {
+    let lower = ascii_lower(h)
+    if lower.starts_with("www.gitlab.com") { return lower[4..lower.len()].clone() }
+    lower
+}
+
+pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
+    let cfg = Config {}
+    cfg.dir = config_dir_path()
+    let path = "${cfg.dir}/config.yml"
+    let text = read_file_text(path) ?? ""
+    cfg.entries = parse_yaml(text)
+    let host_env = env_first(["GITLAB_HOST", "GITLAB_URI", "GL_HOST"])
+    if host_env != "" {
+        let (scheme, host, sub) = host_parts(host_env)
+        cfg.default_host = host.clone()
+        cfg.host_scheme = scheme
+        cfg.host_subfolder = sub
+        cfg.hosts.push(host)
+    } else {
+        let h = yaml_get(cfg.entries, "host")
+        if h != "" {
+            let (scheme, host, sub) = host_parts(h)
+            cfg.default_host = host.clone()
+            cfg.host_scheme = scheme
+            cfg.host_subfolder = sub
+            cfg.hosts.push(host)
+        }
+    }
+    // Every host present under `hosts:` is known.
+    for e in cfg.entries {
+        if e.path.starts_with("hosts\n") {
+            let rest = e.path[6..e.path.len()]
+            let cut = rest.find("\n") ?? rest.len()
+            let h = rest[0..cut].clone()
+            if h.len() > 0 && !cfg.hosts.contains(h.clone()) { cfg.hosts.push(h) }
+        }
+    }
+    cfg.env_token_source = ""
+    for n in ["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN"] {
+        let v = env_text(n)
+        if v != "" {
+            cfg.env_token = v
+            cfg.env_token_source = n.clone()
+            break
+        }
+    }
+    cfg
+}
+
+fn Config.is_trusted_host(cfg: Config, host: str) -> bool needs { std.sys.Env } {
+    let h = normal_host(host)
+    if h == normal_host(cfg.default_host) { return true }
+    for x in cfg.hosts { if normal_host(x) == h { return true } }
+    let repo_env = env_text("GITLAB_REPO")
+    if repo_env != "" {
+        if repo_env.contains("://") || repo_env.starts_with("git@") {
+            match parse_git_url(repo_env) {
+                .Some(r) => if normal_host(r.host) == h { return true },
+                .None => (),
+            }
+        }
+    }
+    false
+}
+
+fn Config.host_value(cfg: Config, host: str, key: str) -> str {
+    yaml_get(cfg.entries, "hosts\n$host\n$key")
+}
+
+fn Config.global_value(cfg: Config, key: str) -> str {
+    yaml_get(cfg.entries, key)
+}
+
+fn host_key_for(cfg: Config, host: str) -> str {
+    let h = normal_host(host)
+    for x in cfg.hosts { if normal_host(x) == h { return x.clone() } }
+    h
+}
+
+/// Resolves the settings a command uses for one GitLab host.
+fn Config.target(cfg: Config, host_in: str, repo: Option<RepoRef>) -> Target needs { std.sys.Env, std.sys.Fs } {
+    let host = normal_host(host_in)
+    let hkey = host_key_for(cfg, host)
+    let scheme = "https"
+    let api_host = host.clone()
+    let subfolder = host.clone()
+    subfolder = ""
+    if host == normal_host(cfg.default_host) {
+        if cfg.host_scheme != "" { scheme = cfg.host_scheme.clone() }
+        if cfg.host_subfolder != "" { subfolder = cfg.host_subfolder.clone() }
+    }
+    let ps = cfg.host_value(hkey, "api_protocol")
+    if ps != "" { scheme = ascii_lower(ps) }
+    let ah = cfg.host_value(hkey, "api_host")
+    if ah != "" {
+        let (s2, h2, _) = host_parts(ah)
+        if s2 != "" { scheme = s2 }
+        api_host = h2
+    }
+    let sf = cfg.host_value(hkey, "subfolder")
+    if sf != "" { subfolder = sf.trim().clone() }
+    let token = if cfg.is_trusted_host(host) { cfg.env_token.clone() } else { "" }
+    let token_source = if token.len() > 0 { cfg.env_token_source.clone() } else { "".clone() }
+    let file_token = cfg.host_value(hkey, "token")
+    let job_token = cfg.host_value(hkey, "job_token")
+    let final_token = token.clone()
+    let bearer = false
+    let is_oauth = ascii_lower(cfg.host_value(hkey, "is_oauth2")) == "true"
+    if final_token != "" {
+        bearer = is_oauth || token_source == "OAUTH_TOKEN"
+    } else {
+        final_token = file_token.clone()
+        bearer = is_oauth
+    }
+    if final_token == "" && job_token != "" {
+        final_token = job_token
+        // Job tokens use their own header; the transport treats this as a plain token and
+        // the API helper sends JOB-TOKEN when requested.
+        bearer = false
+    }
+    Target { host: host.clone(), scheme, api_host, subfolder, token: final_token, bearer, repo: repo.clone() }
+}
+
+fn Target.api_base(t: Target, graphql: bool) -> str {
+    let sfx = if t.subfolder != "" { "/${t.subfolder.trim()}" } else { "" }
+    if graphql { "${t.scheme}://${t.api_host}${sfx}/api/graphql" }
+    else { "${t.scheme}://${t.api_host}${sfx}/api/v4" }
+}
+
+fn url_decode_path(s: str) -> str {
+    pct_decode(s)
+}
+
+/// Parses an SSH, scp-like or HTTP(S) Git remote URL into a RepoRef.
+fn parse_git_url(url: str) -> Option<RepoRef> {
+    let raw = url.trim().clone()
+    if raw.len() == 0 { return .None }
+    let host = ""
+    let path = ""
+    let cut = raw.find("://") ?? raw.len()
+    if cut < raw.len() {
+        let scheme = ascii_lower(raw[0..cut].clone())
+        let rest = raw[cut + 3..raw.len()].clone()
+        let slash = rest.find("/") ?? return .None
+        let authority = rest[0..slash].clone()
+        let at = authority.find("@") ?? 0
+        let auth_host = if at < authority.len() { authority[at + 1..authority.len()].clone() } else { authority.clone() }
+        host = ascii_lower(auth_host)
+        if scheme == "ssh" || scheme == "git+ssh" {
+            let c = host.find(":") ?? host.len()
+            if c < host.len() && host[c + 1..host.len()] == "22" { host = host[0..c].clone() }
+        }
+        path = rest[slash + 1..rest.len()].clone()
+    } else {
+        // scp-like: [user@]host:group/project
+        let colon = raw.find(":") ?? raw.len()
+        if colon >= raw.len() { return .None }
+        let left = raw[0..colon].clone()
+        let at = left.find("@") ?? 0
+        host = ascii_lower(if at < left.len() { left[at + 1..left.len()].clone() } else { left.clone() })
+        path = raw[colon + 1..raw.len()].clone()
+    }
+    if host.len() == 0 { return .None }
+    // Normalize the path: strip leading/trailing slashes and .git suffix.
+    while path.starts_with("/") { path = path[1..path.len()].clone() }
+    while path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    if path.ends_with(".git") { path = path[0..path.len() - 4].clone() }
+    if path.len() == 0 { return .None }
+    .Some(repo_ref(host, url_decode_path(path)))
+}
+
+fn repo_ref(host: str, full_in: str) -> RepoRef {
+    let full = full_in.trim().clone()
+    let last = full.rfind("/") ?? full.len()
+    let name = if last < full.len() { full[last + 1..full.len()].clone() } else { full.clone() }
+    let owner = if last < full.len() { full[0..last].clone() } else { "".clone() }
+    let first = owner.find("/") ?? owner.len()
+    let group = if first < owner.len() { owner[0..first].clone() } else { owner.clone() }
+    let ns = if first < owner.len() { owner[first + 1..owner.len()].clone() } else { owner.clone() }
+    RepoRef { host: normal_host(host), full, group, ns, name }
+}
+
+fn git_config_remotes(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let section = ""
+    let current = ""
+    for line in text.lines() {
+        let l = line.trim().clone()
+        if l.len() == 0 || l.starts_with("#") || l.starts_with(";") { continue }
+        if l.starts_with("[") {
+            let close = l.find("]") ?? l.len()
+            let inner = l[1..close].clone()
+            if inner.starts_with("remote ") {
+                let q1 = inner.find("\"") ?? inner.len()
+                let rest = if q1 < inner.len() { inner[q1 + 1..inner.len()].clone() } else { "".clone() }
+                let q2 = rest.find("\"") ?? rest.len()
+                current = rest[0..q2].clone()
+                section = "remote"
+            } else {
+                section = ascii_lower(inner.clone())
+                current = ""
+            }
+            continue
+        }
+        if section == "remote" && current != "" {
+            let eq = l.find("=") ?? l.len()
+            if eq < l.len() {
+                let k = ascii_lower(l[0..eq].trim().clone())
+                let v = l[eq + 1..l.len()].trim().clone()
+                if k == "url" { out.push((current.clone(), v)) }
+            }
+        }
+    }
+    out
+}
+
+fn git_dir_for(start: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = start.clone()
+    let done = false
+    while !done {
+        let dot = "$dir/.git"
+        if file_exists(dot) {
+            let cfg = "$dot/config"
+            if file_exists(cfg) { return .Some(cfg) }
+            let txt = read_file_text(dot) ?? ""
+            if txt.starts_with("gitdir:") {
+                let gd = txt[7..txt.len()].trim().clone()
+                let resolved = if gd.starts_with("/") { gd } else { "$dir/$gd" }
+                let c = "$resolved/config"
+                if file_exists(c) { return .Some(c) }
+            }
+        }
+        let parent = std.path.parent(dir.clone()) ?? return .None
+        if parent == dir || parent.len() == 0 { return .None }
+        dir = parent
+    }
+    .None
+}
+
+/// Reads `.git/HEAD` and returns the checked-out branch name, or "" without a checkout.
+fn current_branch() -> str needs { std.sys.Env, std.sys.Fs } {
+    let cwd = env_text("PWD")
+    let start = if cwd != "" { cwd } else { "." }
+    let cfg = git_dir_for(start) ?? return ""
+    let head = std.path.parent(cfg) ?? return ""
+    let txt = read_file_text("$head/HEAD") ?? return ""
+    let t = txt.trim().clone()
+    if t.starts_with("ref: refs/heads/") { return t[16..t.len()].clone() }
+    if t.len() >= 40 { return t[0..12].clone() }
+    ""
+}
+
+fn current_repo(cfg: Config) -> Option<RepoRef> needs { std.sys.Env, std.sys.Fs } {
+    let cwd = env_text("PWD")
+    let start = if cwd != "" { cwd } else { "." }
+    let cfg_path = git_dir_for(start) ?? return .None
+    let text = read_file_text(cfg_path) ?? return .None
+    let remotes = git_config_remotes(text)
+    if remotes.len() == 0 { return .None }
+    let want = cfg.global_value("remote_alias")
+    let url = ""
+    if want != "" {
+        for r in remotes { if r.0 == want { url = r.1.clone() } }
+    }
+    if url == "" {
+        for r in remotes { if r.0 == "origin" { url = r.1.clone() } }
+    }
+    if url == "" { url = remotes[0].1.clone() }
+    parse_git_url(url)
+}
+
+/// Reads `--repo` / `GITLAB_REPO` or the checkout's remote.
+fn resolve_repo(cfg: Config, repo_flag: str) -> Option<RepoRef> needs { std.sys.Env, std.sys.Fs } {
+    let raw = if repo_flag != "" { repo_flag.clone() } else { env_text("GITLAB_REPO") }
+    if raw != "" {
+        let s = raw.trim().clone()
+        if s.contains("://") || s.starts_with("git@") {
+            return parse_git_url(s)
+        }
+        // HOST/OWNER/REPO when the first segment names a known host, else OWNER/REPO on the default host.
+        let first_slash = s.find("/") ?? s.len()
+        if first_slash < s.len() {
+            let first = s[0..first_slash].clone()
+            let known = normal_host(first) == normal_host(cfg.default_host) || cfg.hosts.contains(first.clone()) || first.contains(".") || first.contains(":")
+            if known {
+                return .Some(repo_ref(first, s[first_slash + 1..s.len()].clone()))
+            }
+        }
+        return .Some(repo_ref(cfg.default_host.clone(), s))
+    }
+    current_repo(cfg)
+}
+
+/// Host of a checkout remote, used when it differs from the configured default.
+fn repo_target_host(cfg: Config, repo_flag: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    match resolve_repo(cfg, repo_flag) {
+        .Some(r) => r.host.clone(),
+        .None => cfg.default_host.clone(),
+    }
+}

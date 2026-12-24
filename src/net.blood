@@ -1,0 +1,205 @@
+﻿/// HTTP transport for blab, built on Blood's native http.Client and TLS.
+namespace blab
+
+@derive(Show) pub struct NetErr { message: str }
+
+pub struct Reply {
+    status: u16
+    headers: http.ClientHeaders
+    body: Vec<u8>
+    url: str = ""
+}
+
+pub enum Body {
+    None
+    Json { data: str }
+    Text { data: str }
+    Bytes { data: Vec<u8> }
+}
+
+fn http_method(s: str) -> http.Method {
+    let m = ascii_upper(s)
+    if m == "POST" { return .Post }
+    if m == "PUT" { return .Put }
+    if m == "PATCH" { return .Patch }
+    if m == "DELETE" { return .Delete }
+    if m == "HEAD" { return .Head }
+    if m == "OPTIONS" { return .Options }
+    .Get
+}
+
+fn Reply.header(r: Reply, name: str) -> Option<str> {
+    r.headers.get(name)
+}
+
+fn Reply.text(r: Reply) -> str {
+    std.text.from_utf8_lossy(r.body.view_of())
+}
+
+fn err_text(e: http.ClientError) -> str {
+    std.text.show(e)
+}
+
+fn with_header_or_err(move req: http.ClientRequest, name: str, value: str) -> http.ClientRequest fails { NetErr } {
+    try { req.with_header(name, value)? } catch { _ => fail NetErr { message: "invalid header: $name" } }
+}
+
+/// Sends one request with blab's authentication and user agent. No redirects are followed by
+/// this layer for POST/PUT/PATCH/DELETE; GETs follow up to 10 hops through Blood's middleware.
+pub fn send(t: Target, method: str, url: str, move body: Body, extra: Vec<(str, str)>) -> Reply needs { http.Client } fails { NetErr } {
+    let m = http_method(method)
+    let req0 = http.ClientRequest.new(m, url)
+    let req = req0
+    req = with_header_or_err(move req, "User-Agent", "glab/1.141.0 (linux, amd64)")?
+    req = with_header_or_err(move req, "Accept", "application/json")?
+    if t.token.len() > 0 {
+        if t.bearer {
+            req = with_header_or_err(move req, "Authorization", "Bearer ${t.token}")?
+        } else {
+            req = with_header_or_err(move req, "PRIVATE-TOKEN", t.token.clone())?
+        }
+    }
+    for h in extra {
+        req = with_header_or_err(move req, h.0.clone(), h.1.clone())?
+    }
+    // Match Go's api.NewHTTPRequest: a JSON body gets an explicit Content-Type unless the caller set one.
+    match move body {
+        Body.None => (),
+        Body.Json { data } => {
+            if req.headers.get("Content-Type") is .None {
+                req = with_header_or_err(move req, "Content-Type", "application/json; charset=utf-8")?
+            }
+            req = req.with_json_body(data)
+        },
+        Body.Text { data } => {
+            req = req.with_text_body(data)
+        },
+        Body.Bytes { data } => {
+            req = req.with_bytes_body(move data)
+        },
+    }
+    req = req.with_max_response_bytes(134_217_728)
+    let resp: http.ClientResponse = if m is http.Method.Get || m is http.Method.Head {
+        try {
+            http.execute_with_redirects(req, http.RedirectConfig {})?
+        } catch { err => fail NetErr { message: err_text(err) } }
+    } else {
+        try {
+            http.Client.execute(req)?
+        } catch { err => fail NetErr { message: err_text(err) } }
+    }
+    Reply { status: resp.status, headers: resp.headers, body: resp.body, url: resp.url }
+}
+
+/// A GET or HEAD may follow redirects; this variant also does for other methods when asked.
+pub fn send_follow(t: Target, method: str, url: str, move body: Body, extra: Vec<(str, str)>) -> Reply needs { http.Client } fails { NetErr } {
+    let m = http_method(method)
+    let req0 = http.ClientRequest.new(m, url)
+    let req = req0
+    req = with_header_or_err(move req, "User-Agent", "glab/1.141.0 (linux, amd64)")?
+    req = with_header_or_err(move req, "Accept", "application/json")?
+    if t.token.len() > 0 {
+        if t.bearer {
+            req = with_header_or_err(move req, "Authorization", "Bearer ${t.token}")?
+        } else {
+            req = with_header_or_err(move req, "PRIVATE-TOKEN", t.token.clone())?
+        }
+    }
+    for h in extra {
+        req = with_header_or_err(move req, h.0.clone(), h.1.clone())?
+    }
+    match move body {
+        Body.None => (),
+        Body.Json { data } => {
+            if req.headers.get("Content-Type") is .None {
+                req = with_header_or_err(move req, "Content-Type", "application/json; charset=utf-8")?
+            }
+            req = req.with_json_body(data)
+        },
+        Body.Text { data } => { req = req.with_text_body(data) },
+        Body.Bytes { data } => { req = req.with_bytes_body(move data) },
+    }
+    req = req.with_max_response_bytes(134_217_728)
+    let resp = try {
+        http.execute_with_redirects(req, http.RedirectConfig {})?
+    } catch { err => fail NetErr { message: err_text(err) } }
+    Reply { status: resp.status, headers: resp.headers, body: resp.body, url: resp.url }
+}
+
+/// Parses a `Link` header and returns the URL whose rel is `next`.
+fn link_next(link: str) -> Option<str> {
+    for part in link.split(",") {
+        let p = part.trim().clone()
+        let lt = p.find("<") ?? p.len()
+        let gt = p.find(">") ?? p.len()
+        if lt < p.len() && gt < p.len() && lt < gt {
+            let rest = p[gt + 1..p.len()].clone()
+            let rel = rest.find("rel=") ?? rest.len()
+            if rel < rest.len() {
+                let after = rest[rel + 4..rest.len()].trim().clone()
+                let quote = if after.starts_with("\"") { "\"" } else if after.starts_with("'") { "'" } else { "" }
+                let clean = if quote != "" {
+                    let inner = after[1..after.len()].clone()
+                    let e = inner.find(quote) ?? inner.len()
+                    inner[0..e].clone()
+                } else {
+                    let sp = after.find(" ") ?? after.len()
+                    after[0..sp].clone()
+                }
+                if clean == "next" { return .Some(p[lt + 1..gt].clone()) }
+            }
+        }
+    }
+    .None
+}
+
+fn header_first(headers: http.ClientHeaders, name: str) -> str {
+    headers.get(name) ?? ""
+}
+
+/// Joins a base URL and an API path with exactly one slash.
+fn url_join(base: str, path: str) -> str {
+    let b = base.clone()
+    while b.ends_with("/") { b = b[0..b.len() - 1].clone() }
+    let p = path.clone()
+    while p.starts_with("/") { p = p[1..p.len()].clone() }
+    "$b/$p"
+}
+
+/// Extracts the message glab prints from a JSON error reply, or "" if none.
+fn error_message(reply: Reply) -> str {
+    let raw = reply.body.view_of()
+    let trimmed = std.text.from_utf8_lossy(raw).trim().clone()
+    if trimmed.len() == 0 { return "" }
+    let j = try { parse_json(raw, false)? } catch { BadJson { .. } => return trimmed }
+    match j {
+        .Obj(_) => {
+            let m: J = match j.get("message") { .Some(v) => v.to_owned(), .None => .Null }
+            match m {
+                .Str(s) => if s.len() > 0 { return s.clone() },
+                _ => (),
+            }
+            let e: J = match j.get("error") { .Some(v) => v.to_owned(), .None => .Null }
+            match e {
+                .Str(s) => if s.len() > 0 { return s.clone() },
+                .Obj(_) => {
+                    let em: J = match e.get("message") { .Some(v) => v.to_owned(), .None => .Null }
+                    if em is .Str(t) { return t.clone() }
+                },
+                _ => (),
+            }
+            ""
+        },
+        _ => trimmed,
+    }
+}
+
+/// glab's error line after a failed HTTP response.
+fn reply_error(reply: Reply) -> str {
+    let msg = error_message(reply)
+    if msg != "" { return "$msg (HTTP ${reply.status})" }
+    if reply.status == 401 { return "401 Unauthorized" }
+    if reply.status == 403 { return "403 Forbidden" }
+    if reply.status == 404 { return "404 Not Found" }
+    "HTTP ${reply.status}"
+}

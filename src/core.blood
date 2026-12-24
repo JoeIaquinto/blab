@@ -1,0 +1,91 @@
+/// Shared helpers for command modules: target resolution and small API conveniences.
+namespace blab
+
+pub fn target_for(cfg: Config, repo_flag: str, hostname: str) -> Target needs { std.sys.Env, std.sys.Fs } {
+    let repo = resolve_repo(cfg, repo_flag)
+    let host = if hostname != "" {
+        hostname.clone()
+    } else {
+        if repo is .Some(r) { r.host.clone() } else { cfg.default_host.clone() }
+    }
+    cfg.target(host, repo)
+}
+
+pub fn project_path(repo: RepoRef) -> str {
+    "projects/${pct_encode(repo.full)}"
+}
+
+pub fn group_path(group: str) -> str {
+    "groups/${pct_encode(group)}"
+}
+
+pub fn api_url(t: Target, path: str) -> str {
+    if path.contains("://") { path.clone() } else { url_join(t.api_base(false), path) }
+}
+
+pub fn api_call(t: Target, method: str, path: str, move body: Body, extra: Vec<(str, str)>) -> Reply needs { http.Client } fails { NetErr } {
+    let url = if path.contains("://") { path.clone() } else { api_url(t, path) }
+    send(t, method, url, move body, extra)?
+}
+
+pub fn api_get(t: Target, path: str) -> Reply needs { http.Client } fails { NetErr } {
+    api_call(t, "GET", path, Body.None, [])?
+}
+
+pub fn api_post_json(t: Target, path: str, json: str) -> Reply needs { http.Client } fails { NetErr } {
+    api_call(t, "POST", path, Body.Json { data: json.clone() }, [])?
+}
+
+pub fn api_put_json(t: Target, path: str, json: str) -> Reply needs { http.Client } fails { NetErr } {
+    api_call(t, "PUT", path, Body.Json { data: json.clone() }, [])?
+}
+
+pub fn api_delete(t: Target, path: str) -> Reply needs { http.Client } fails { NetErr } {
+    api_call(t, "DELETE", path, Body.None, [])?
+}
+
+pub fn reply_json(reply: Reply) -> Option<J> {
+    try { .Some(parse_json(reply.body.view_of(), false)?) } catch { BadJson { .. } => .None }
+}
+
+pub fn status_ok(reply: Reply) -> bool {
+    reply.status >= 200 && reply.status < 300
+}
+
+/// Formats an API failure as an error message, or None when the response is 2xx.
+pub fn api_error(reply: Reply, what: str) -> Option<str> {
+    if status_ok(reply) { return .None }
+    let msg = error_message(reply)
+    let base = if msg != "" { msg } else { "HTTP ${reply.status}" }
+    .Some(if what != "" { "$what: $base (HTTP ${reply.status})" } else { "$base (HTTP ${reply.status})" })
+}
+
+/// Builds a compact JSON object with Go-style escaping from key/value pairs (keys sorted first).
+fn pairs_json(pairs: Vec<(str, J)>) -> str {
+    let b = std.bytes.Bytes.new()
+    let ps: Vec<Pair> = [Pair { key: k.clone(), val: v.clone() } for (k, v) in pairs]
+    write_json(J.Obj(ps), .Html, mut b)
+    b.to_str() ?? "{}"
+}
+
+/// Joins query parameters with Go's url.Values.Encode ordering (keys sorted, values in order).
+fn query_from_pairs(pairs: Vec<(str, str)>) -> str {
+    if pairs.len() == 0 { return "" }
+    let keys: Vec<str> = []
+    for (k, _) in pairs {
+        if !keys.contains(k.clone()) { keys.push(k.clone()) }
+    }
+    keys.sort_by({ (a: str, b: str) -> std.Ordering => std.bytes.cmp(a, b) })
+    let out: str = ""
+    for k in keys {
+        for (pk, pv) in pairs {
+            if pk == k {
+                if out.len() > 0 { out.push("&") }
+                out.push(query_escape(pk.clone()))
+                out.push("=")
+                out.push(query_escape(pv.clone()))
+            }
+        }
+    }
+    out
+}

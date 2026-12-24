@@ -1,0 +1,226 @@
+/// Small helpers shared across the CLI: environment, paths, URL encoding and text.
+namespace blab
+
+fn env_text(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+fn env_first(names: [str]) -> str needs { std.sys.Env } {
+    for n in names {
+        let v = env_text(n)
+        if v != "" { return v }
+    }
+    ""
+}
+
+fn home_dir() -> str needs { std.sys.Env } {
+    let h = env_text("HOME")
+    if h != "" { return h }
+    let p = env_text("USERPROFILE")
+    if p != "" { return p }
+    "/"
+}
+
+fn xdg_config_home() -> str needs { std.sys.Env } {
+    let x = env_text("XDG_CONFIG_HOME")
+    if x != "" { return x }
+    "$(home_dir())/.config"
+}
+
+fn xdg_cache_home() -> str needs { std.sys.Env } {
+    let x = env_text("XDG_CACHE_HOME")
+    if x != "" { return x }
+    "$(home_dir())/.cache"
+}
+
+fn utf8_ok(d: [u8]) -> bool {
+    try {
+        let _ = std.text.from_utf8_slice(d)?
+        true
+    } catch { std.Malformed { .. } => false }
+}
+
+fn hex_of(c: u8) -> u8 {
+    if c < 10 { '0' + c } else { 'a' + (c - 10) }
+}
+
+fn is_unreserved(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+}
+
+/// Percent-encodes every byte outside RFC 3986 unreserved.
+fn pct_encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let d: [u8] = s
+    for c in d {
+        if is_unreserved(c) { out.push_byte(c) } else {
+            out.push_byte('%')
+            out.push_byte(hex_of(c >> 4))
+            out.push_byte(hex_of(c & 15))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Encodes a query component the way Go's url.QueryEscape does: spaces become `+`.
+fn query_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let d: [u8] = s
+    for c in d {
+        if is_unreserved(c) { out.push_byte(c) } else if c == ' ' { out.push_byte('+') } else {
+            out.push_byte('%')
+            out.push_byte(hex_of(c >> 4))
+            out.push_byte(hex_of(c & 15))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn hex_value(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { 0 }
+}
+
+fn pct_decode(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let d: [u8] = s
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if c == '%' && i + 2 < d.len() {
+            b.push_byte((hex_value(d[i + 1]) << 4) | hex_value(d[i + 2]))
+            i += 3
+        } else if c == '+' {
+            b.push_byte(' ')
+            i += 1
+        } else {
+            b.push_byte(c)
+            i += 1
+        }
+    }
+    b.to_str() ?? s
+}
+
+fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let d: [u8] = s
+    for c in d { out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    out.to_str() ?? ""
+}
+
+fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let d: [u8] = s
+    for c in d { out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c }) }
+    out.to_str() ?? ""
+}
+
+fn is_digits(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let d: [u8] = s
+    for c in d { if c < '0' || c > '9' { return false } }
+    true
+}
+
+fn parse_u64(s: str) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    let d: [u8] = s
+    let n: u64 = 0
+    for c in d {
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    .Some(n)
+}
+
+fn parse_i64(s: str) -> Option<i64> {
+    if s.len() == 0 { return .None }
+    let neg = s.byte(0) == '-'
+    let body = if neg { s[1..s.len()] } else { s }
+    if body.len() == 0 { return .None }
+    let d: [u8] = body
+    let n: i64 = 0
+    for c in d {
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_i64()
+    }
+    .Some(if neg { 0 - n } else { n })
+}
+
+/// Splits `s` on the first `sep`, giving the part before it and the rest.
+fn split_once(s: str, sep: str) -> Option<(str, str)> {
+    let at = s.find(sep) ?? s.len()
+    if at >= s.len() { return .None }
+    .Some((s[0..at].clone(), s[at + sep.len()..s.len()].clone()))
+}
+
+fn trim(s: str) -> str { s.trim().clone() }
+
+fn read_file_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+}
+
+fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+fn write_stdout(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn write_stdout_bytes(d: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(d)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn write_stderr(s: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_err_bytes(s)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    b.to_str() ?? ""
+}
+
+fn slice_to_str(d: [u8]) -> str {
+    std.text.from_utf8_lossy(d)
+}
+
+fn starts_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    ascii_lower(s[0..prefix.len()].clone()) == ascii_lower(prefix)
+}
+
+fn repeat(s: str, n: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..n { out.push_str(s) }
+    out.to_str() ?? ""
+}
+
+/// Replaces every occurrence of `from` with `to` in `s`.
+fn replace_all(s: str, from: str, to: str) -> str {
+    if from.len() == 0 { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let d: [u8] = s
+    let f: [u8] = from
+    let at: u64 = 0
+    let done = false
+    while !done {
+        let idx = std.bytes.find(d, at, d.len(), f)
+        if idx >= d.len() {
+            out.push_str(s[at..s.len()])
+            done = true
+        } else {
+            out.push_str(s[at..idx])
+            out.push_str(to)
+            at = idx + from.len()
+        }
+    }
+    out.to_str() ?? ""
+}

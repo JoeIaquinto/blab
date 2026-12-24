@@ -1,0 +1,18 @@
+namespace blab
+
+pub const VERSION: str = "1.141.0"
+
+pub fn version_text() -> str {
+    "glab ${VERSION} (blab)\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let words = std.os.args()
+    if words.len() <= 1 || (words.len() == 2 && (words[0] == "--version" || words[0] == "-v" || words[0] == "version")) {
+        try {
+            std.sys.Stdio.write_out(version_text())?
+        } catch { std.sys.IoError { .. } => return 1 }
+        return 0
+    }
+    0
+}
