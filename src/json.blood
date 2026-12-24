@@ -32,7 +32,8 @@ pub fn parse_json(d: [u8], sorted: bool) -> J fails { BadJson } {
 }
 
 
-fn Reader.space(mut r: Reader, d: [u8]) {
+@inline(always) fn Reader.space(mut r: Reader, d: [u8]) {
+    if r.at >= d.len() || d[r.at] > ' ' { return }
     while r.at < d.len() {
         let c = d[r.at]
         if c != ' ' && c != '\n' && c != '\r' && c != '\t' { return }
@@ -40,7 +41,7 @@ fn Reader.space(mut r: Reader, d: [u8]) {
     }
 }
 
-fn Reader.word(mut r: Reader, d: [u8], w: str) fails { BadJson } {
+@inline(always) fn Reader.word(mut r: Reader, d: [u8], w: str) fails { BadJson } {
     if d.len() - r.at < w.len() { fail BadJson { at: r.at } }
     for i in 0..w.len() {
         if d[r.at + i] != w.byte(i) { fail BadJson { at: r.at + i } }
@@ -104,7 +105,7 @@ fn Reader.array(mut r: Reader, d: [u8], depth: u64) -> J fails { BadJson } {
     .Arr(out)
 }
 
-fn Reader.value(mut r: Reader, d: [u8], depth: u64) -> J fails { BadJson } {
+@inline(always) fn Reader.value(mut r: Reader, d: [u8], depth: u64) -> J fails { BadJson } {
     if depth > MAX_DEPTH { fail BadJson { at: r.at } }
     r.space(d)
     if r.at >= d.len() { fail BadJson { at: r.at } }
@@ -127,25 +128,40 @@ fn Reader.value(mut r: Reader, d: [u8], depth: u64) -> J fails { BadJson } {
     .Num(r.number(d)?)
 }
 
-fn digit(d: [u8], at: u64) -> bool { at < d.len() && d[at] >= '0' && d[at] <= '9' }
+@inline(always) fn digit(d: [u8], at: u64) -> bool { at < d.len() && d[at] >= '0' && d[at] <= '9' }
 
-fn Reader.number(mut r: Reader, d: [u8]) -> f64 fails { BadJson } {
+@inline(always) fn Reader.number(mut r: Reader, d: [u8]) -> f64 fails { BadJson } {
     let from = r.at
-    if d[r.at] == '-' { r.at += 1 }
+    let neg = d[r.at] == '-'
+    if neg { r.at += 1 }
     if !digit(d, r.at) { fail BadJson { at: r.at } }
+    let whole_from = r.at
     if d[r.at] == '0' { r.at += 1 } else {
         while digit(d, r.at) { r.at += 1 }
     }
+    let int_end = r.at
+    let plain = true
     if r.at < d.len() && d[r.at] == '.' {
+        plain = false
         r.at += 1
         if !digit(d, r.at) { fail BadJson { at: r.at } }
         while digit(d, r.at) { r.at += 1 }
     }
     if r.at < d.len() && (d[r.at] == 'e' || d[r.at] == 'E') {
+        plain = false
         r.at += 1
         if r.at < d.len() && (d[r.at] == '+' || d[r.at] == '-') { r.at += 1 }
         if !digit(d, r.at) { fail BadJson { at: r.at } }
         while digit(d, r.at) { r.at += 1 }
+    }
+    if plain && int_end - whole_from <= 15 {
+        let n: u64 = 0
+        for i in whole_from..int_end { n = n * 10 + (d[i] - '0').to_u64() }
+        if !(neg && n == 0) {
+            let x = n.to_f64()
+            if neg { return 0.0 - x }
+            return x
+        }
     }
     let t = std.text.from_utf8_slice(d[from..r.at]) ?? fail BadJson { at: from }
     let x = std.num.parse_f64(t) ?? fail BadJson { at: from }
@@ -153,7 +169,37 @@ fn Reader.number(mut r: Reader, d: [u8]) -> f64 fails { BadJson } {
     x
 }
 
-fn hex4(d: [u8], at: u64) -> Option<u32> {
+/// Checks a number as `number` does, without building its value when it is a short integer.
+@inline(always) fn Reader.skip_number(mut r: Reader, d: [u8]) fails { BadJson } {
+    let from = r.at
+    if d[r.at] == '-' { r.at += 1 }
+    if !digit(d, r.at) { fail BadJson { at: r.at } }
+    let whole_from = r.at
+    if d[r.at] == '0' { r.at += 1 } else {
+        while digit(d, r.at) { r.at += 1 }
+    }
+    let int_end = r.at
+    let plain = true
+    if r.at < d.len() && d[r.at] == '.' {
+        plain = false
+        r.at += 1
+        if !digit(d, r.at) { fail BadJson { at: r.at } }
+        while digit(d, r.at) { r.at += 1 }
+    }
+    if r.at < d.len() && (d[r.at] == 'e' || d[r.at] == 'E') {
+        plain = false
+        r.at += 1
+        if r.at < d.len() && (d[r.at] == '+' || d[r.at] == '-') { r.at += 1 }
+        if !digit(d, r.at) { fail BadJson { at: r.at } }
+        while digit(d, r.at) { r.at += 1 }
+    }
+    if plain && int_end - whole_from <= 15 { return }
+    let t = std.text.from_utf8_slice(d[from..r.at]) ?? fail BadJson { at: from }
+    let x = std.num.parse_f64(t) ?? fail BadJson { at: from }
+    if x - x != 0.0 { fail BadJson { at: from } }
+}
+
+@inline(always) fn hex4(d: [u8], at: u64) -> Option<u32> {
     if at + 4 > d.len() { return .None }
     let n: u32 = 0
     for i in 0..4 {
@@ -181,11 +227,11 @@ pub fn push_scalar(mut b: std.bytes.Bytes, c: u32) {
     }
 }
 
-fn Reader.skip_text_plain(mut r: Reader, d: [u8]) {
-    while r.at < d.len() && d[r.at] != '"' && d[r.at] != '\\' && d[r.at] >= 0x20 { r.at += 1 }
+@inline(always) fn Reader.skip_text_plain(mut r: Reader, d: [u8]) {
+    r.at = quiet_end(d, r.at)
 }
 
-fn simple_escape_byte(e: u8) -> Option<u8> {
+@inline(always) fn simple_escape_byte(e: u8) -> Option<u8> {
     if e == 'n' { return .Some(10) }
     if e == 't' { return .Some(9) }
     if e == 'r' { return .Some(13) }
@@ -256,7 +302,7 @@ fn Reader.text(mut r: Reader, d: [u8]) -> str fails { BadJson } {
         }
         r.escape(d, mut b)?
     }
-    b.to_str() ?? fail BadJson { at: from }
+    b.into_str() ?? fail BadJson { at: from }
 }
 
 /// Orders by key and keeps the last of equal keys.
@@ -411,6 +457,10 @@ fn shortest_digits(x: f64) -> (str, i64) {
 pub fn write_float(x: f64, mut b: std.bytes.Bytes) {
     if x == 0.0 {
         b.push_str(if 1.0 / x < 0.0 { "-0" } else { "0" })
+        return
+    }
+    if x.floor() == x && x > -9007199254740992.0 && x < 9007199254740992.0 {
+        b.push_i64(x.to_i64())
         return
     }
     let neg = x < 0.0

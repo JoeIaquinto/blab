@@ -249,7 +249,7 @@ pub fn jq_text(v: J) -> str {
     if v is .Str(s) { return s.clone() }
     let b = std.bytes.Bytes.new()
     write_json(v, .Jq, mut b)
-    b.to_str() ?? ""
+    b.into_str() ?? ""
 }
 
 fn add_pair(a: J, b: J) -> J fails { Stop } {
@@ -540,6 +540,20 @@ fn replace_each(s: str, table: [(u8, str)], mut b: std.bytes.Bytes) {
     b.push_bytes(d[from..d.len()])
 }
 
+fn replace_tsv(s: str, mut b: std.bytes.Bytes) {
+    let d: [u8] = s
+    let from: u64 = 0
+    for i in 0..d.len() {
+        let c = d[i]
+        if c == 0 || c == 9 || c == 10 || c == 13 || c == '\\' {
+            b.push_bytes(d[from..i])
+            if c == 9 { b.push_str("\\t") } else if c == 13 { b.push_str("\\r") } else if c == 10 { b.push_str("\\n") } else if c == '\\' { b.push_str("\\\\") } else { b.push_str("\\0") }
+            from = i + 1
+        }
+    }
+    b.push_bytes(d[from..d.len()])
+}
+
 const TSV: [(u8, str); 5] = [(9, "\\t"), (13, "\\r"), (10, "\\n"), ('\\', "\\\\"), (0, "\\0")]
 const CSV: [(u8, str); 2] = [('"', "\"\""), (0, "\\0")]
 const SHELL: [(u8, str); 2] = [('\'', "'\\''"), (0, "\\0")]
@@ -552,11 +566,11 @@ fn join_row(how: str, xs: [J], sep: str, quote: str, table: [(u8, str)], nulls: 
             .Arr(_) | .Obj(_) => fail oops("@$how cannot format an array including: ${shown(xs[i])}")
             .Str(s) => {
                 b.push_str(quote)
-                replace_each(s, table, mut b)
+                if how == "tsv" { replace_tsv(s, mut b) } else { replace_each(s, table, mut b) }
                 b.push_str(quote)
             }
             .Null => { if nulls { b.push_str("null") } }
-            other => b.push_str(jq_text(other))
+            other => write_json(other, .Jq, mut b)
         }
     }
 }
@@ -566,7 +580,7 @@ const B64: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789
 
 fn format_value(how: str, v: J) -> str fails { Stop } {
     if how == "text" { return jq_text(v) }
-    let b = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.with_capacity(64)
     if how == "json" { write_json(v, .Jq, mut b) }
     else if how == "tsv" || how == "csv" { format_row(how, v, mut b)? }
     else if how == "sh" { format_sh(v, mut b)? }
@@ -575,7 +589,7 @@ fn format_value(how: str, v: J) -> str fails { Stop } {
     else if how == "base64" { format_base64(v, mut b) }
     else if how == "base64d" { return base64_text(v)? }
     else { fail .NotCovered }
-    b.to_str() ?? fail .NotCovered
+    b.into_str() ?? fail .NotCovered
 }
 
 fn format_row(how: str, v: J, mut b: std.bytes.Bytes) fails { Stop } {
@@ -645,7 +659,7 @@ fn base64_text(v: J) -> str fails { Stop } {
             b.push_byte(((acc >> bits) & 0xFF).to_u8())
         }
     }
-    b.to_str() ?? fail .NotCovered
+    b.into_str() ?? fail .NotCovered
 }
 
 /// What `.[]` gives, or `else_` for a value without members.
@@ -929,6 +943,13 @@ fn Run.eval_pipe(mut r: Run, l: E, rest: E, v: J, mut out: Vec<J>) fails { Stop 
         .Id => r.eval(rest, v, mut out)?
         .Field(k) => r.pipe_field(k, rest, v, mut out)?
         .Each => r.pipe_each(rest, v, mut out)?
+        .List(inner) => {
+            r.step_once()?
+            let xs: Vec<J> = []
+            if inner is .Some(x) { r.eval(x, v, mut xs)? }
+            r.eval(rest, .Arr(xs), mut out)?
+        }
+        .Call { name, args } if name == "select" && args.len() == 1 => r.pipe_select(args[0], rest, v, mut out)?,
         _ => {
             let mid: Vec<J> = []
             let stop = try r.eval(l, v, mut mid)
@@ -936,6 +957,21 @@ fn Run.eval_pipe(mut r: Run, l: E, rest: E, v: J, mut out: Vec<J>) fails { Stop 
             if stop is .Err(s) { fail same_stop(s) }
         }
     }
+}
+
+/// `select(cond) | rest` without copying every value it lets through.
+fn Run.pipe_select(mut r: Run, cond: E, rest: E, v: J, mut out: Vec<J>) fails { Stop } {
+    r.step_once()?
+    if only_one(cond) {
+        let c = r.eval_single(cond, v)?
+        if truthy(c) { r.eval(rest, v, mut out)? }
+        return
+    }
+    let (cs, stop) = r.some(cond, v)
+    for c in cs {
+        if truthy(c) { r.eval(rest, v, mut out)? }
+    }
+    if stop is .Some(s) { fail same_stop(s) }
 }
 
 fn Run.pipe_field(mut r: Run, k: str, rest: E, v: J, mut out: Vec<J>) fails { Stop } {
@@ -968,8 +1004,68 @@ fn Run.eval_neg(mut r: Run, x: E, v: J, mut out: Vec<J>) fails { Stop } {
     if stop is .Some(s) { fail same_stop(s) }
 }
 
+fn Run.step_once(mut r: Run) fails { Stop } {
+    r.steps += 1
+    if r.steps > MAX_STEPS { fail .NotCovered }
+}
+
+/// Whether `e` always gives exactly one output (or an error) for any input.
+fn only_one(e: view E) -> bool {
+    match e {
+        .Lit(_) | .Id | .Field(_) => true
+        .Op { op: _, l, r } => only_one(l) && only_one(r)
+        _ => false
+    }
+}
+
+/// Evaluates a term that `only_one` allows.
+fn Run.eval_single(mut r: Run, e: view E, v: J) -> J fails { Stop } {
+    match e {
+        .Lit(x) => {
+            r.step_once()?
+            x.clone()
+        }
+        .Id => {
+            r.step_once()?
+            v.clone()
+        }
+        .Field(k) => {
+            r.step_once()?
+            match v {
+                .Null => .Null
+                .Obj(_) => if v.get(k) is .Some(x) { x.to_owned() } else { .Null }
+                _ => fail no_object(v)
+            }
+        }
+        .Op { op, l, r: right } => {
+            r.step_once()?
+            let b = r.eval_single(right, v)?
+            let a = r.eval_single(l, v)?
+            arithmetic(op, a, b)?
+        }
+        _ => fail .NotCovered
+    }
+}
+
+/// Evaluates a single-output term, or `.None` without doing anything for a term that may have many.
+fn Run.simple_eval(mut r: Run, e: view E, v: J) -> Option<J> fails { Stop } {
+    if only_one(e) { return .Some(r.eval_single(e, v)?) }
+    .None
+}
+
 fn Run.eval_op(mut r: Run, op: Op, l: E, right: E, v: J, mut out: Vec<J>) fails { Stop } {
     // The right side is the outer loop.
+    let right_one = r.simple_eval(right, v)?
+    if right_one is .Some(b) {
+        if r.simple_eval(l, v)? is .Some(a) {
+            out.push(arithmetic(op, a, b)?)
+            return
+        }
+        let (as_, stop_a) = r.some(l, v)
+        for a in as_ { out.push(arithmetic(op, a, b)?) }
+        if stop_a is .Some(s) { fail same_stop(s) }
+        return
+    }
     let (bs, stop_b) = r.some(right, v)
     for b in bs {
         let (as_, stop_a) = r.some(l, v)
@@ -1009,7 +1105,7 @@ fn Run.eval_alt(mut r: Run, l: E, right: E, v: J, mut out: Vec<J>) fails { Stop 
 }
 
 fn Run.eval_list(mut r: Run, inner: Option<E>, v: J, mut out: Vec<J>) fails { Stop } {
-    let xs: Vec<J> = []
+    let xs: Vec<J> = if inner is .Some(x) { if x is .Comma { Vec.with_capacity<J>(2) } else { Vec.with_capacity<J>(1) } } else { [] }
     if inner is .Some(x) { r.eval(x, v, mut xs)? }
     out.push(.Arr(xs))
 }
@@ -1633,7 +1729,7 @@ fn Run.call0_more(mut r: Run, name: str, v: J, mut out: Vec<J>) -> bool fails { 
         let b = std.bytes.Bytes.new()
         let d: [u8] = s
         for c in d { b.push_byte(if name == "ascii_downcase" && c >= 'A' && c <= 'Z' { c + 32 } else if name == "ascii_upcase" && c >= 'a' && c <= 'z' { c - 32 } else { c }) }
-        out.push(.Str(b.to_str() ?? fail .NotCovered))
+        out.push(.Str(b.into_str() ?? fail .NotCovered))
         return true
     }
     if name == "trim" || name == "ltrim" || name == "rtrim" {

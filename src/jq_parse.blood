@@ -427,8 +427,8 @@ fn Lexer.quoted(mut x: Lexer, src: str, how: str) -> E fails { NotCovered } {
         if x.read_escape(src, d, mut b, mut parts, how)? { holes = true }
     }
     x.next(src)?
-    if !holes { return .Lit(.Str(b.to_str() ?? fail NotCovered {})) }
-    if b.len() > 0 { parts.push(.Lit(.Str(b.to_str() ?? fail NotCovered {}))) }
+    if !holes { return .Lit(.Str(b.into_str() ?? fail NotCovered {})) }
+    if b.len() > 0 { parts.push(.Lit(.Str(b.into_str() ?? fail NotCovered {}))) }
     .Text { how: how.clone(), parts }
 }
 

@@ -138,14 +138,16 @@ fn Reader.wanted(mut r: Reader, d: [u8], depth: u64, need: Need) -> J fails { Ba
 fn Reader.wanted_list(mut r: Reader, d: [u8], depth: u64, end: u8, each: Option<Need>) -> Vec<J> fails { BadJson } {
     let xs: Vec<J> = []
     loop {
-        if each is .Some(n) { xs.push(r.wanted(d, depth + 1, n)?) } else { r.skip(d, depth + 1)? }
+        if each is .Some(n) {
+            if n is .All { xs.push(r.value(d, depth + 1)?) } else { xs.push(r.wanted(d, depth + 1, n)?) }
+        } else { r.skip(d, depth + 1)? }
         if r.wanted_sep(d, end)? { break }
     }
     xs
 }
 
 /// The separator after a member, or whether `end` closed the container.
-fn Reader.wanted_sep(mut r: Reader, d: [u8], end: u8) -> bool fails { BadJson } {
+@inline(always) fn Reader.wanted_sep(mut r: Reader, d: [u8], end: u8) -> bool fails { BadJson } {
     r.space(d)
     if r.at >= d.len() { fail BadJson { at: r.at } }
     let c = d[r.at]
@@ -156,7 +158,7 @@ fn Reader.wanted_sep(mut r: Reader, d: [u8], end: u8) -> bool fails { BadJson } 
 }
 
 fn Reader.wanted_object(mut r: Reader, d: [u8], depth: u64, end: u8, keys: [Wanted], each: Option<Need>) -> Vec<Pair> fails { BadJson } {
-    let ps: Vec<Pair> = []
+    let ps: Vec<Pair> = if each is .None { Vec.with_capacity<Pair>(keys.len()) } else { [] }
     loop {
         let (key, mine) = r.member_key(d, keys, each is .Some(_))?
         if r.at >= d.len() || d[r.at] != ':' { fail BadJson { at: r.at } }
@@ -168,16 +170,16 @@ fn Reader.wanted_object(mut r: Reader, d: [u8], depth: u64, end: u8, keys: [Want
 }
 
 /// The key of one object member, and which wanted key it is, if any.
-fn Reader.member_key(mut r: Reader, d: [u8], keys: [Wanted], each_key: bool) -> (str, u64) fails { BadJson } {
+@inline(always) fn Reader.member_key(mut r: Reader, d: [u8], keys: [Wanted], each_key: bool) -> (str, u64) fails { BadJson } {
     r.space(d)
     if r.at >= d.len() || d[r.at] != '"' { fail BadJson { at: r.at } }
     let from = r.at + 1
-    r.skip_text(d)?
+    let escaped = r.key_text(d)?
     let raw = d[from..r.at - 1]
     let key: str = ""
     let mine: u64 = keys.len()
     // An escape in a key is rare enough to read the key again.
-    if raw.find_byte(0, raw.len(), '\\') < raw.len() || each_key {
+    if escaped || each_key {
         r.at = from - 1
         key = r.text(d)?
         for i in 0..keys.len() { if keys[i].key == key { mine = i } }
@@ -189,21 +191,24 @@ fn Reader.member_key(mut r: Reader, d: [u8], keys: [Wanted], each_key: bool) -> 
     (key, mine)
 }
 
-fn Reader.wanted_member(mut r: Reader, d: [u8], depth: u64, keys: [Wanted], each: Option<Need>, mine: u64, move key: str, mut ps: Vec<Pair>) fails { BadJson } {
+@inline(always) fn Reader.wanted_member(mut r: Reader, d: [u8], depth: u64, keys: [Wanted], each: Option<Need>, mine: u64, move key: str, mut ps: Vec<Pair>) fails { BadJson } {
     if each is .Some(n) {
         let both_: Need = if mine < keys.len() { both(n, keys[mine].need) } else { n.clone() }
-        ps.push(Pair { key, val: r.wanted(d, depth, both_)? })
+        let val = if both_ is .All { r.value(d, depth)? } else { r.wanted(d, depth, both_)? }
+        ps.push(Pair { key, val })
         return
     }
     if mine < keys.len() {
-        ps.push(Pair { key, val: r.wanted(d, depth, keys[mine].need)? })
+        let n = keys[mine].need
+        let val = if n is .All { r.value(d, depth)? } else { r.wanted(d, depth, n)? }
+        ps.push(Pair { key, val })
         return
     }
     r.skip(d, depth)?
 }
 
 /// Passes over one value, checking it as `value` would.
-fn Reader.skip(mut r: Reader, d: [u8], depth: u64) fails { BadJson } {
+@inline(always) fn Reader.skip(mut r: Reader, d: [u8], depth: u64) fails { BadJson } {
     r.space(d)
     if depth > MAX_DEPTH || r.at >= d.len() { fail BadJson { at: r.at } }
     let c = d[r.at]
@@ -212,10 +217,10 @@ fn Reader.skip(mut r: Reader, d: [u8], depth: u64) fails { BadJson } {
     if c == 't' { return r.word(d, "true")? }
     if c == 'f' { return r.word(d, "false")? }
     if c == 'n' { return r.word(d, "null")? }
-    let _ = r.number(d)?
+    r.skip_number(d)?
 }
 
-fn Reader.skip_container(mut r: Reader, d: [u8], depth: u64, c: u8) fails { BadJson } {
+@inline(always) fn Reader.skip_container(mut r: Reader, d: [u8], depth: u64, c: u8) fails { BadJson } {
     let end: u8 = if c == '{' { '}' } else { ']' }
     r.at += 1
     r.space(d)
@@ -230,19 +235,50 @@ fn Reader.skip_container(mut r: Reader, d: [u8], depth: u64, c: u8) fails { BadJ
     }
 }
 
-fn Reader.skip_member_name(mut r: Reader, d: [u8]) fails { BadJson } {
+@inline(always) fn Reader.skip_member_name(mut r: Reader, d: [u8]) fails { BadJson } {
     r.space(d)
     if r.at >= d.len() || d[r.at] != '"' { fail BadJson { at: r.at } }
-    r.skip_text(d)?
+    let _ = r.key_text(d)?
     r.space(d)
     if r.at >= d.len() || d[r.at] != ':' { fail BadJson { at: r.at } }
     r.at += 1
 }
 
-fn Reader.skip_text(mut r: Reader, d: [u8]) fails { BadJson } {
+/// Skips a string and says whether it had an escape, which an object key then reads again.
+@inline(always) fn Reader.key_text(mut r: Reader, d: [u8]) -> bool fails { BadJson } {
     r.at += 1
+    let seg = r.at
+    let escaped = false
     loop {
-        r.at = quiet_end(d, r.at)
+        let (end, high) = quiet_end_checked(d, r.at)
+        r.at = end
+        if high {
+            try { std.bytes.validate_utf8(d[seg..r.at])? } catch { _ => fail BadJson { at: seg } }
+        }
+        if r.at >= d.len() || d[r.at] < 0x20 { fail BadJson { at: r.at } }
+        r.at += 1
+        if d[r.at - 1] == '"' { return escaped }
+        escaped = true
+        if r.at >= d.len() { fail BadJson { at: r.at } }
+        let e = d[r.at]
+        r.at += 1
+        if e == 'u' {
+            if hex4(d, r.at) is .None { fail BadJson { at: r.at } }
+            r.at += 4
+        } else if !(e == 'n' || e == 't' || e == 'r' || e == 'b' || e == 'f' || e == '"' || e == '\\' || e == '/') { fail BadJson { at: r.at - 1 } }
+        seg = r.at
+    }
+}
+
+@inline(always) fn Reader.skip_text(mut r: Reader, d: [u8]) fails { BadJson } {
+    r.at += 1
+    let seg = r.at
+    loop {
+        let (end, high) = quiet_end_checked(d, r.at)
+        r.at = end
+        if high {
+            try { std.bytes.validate_utf8(d[seg..r.at])? } catch { _ => fail BadJson { at: seg } }
+        }
         if r.at >= d.len() || d[r.at] < 0x20 { fail BadJson { at: r.at } }
         r.at += 1
         if d[r.at - 1] == '"' { return }
@@ -253,11 +289,12 @@ fn Reader.skip_text(mut r: Reader, d: [u8]) fails { BadJson } {
             if hex4(d, r.at) is .None { fail BadJson { at: r.at } }
             r.at += 4
         } else if !(e == 'n' || e == 't' || e == 'r' || e == 'b' || e == 'f' || e == '"' || e == '\\' || e == '/') { fail BadJson { at: r.at - 1 } }
+        seg = r.at
     }
 }
 
 /// The first quote, backslash or control character from `from` on, or the end.
-fn quiet_end(d: [u8], from: u64) -> u64 {
+@inline(always) fn quiet_end(d: [u8], from: u64) -> u64 {
     let at = from
     let quote = std.simd.u8x32.splat('"')
     let slash = std.simd.u8x32.splat('\\')
@@ -270,4 +307,38 @@ fn quiet_end(d: [u8], from: u64) -> u64 {
     }
     while at < d.len() && d[at] != '"' && d[at] != '\\' && d[at] >= 0x20 { at += 1 }
     at
+}
+
+/// `quiet_end`, also saying whether a byte >= 0x80 came before the stop.
+@inline(always) fn quiet_end_checked(d: [u8], from: u64) -> (u64, bool) {
+    let at = from
+    let high_seen = false
+    let quote = std.simd.u8x32.splat('"')
+    let slash = std.simd.u8x32.splat('\\')
+    let blank = std.simd.u8x32.splat(0x20)
+    let high = std.simd.u8x32.splat(0x80)
+    while at + 32 <= d.len() {
+        let v = std.simd.u8x32.load(d, at)
+        let m = ((v == quote) | (v == slash) | (v < blank) | (v >= high)).bitmask()
+        if m != 0 {
+            let j = at + m.trailing_zeros().to_u64()
+            if d[j] < 0x80 { return (j, high_seen) }
+            high_seen = true
+            while j < at + 32 {
+                let c = d[j]
+                if c == '"' || c == '\\' || c < 0x20 { return (j, high_seen) }
+                j += 1
+            }
+            at = j
+            continue
+        }
+        at += 32
+    }
+    while at < d.len() {
+        let c = d[at]
+        if c == '"' || c == '\\' || c < 0x20 { return (at, high_seen) }
+        if c >= 0x80 { high_seen = true }
+        at += 1
+    }
+    (at, high_seen)
 }
